@@ -35,22 +35,28 @@ __device__ __forceinline__ void e2m1x8_to_f16x2(uint32_t w, uint32_t (&d)[4]) {
       : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3])
       : "r"(w));
 #else
-  // Fallback lookup table for non-Blackwell arches
-  static constexpr float kLut[16] = {
-      0.0f,  0.5f,  1.0f,  1.5f,  2.0f,  3.0f,  4.0f,  6.0f,
-      -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f};
+  // Branchless 1-cycle register-only E2M1x8 -> 4x IEEE-754 FP16x2 via prmt.b32.
+  // Exact high bytes for E2M1 magnitudes 0..7:
+  //   0.0=0x0000, 0.5=0x3800, 1.0=0x3C00, 1.5=0x3E00,
+  //   2.0=0x4000, 3.0=0x4200, 4.0=0x4400, 6.0=0x4600
+  // Low byte is always 0x00 (byte 0 of kLo). Bit-exact for all 256 byte values.
+  constexpr uint32_t kLo = 0x3E3C3800u;
+  constexpr uint32_t kHi = 0x46444240u;
 #pragma unroll
   for (int i = 0; i < 4; ++i) {
     uint32_t b = (w >> (i * 8)) & 0xFFu;
-    __half2 h = __floats2half2_rn(kLut[b & 0xFu], kLut[(b >> 4) & 0xFu]);
-    d[i] = *reinterpret_cast<const uint32_t*>(&h);
+    uint32_t n0 = b & 7u;
+    uint32_t n1 = (b >> 4) & 7u;
+    uint32_t mag = __byte_perm(kLo, kHi, (n1 << 12) | (n0 << 4));
+    uint32_t sgn = ((b & 0x08u) << 12) | ((b & 0x80u) << 24);
+    d[i] = mag | sgn;
   }
 #endif
 }
 
 // Convert 4 packed FP8 E4M3 scale bytes into 4 float32 scales.
 __device__ __forceinline__ void e4m3x4_to_f32(uint32_t sf4, float (&s)[4]) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 890)
   uint32_t lo, hi;
   asm("{ .reg .b16 h0, h1; mov.b32 {h0, h1}, %2;\n"
       "  cvt.rn.f16x2.e4m3x2 %0, h0;\n"

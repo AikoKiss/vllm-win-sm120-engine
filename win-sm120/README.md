@@ -51,6 +51,12 @@ Every optimization is verified for **strictly lossless numerical accuracy** dire
 ### 5. 100GbE TrueNAS Network KV Cache & Adaptive Precision Tiering
 - Native Win32 unbuffered SMB tier (`csrc/fs_io.cpp`), Winsock2 TCP `netkv` tier (`csrc/net_kv_win.cpp` + Rust server in `win-sm120/truenas-kv-server/`), 3-band sensitivity eviction (`vllm/v1/kv_offload/cpu/policies/sensitivity.py`), and `KVC1` adaptive FP8/NVFP4 wire codec (`vllm/v1/kv_offload/tiering/kv_codec.py`, `3.07×` wire compression with bit-exact sinks/states).
 
+### 6. SM89 (Modded RTX 4080 Super 32 GB, MCDM) & Dual-NVMe Read-Only Expert Streaming
+- Full guide & turnkey setup: **[`HANDOFF_4080S_32GB.md`](HANDOFF_4080S_32GB.md)**.
+- Added `_expert_direct_C` (`csrc/expert_direct_win.cpp`), offline slab converter & exclusive 3-tier manager (`vllm/models/mistral/mistral_large5/nvidia/expert_direct_storage.py`), `MistralStreamingMxfp4MoEMethod`, `shortcut_moe_pos1` async prefetch, and async double-buffered prefill waves.
+- SM89 CUDA support: runtime SM major check in `csrc/core/pdl.cuh`, branchless 1-cycle `__byte_perm` E2M1→FP16 decode (`256/256` bit-exact) + hardware `cvt.rn.f16x2.e4m3x2` on `sm_89+` in `nvfp4_basalt_sm120.cu`, decoupled `BASALT_MXFP4_ARCHS` in `CMakeLists.txt`.
+- Verified 100% bit-exact (`0.00000000` diff) in `win-sm120/tests/test_expert_direct_streaming.py` (`ioring_mt` mirrored split+EFT on `cuda:0` MCDM: **`423.1 µs`** `K=1`, **`689.8 µs`** `K=2`, **`2,989.3 µs`** `K=10` / **`10.41 GiB/s`**, **`10.38 GiB/s`** `K=32`; `dstorage_gpu` WDDM **`11.86 GiB/s`** `K=16`).
+
 ---
 
 ## Repository Additions Layout (`win-sm120/`)
@@ -59,14 +65,18 @@ Every optimization is verified for **strictly lossless numerical accuracy** dire
 win-sm120/
 ├── README.md                              # This document
 ├── HANDOFF.md                             # Operational notes, rebuild steps, runtime knobs, gotchas
+├── HANDOFF_4080S_32GB.md                  # Modded RTX 4080 Super 32 GB (SM89, MCDM) + dual-NVMe setup guide
 ├── build_vllm_sm120.bat                   # Incremental/full wheel build script (subst V: for MAX_PATH)
+├── build_vllm_sm89_sm120.bat              # Portable SM89-only / dual-arch SM89+SM120a wheel build script
 ├── cuda-shim-cuda.h.patch                 # 2-line alignment fix for CUDA 13.4 cuda.h on MSVC
 ├── rust-serve/                            # Native Rust HTTP/SSE server (vllm-rust-serve) + CUDA/WDDM DLL (vllm_cuda_rt)
 ├── serve/
 │   ├── serve_nemochonk_nano_mtp.py        # Live NemoChonk-Nano-95B-A7B-Preview MTP-3 backend launcher
 │   ├── serve_nemochonk_nano_rust.ps1      # One-click Rust-served NemoChonk-Nano launcher (:8105 -> :8106)
+│   ├── serve_nemochonk_4080s_32gb.py      # Modded 4080S 32 GB (SM89, MCDM) + dual-NVMe streaming launcher
 │   └── serve_qwen4_nvfp4_dflash2.py       # Qwen4 NVFP4 QAT v2 + DFlash 2 launcher
 ├── tests/
+│   ├── test_expert_direct_streaming.py    # Dual-SSD expert streaming accuracy & benchmark suite
 │   ├── verify_baseline.py                 # SM120 capability & extension check
 │   ├── verify_basalt_sm120.py             # NVFP4 / MoE / Screened LM Head / HC accuracy & speed
 │   ├── test_network_kv.py                 # TrueNAS SMB + Winsock2 netkv benchmark

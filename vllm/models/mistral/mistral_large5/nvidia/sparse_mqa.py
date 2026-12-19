@@ -232,7 +232,9 @@ class MistralSparseMQABackend(AttentionBackend):
 
     @classmethod
     def supports_compute_capability(cls, capability: DeviceCapability) -> bool:
-        return capability.major in (9, 10, 12)
+        return capability.major in (9, 10, 12) or (
+            capability.major == 8 and capability.minor >= 9
+        )
 
     @classmethod
     def is_sparse(cls) -> bool:

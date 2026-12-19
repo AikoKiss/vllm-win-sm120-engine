@@ -62,7 +62,7 @@ def _maybe_sm120_bf16_gemv(
         or not (1 <= x.shape[0] <= max_m)
         or x.dtype != torch.bfloat16
         or x.shape[1] % 8 != 0
-        or not current_platform.is_device_capability_family(120)
+        or not current_platform.has_device_capability(89)
         or not hasattr(torch.ops._C, "bf16_w16a16_gemv_sm120")
         or isinstance(linear, BaseLayerWithLoRA)
         or getattr(linear, "bias", None) is not None
@@ -367,7 +367,7 @@ class MistralLatentMoE(nn.Module):
         self._fuse_routed_norm = (
             os.getenv("VLLM_SM120_FUSED_MOE_NORM", "1") != "0"
             and current_platform.is_cuda()
-            and current_platform.is_device_capability_family(120)
+            and current_platform.has_device_capability(89)
             and vllm_config.parallel_config.tensor_parallel_size == 1
         )
         self.routed_expert_up_proj = ReplicatedLinear(
@@ -424,6 +424,9 @@ class MistralLatentMoE(nn.Module):
             re_mod._sm120_fused_norm_applied = False
         self.latent_size = latent_size
         self.hidden_size = hidden_size
+        self._num_experts_per_tok = config.num_experts_per_tok
+        self._routed_scale = routed_scale
+        self._bias_space = bias_space
         self.shared_experts = ClampedReLU2FeedForward(
             hidden_size=hidden_size,
             intermediate_size=config.moe_intermediate_size * num_shared,
@@ -432,6 +435,41 @@ class MistralLatentMoE(nn.Module):
             prefix=f"{prefix}.shared_experts",
             reduce_results=reduce_results,
         )
+
+    @property
+    def uses_streaming_experts(self) -> bool:
+        re_mod = getattr(self.experts, "routed_experts", self.experts)
+        return hasattr(getattr(re_mod, "quant_method", None), "start_prefetch")
+
+    def prepare_and_prefetch_experts(
+        self,
+        router_input: torch.Tensor,
+        down_proj_input: torch.Tensor | QuantizedActivation,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, object]:
+        """shortcut_moe_pos1 hook: compute router + kick off async 3-SSD prefetch
+        before GDP/SparseMQA attention and shared experts execute."""
+        rl = _maybe_sm120_bf16_gemv(self.gate, router_input, 16, out_fp32=True)
+        router_logits = rl if rl is not None else self.gate(router_input)[0]
+        ri = _maybe_sm120_bf16_gemv(
+            self.routed_expert_down_proj, down_proj_input, 16, out_fp32=False
+        )
+        routed_input = (
+            ri if ri is not None else self.routed_expert_down_proj(down_proj_input)[0]
+        )
+        topk_weights, topk_ids = sigmoid_bias_routing(
+            routed_input,
+            router_logits,
+            self._num_experts_per_tok,
+            True,
+            router_biases=self.router_biases,
+            routed_scale=self._routed_scale,
+            bias_space=self._bias_space,
+        )
+        re_mod = getattr(self.experts, "routed_experts", self.experts)
+        handle = None
+        if topk_ids.shape[0] <= int(os.getenv("VLLM_SM120_MOE_DECODE_MAX_M", "64")):
+            handle = re_mod.quant_method.start_prefetch(re_mod, topk_ids)
+        return routed_input, topk_weights, topk_ids, handle
 
     def routed_prologue(
         self,
@@ -503,24 +541,31 @@ class MistralLatentMoE(nn.Module):
         *,
         scatter: Callable[[torch.Tensor], torch.Tensor] | None = None,
         gather_routed: Callable[[torch.Tensor], torch.Tensor] | None = None,
+        prefetched: tuple[torch.Tensor, torch.Tensor, torch.Tensor, object] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        if gather_routed is not None:
-            router_logits = local_router_logits(self.gate, router_input)
-            routed_input, _ = self.routed_expert_down_proj(down_proj_input)
-            routed_input = gather_routed(routed_input)
+        re_mod = getattr(self.experts, "routed_experts", self.experts)
+        if prefetched is not None:
+            routed_input, topk_weights, topk_ids, handle = prefetched
+            routed_output = re_mod.quant_method.apply_with_prefetch(
+                re_mod, routed_input, topk_weights, topk_ids, handle
+            )
         else:
-            rl = _maybe_sm120_bf16_gemv(self.gate, router_input, 16, out_fp32=True)
-            router_logits = rl if rl is not None else self.gate(router_input)[0]
-            ri = _maybe_sm120_bf16_gemv(
-                self.routed_expert_down_proj, down_proj_input, 16, out_fp32=False
-            )
-            routed_input = (
-                ri if ri is not None else self.routed_expert_down_proj(down_proj_input)[0]
-            )
-        routed_output = self.experts(routed_input, router_logits)
+            if gather_routed is not None:
+                router_logits = local_router_logits(self.gate, router_input)
+                routed_input, _ = self.routed_expert_down_proj(down_proj_input)
+                routed_input = gather_routed(routed_input)
+            else:
+                rl = _maybe_sm120_bf16_gemv(self.gate, router_input, 16, out_fp32=True)
+                router_logits = rl if rl is not None else self.gate(router_input)[0]
+                ri = _maybe_sm120_bf16_gemv(
+                    self.routed_expert_down_proj, down_proj_input, 16, out_fp32=False
+                )
+                routed_input = (
+                    ri if ri is not None else self.routed_expert_down_proj(down_proj_input)[0]
+                )
+            routed_output = self.experts(routed_input, router_logits)
         if scatter is not None:
             routed_output = scatter(routed_output)
-        re_mod = getattr(self.experts, "routed_experts", self.experts)
         if not getattr(re_mod, "_sm120_fused_norm_applied", False):
             routed_output = self.routed_expert_norm(routed_output)
         uo = _maybe_sm120_bf16_gemv(

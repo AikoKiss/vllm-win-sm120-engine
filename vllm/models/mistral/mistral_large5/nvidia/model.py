@@ -18,6 +18,7 @@ linear-attention, MoE, and quantization stacks:
 
 from collections.abc import Callable, Iterable, Sequence
 from typing import ClassVar, cast
+import os
 
 import regex as re
 import torch
@@ -72,6 +73,9 @@ from vllm.models.mistral.common.layer_pattern import (
     MistralLarge5LayerSpec,
     blocks_of_sublayers,
     get_ml5_layer_specs,
+)
+from vllm.models.mistral.mistral_large5.nvidia.abliteration import (
+    maybe_create_ml5_abliterator,
 )
 from vllm.models.mistral.mistral_large5.nvidia.all_reduce_wide_residual import (
     is_fused_allreduce_wide_residual_enabled,
@@ -521,6 +525,23 @@ class MistralLarge5DecoderLayer(nn.Module):
                 layer_name,
             )
 
+        # shortcut_moe_pos1: kick off async 3-SSD expert prefetch at block entry
+        # so DirectStorage / IoRing reads + H2D DMA overlap completely behind
+        # GDP/SparseMQA attention + shared experts!
+        stream_prefetched = None
+        if (
+            overlap is None
+            and gather is None
+            and isinstance(self.mlp, MistralLatentMoE)
+            and self.mlp.uses_streaming_experts
+            and os.getenv("VLLM_ML5_EXPERT_ASYNC_PREFETCH", "1") != "0"
+        ):
+            sc_opt, sc_down_in = block_input[1]
+            assert sc_opt is not None
+            stream_prefetched = self.mlp.prepare_and_prefetch_experts(
+                sc_opt, sc_down_in
+            )
+
         if isinstance(self.self_attn, MistralGDPAttention):
             assert normed is not None
             mixer_output = self.self_attn(
@@ -659,6 +680,7 @@ class MistralLarge5DecoderLayer(nn.Module):
                         down_proj_input,
                         scatter=scatter,
                         gather_routed=gather if use_local_moe else None,
+                        prefetched=stream_prefetched,
                     )
                     if scatter is not None:
                         shared_output = maybe_scatter_sublayer(
@@ -818,11 +840,57 @@ class MistralLarge5Model(nn.Module):
             return gather(block_input[0][0])
 
         block_input = None
+        cov_path = os.getenv("VLLM_ML5_CAPTURE_COV_PATH", "").strip()
+        capture_cov = bool(cov_path) and num_tokens > 8
+        if capture_cov:
+            if not hasattr(self, "_ml5_cov_accum"):
+                self._ml5_cov_accum: dict[int, torch.Tensor] = {}
+                self._ml5_cov_tokens = 0
+            if os.path.exists(cov_path + ".reset"):
+                self._ml5_cov_accum.clear()
+                self._ml5_cov_tokens = 0
+                try:
+                    os.remove(cov_path + ".reset")
+                except OSError:
+                    pass
+
         for idx in range(self.start_layer, self.end_layer):
             layer = self.layers[idx]
             residual_streams, block_input = layer(
                 positions, residual_streams, block_input
             )
+            if capture_cov and 8 <= idx <= 35:
+                h = (
+                    residual_streams.view(
+                        -1, self.num_residual_streams, self.config.hidden_size
+                    )
+                    .mean(dim=1)
+                    .float()
+                )
+                gram = h.transpose(0, 1) @ h
+                prev = self._ml5_cov_accum.get(idx)
+                if prev is None:
+                    self._ml5_cov_accum[idx] = gram.detach().clone()
+                else:
+                    prev.add_(gram.detach())
+
+        if capture_cov:
+            self._ml5_cov_tokens += int(num_tokens)
+            if os.path.exists(cov_path + ".save"):
+                from safetensors.torch import save_file
+
+                payload = {
+                    f"C.{k}": (v / max(self._ml5_cov_tokens, 1)).to("cpu").contiguous()
+                    for k, v in self._ml5_cov_accum.items()
+                }
+                payload["meta.tokens"] = torch.tensor(
+                    [self._ml5_cov_tokens], dtype=torch.int64
+                )
+                save_file(payload, cov_path)
+                try:
+                    os.remove(cov_path + ".save")
+                except OSError:
+                    pass
 
         if not get_pp_group().is_last_rank:
             return IntermediateTensors({"hidden_states": residual_streams})
@@ -932,6 +1000,7 @@ def prepare_ml5_weights(
     already_bf16: set[str] = set()
     pending_bf16_fp8_weights: dict[str, torch.Tensor] = {}
     pending_bf16_scales: dict[str, torch.Tensor] = {}
+    abliterator = maybe_create_ml5_abliterator()
 
     for raw_name, tensor in weights:
         mapped_name = map_name(raw_name)
@@ -949,6 +1018,8 @@ def prepare_ml5_weights(
             if leaf == "qscale_weight":
                 if layer in pending_bf16:
                     bf16_w = pending_bf16.pop(layer)
+                    if abliterator is not None:
+                        bf16_w, tensor = abliterator.maybe_apply(layer, bf16_w, tensor)
                     qweight, qscale = quantize_weight_to_mxfp8(bf16_w, tensor)
                     yield f"{layer}.weight", qweight
                     yield f"{layer}.weight_scale", qscale
@@ -970,6 +1041,10 @@ def prepare_ml5_weights(
                 else:
                     if layer in pending_scales:
                         scale = pending_scales.pop(layer)
+                        if abliterator is not None:
+                            tensor, scale = abliterator.maybe_apply(
+                                layer, tensor, scale
+                            )
                         qweight, qscale = quantize_weight_to_mxfp8(tensor, scale)
                         yield mapped_name, qweight
                         yield f"{layer}.weight_scale", qscale
@@ -984,6 +1059,8 @@ def prepare_ml5_weights(
         )
         if is_mxfp4_moe_target:
             if leaf in ("qscale_act", "qscale_weight"):
+                continue
+            if os.getenv("VLLM_ML5_EXPERT_SLAB_DIRS", "").strip():
                 continue
             yield mapped_name, tensor
             continue
@@ -1018,6 +1095,8 @@ def prepare_ml5_weights(
                     continue
                 pending_bf16_scales.pop(layer, None)
                 already_bf16.add(layer)
+                if abliterator is not None:
+                    tensor, _ = abliterator.maybe_apply(layer, tensor, None)
                 yield mapped_name, tensor
                 continue
 
@@ -1032,6 +1111,8 @@ def prepare_ml5_weights(
     assert not pending_bf16_fp8_weights, (
         f"Unpaired FP8 weights on BF16 layers: {sorted(pending_bf16_fp8_weights)[:8]}"
     )
+    if abliterator is not None:
+        abliterator.log_summary()
 
 
 class MistralLarge5ForCausalLM(

@@ -664,6 +664,7 @@ class MistralSm120Mxfp4MoEMethod(FusedMoEMethodBase):
         dev = layer.w13_weight.device
         use_cutlass_prefill = (
             os.getenv("VLLM_SM120_CUTLASS_MOE_PREFILL", "1") != "0"
+            and current_platform.is_device_capability_family(120)
             and self.intermediate_size % 128 == 0
             and self.hidden_size % 128 == 0
             and hasattr(torch.ops._C, "cutlass_mxfp8_mxfp4_group_mm_sm120")
@@ -974,7 +975,309 @@ class MistralSm120Mxfp4MoEMethod(FusedMoEMethodBase):
         return out_f32.to(x_contig.dtype)
 
 
+class MistralStreamingMxfp4MoEMethod(FusedMoEMethodBase):
+    """Read-only 3-SSD DirectStorage 1.4 / IoRing streaming MXFP4 routed experts.
+
+    Stores zero routed-expert weights directly inside the layer module. Instead,
+    all 28 MoE layers share a single exclusive 3-tier `ML5ExpertStreamManager`:
+      - Tier 0: packed uint8 VRAM hot pool with zero-copy `as_strided` views
+      - Tier 1: VirtualLock'd host RAM warm CLOCK cache (32 GB model RAM budget)
+      - Tier 2: 3-SSD read-only DirectStorage / IoRing pool (sub-expert split + EFT)
+
+    Decode (`M <= VLLM_SM120_MOE_DECODE_MAX_M`) calls `mxfp4_w4a16_moe_clamped_relu2_sm120`
+    directly against the strided VRAM pool views; prefill streams active experts in
+    double-buffered 32-expert scratch waves overlapped with `mxfp4_dequant_experts_sm120`
+    + BF16 `torch._grouped_mm` so long prompts never thrash the hot decode cache.
+    """
+
+    def __init__(self, *, moe: FusedMoEConfig, prefix: str = "") -> None:
+        super().__init__(moe)
+        self.layer_prefix = prefix
+        self.weight_block_size = [1, 32]
+        self._stream_mgr: Any = None
+        self._slab_layer_idx: int = -1
+        if moe.has_bias:
+            raise ValueError("ML5 streaming MXFP4 routed experts do not support biases")
+
+    @property
+    def supports_eplb(self) -> bool:
+        return False
+
+    def create_weights(
+        self,
+        layer: RoutedExperts,
+        num_experts: int,
+        hidden_size: int,
+        intermediate_size_per_partition: int,
+        params_dtype: torch.dtype,
+        **extra_weight_attrs: Any,
+    ) -> None:
+        assert self.moe.w13_num_shards == 1, "ML5 experts have only w1, not gate/up"
+        self.num_experts = num_experts
+        self.hidden_size = hidden_size
+        self.intermediate_size = intermediate_size_per_partition
+        layer.params_dtype = params_dtype
+        layer.num_experts = num_experts
+        cast("Any", layer).weight_block_size = self.weight_block_size
+        cast("Any", layer)._is_streaming_experts = True
+
+        extra_weight_attrs.pop("weight_loader", None)
+
+        def _noop_loader(*args: Any, **kwargs: Any) -> None:
+            return None
+
+        # Tiny 1-byte placeholders keep parameter metadata valid while using 0 MiB VRAM.
+        for pname in ("w13_weight", "w13_weight_scale", "w2_weight", "w2_weight_scale"):
+            p = torch.nn.Parameter(
+                torch.zeros(1, dtype=torch.uint8), requires_grad=False
+            )
+            layer.register_parameter(pname, p)
+            set_weight_attrs(p, {"weight_loader": _noop_loader})
+
+    def _ensure_attached(self, layer: torch.nn.Module) -> Any:
+        if self._stream_mgr is not None:
+            return self._stream_mgr
+        from vllm.models.mistral.mistral_large5.nvidia.expert_direct_storage import (
+            get_or_create_stream_manager,
+        )
+
+        dev_idx = current_platform.current_device() if current_platform.is_cuda() else 0
+        mgr = get_or_create_stream_manager(dev_idx)
+        self._stream_mgr = mgr
+        self._slab_layer_idx = mgr.resolve_slab_layer_idx(self.layer_prefix)
+        cast("Any", layer)._slab_layer_idx = self._slab_layer_idx
+        return mgr
+
+    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        if getattr(layer, "_already_called_process_weights_after_loading", False):
+            return
+        mgr = self._ensure_attached(layer)
+        dev = mgr.device
+        prefill_dtype = getattr(layer, "params_dtype", torch.bfloat16)
+        buf_key = (dev, self.intermediate_size, self.hidden_size, prefill_dtype)
+        if buf_key not in _SM120_PREFILL_BUF:
+            _SM120_PREFILL_BUF[buf_key] = torch.empty(
+                _SM120_PREFILL_CHUNK_E * self.intermediate_size * self.hidden_size,
+                dtype=prefill_dtype,
+                device=dev,
+            )
+        if dev not in _SM120_META_WS:
+            _SM120_META_WS[dev] = torch.empty(
+                (3 * 512 + 8) + 32 * 4096, dtype=torch.int32, device=dev
+            )
+        cast("Any", layer)._already_called_process_weights_after_loading = True
+
+    def get_fused_moe_quant_config(
+        self, layer: RoutedExperts
+    ) -> FusedMoEQuantConfig | None:
+        return None
+
+    def start_prefetch(self, layer: RoutedExperts, topk_ids: torch.Tensor) -> Any:
+        mgr = self._ensure_attached(layer)
+        return mgr.start_decode_prefetch(self._slab_layer_idx, topk_ids)
+
+    def apply_with_prefetch(
+        self,
+        layer: RoutedExperts,
+        x: torch.Tensor,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+        prefetch_handle: Any = None,
+    ) -> torch.Tensor:
+        M, K = x.shape
+        if M == 0:
+            return torch.empty_like(x)
+        mgr = self._ensure_attached(layer)
+        x_contig = x.contiguous()
+        topk_w = topk_weights.float().contiguous()
+        topk_i = topk_ids.contiguous()
+        topk = topk_i.shape[1]
+        N = mgr.intermediate_size
+        clamp_scale = float(self.moe.activation_clamped_relu2_limit or 0.0)
+        cast("Any", layer)._sm120_fused_norm_applied = False
+
+        decode_max_m = int(
+            os.getenv("VLLM_SM120_MOE_DECODE_MAX_M", str(_SM120_MOE_DECODE_MAX_M))
+        )
+        if M <= decode_max_m:
+            if prefetch_handle is not None:
+                slot_topk_i = mgr.finish_decode_prefetch(prefetch_handle)
+            else:
+                slot_topk_i = mgr.acquire_decode_sync(self._slab_layer_idx, topk_i)
+            out = torch.empty((M, K), dtype=x_contig.dtype, device=x_contig.device)
+            if M <= 32:
+                ws_key = (x_contig.device, topk, N, x_contig.dtype)
+                ws_full = _SM120_DECODE_WS.get(ws_key)
+                if ws_full is None:
+                    ws_full = torch.empty(
+                        (32 * topk, N), dtype=x_contig.dtype, device=x_contig.device
+                    )
+                    _SM120_DECODE_WS[ws_key] = ws_full
+                ws = ws_full[: M * topk]
+            else:
+                ws = torch.empty(
+                    (M * topk, N), dtype=x_contig.dtype, device=x_contig.device
+                )
+            meta_ws: torch.Tensor | None = None
+            if (
+                2 <= M <= 32
+                and M * topk <= 512
+                and K <= 4096
+                and os.getenv("VLLM_SM120_MOE_GROUPED", "1") != "0"
+            ):
+                meta_ws = _SM120_META_WS.get(x_contig.device)
+                needed = ((3 * M * topk + 4 + 3) & ~3) + M * K
+                if meta_ws is None or meta_ws.numel() < needed:
+                    meta_ws = torch.empty(
+                        max(needed, (3 * 512 + 8) + 32 * 4096),
+                        dtype=torch.int32,
+                        device=x_contig.device,
+                    )
+                    _SM120_META_WS[x_contig.device] = meta_ws
+            fused_norm = getattr(layer, "_sm120_fused_norm", None)
+            norm_weight = None
+            norm_eps = 1e-6
+            if (
+                fused_norm is not None
+                and K <= 4096
+                and os.getenv("VLLM_SM120_FUSED_MOE_NORM", "1") != "0"
+            ):
+                norm_weight, norm_eps = fused_norm
+                cast("Any", layer)._sm120_fused_norm_applied = True
+            torch.ops._C.mxfp4_w4a16_moe_clamped_relu2_sm120(
+                out,
+                ws,
+                x_contig,
+                mgr.pool_w1,
+                mgr.pool_w1s,
+                mgr.pool_w2,
+                mgr.pool_w2s,
+                topk_w,
+                slot_topk_i,
+                clamp_scale,
+                meta_ws,
+                False,  # linear UE8M0 scales in slab!
+                norm_weight,
+                float(norm_eps),
+            )
+            return out
+
+        # Prefill path: double-buffered 32-expert scratch waves overlapped with
+        # mxfp4_dequant_experts_sm120 + BF16 torch._grouped_mm!
+        if prefetch_handle is not None and prefetch_handle.has_io:
+            mgr.finish_decode_prefetch(prefetch_handle)
+        from vllm.models.mistral.mistral_large5.nvidia.moe import clamped_relu2
+
+        E = mgr.num_experts_per_layer
+        flat_ids = topk_i.reshape(-1)
+        flat_wts = topk_w.reshape(-1)
+        valid_mask = (flat_ids >= 0) & (flat_ids < E)
+        if not bool(valid_mask.all().item()):
+            valid_idx = torch.nonzero(valid_mask, as_tuple=False).squeeze(-1)
+            flat_ids = flat_ids[valid_idx]
+            flat_wts = flat_wts[valid_idx]
+            orig_tok = valid_idx // topk
+        else:
+            orig_tok = torch.arange(
+                M, device=x_contig.device, dtype=torch.int64
+            ).repeat_interleave(topk)
+        if flat_ids.numel() == 0:
+            return torch.zeros_like(x_contig)
+
+        order = torch.argsort(flat_ids)
+        sorted_e = flat_ids[order]
+        sorted_tok = orig_tok[order]
+        sorted_wts = flat_wts[order]
+        uniq_e, counts = torch.unique_consecutive(sorted_e, return_counts=True)
+        uniq_cpu = uniq_e.cpu().tolist()
+        counts_cpu = counts.cpu().tolist()
+        num_active = len(uniq_cpu)
+
+        a_sorted = x_contig.index_select(0, sorted_tok)
+        out_f32 = torch.zeros((M, K), dtype=torch.float32, device=x_contig.device)
+        buf_key = (x_contig.device, N, K, x_contig.dtype)
+        shared_buf = _SM120_PREFILL_BUF.get(buf_key)
+        if shared_buf is None:
+            shared_buf = torch.empty(
+                _SM120_PREFILL_CHUNK_E * N * K,
+                dtype=x_contig.dtype,
+                device=x_contig.device,
+            )
+            _SM120_PREFILL_BUF[buf_key] = shared_buf
+
+        wave_size = mgr.SCRATCH_WAVE_SIZE
+        waves = [
+            uniq_cpu[i : i + wave_size] for i in range(0, num_active, wave_size)
+        ]
+        # Kick off wave 0 immediately on persistent C++ async thread
+        cur_state = mgr.start_prefill_wave(
+            self._slab_layer_idx, 0, waves[0], async_mode=True
+        )
+        tok_start = 0
+        cs = torch.cuda.current_stream(x_contig.device)
+
+        for wi, wave_eids in enumerate(waves):
+            cur_slots = mgr.wait_prefill_wave(cur_state, cs)
+            # Launch wave wi+1 truly concurrently behind wave wi's GPU compute!
+            next_state = None
+            if wi + 1 < len(waves):
+                next_state = mgr.start_prefill_wave(
+                    self._slab_layer_idx, wi + 1, waves[wi + 1], async_mode=True
+                )
+
+            G = len(wave_eids)
+            e_start = wi * wave_size
+            e_end = e_start + G
+            chunk_slots = torch.tensor(
+                cur_slots, dtype=torch.int32, device=x_contig.device
+            )
+            chunk_offs = torch.cumsum(counts[e_start:e_end], dim=0, dtype=torch.int32)
+            chunk_toks = sum(counts_cpu[e_start:e_end])
+            a_chunk = a_sorted[tok_start : tok_start + chunk_toks]
+
+            w1_view = shared_buf[: G * N * K].view(G, N, K)
+            torch.ops._C.mxfp4_dequant_experts_sm120(
+                w1_view, mgr.pool_w1, mgr.pool_w1s, chunk_slots
+            )
+            h = torch._grouped_mm(a_chunk, w1_view.transpose(1, 2), offs=chunk_offs)
+            if clamp_scale > 0.0:
+                h = clamped_relu2(h, clamp_scale)
+            else:
+                h = torch.relu(h).square()
+
+            w2_view = shared_buf[: G * K * N].view(G, K, N)
+            torch.ops._C.mxfp4_dequant_experts_sm120(
+                w2_view, mgr.pool_w2, mgr.pool_w2s, chunk_slots
+            )
+            y = torch._grouped_mm(h, w2_view.transpose(1, 2), offs=chunk_offs)
+            y_f32 = y.float() * sorted_wts[tok_start : tok_start + chunk_toks].unsqueeze(
+                -1
+            )
+            out_f32.index_add_(0, sorted_tok[tok_start : tok_start + chunk_toks], y_f32)
+            mgr.mark_prefill_wave_consumed(wi)
+            tok_start += chunk_toks
+            if next_state is not None:
+                cur_state = next_state
+
+        return out_f32.to(x_contig.dtype)
+
+    def apply(
+        self,
+        layer: RoutedExperts,
+        x: torch.Tensor,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+        shared_experts: Any = None,
+        shared_experts_input: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        assert shared_experts is None, (
+            "MistralStreamingMxfp4MoEMethod expects separate shared experts"
+        )
+        return self.apply_with_prefetch(layer, x, topk_weights, topk_ids, None)
+
+
 ML5_MXFP4_MOE_METHODS = (
+    MistralStreamingMxfp4MoEMethod,
     MistralSm120Mxfp4MoEMethod,
     MistralMxfp4Mxfp8BF16MoEMethod,
     MistralHopperOnlineMxfp4MoEMethod,
@@ -993,7 +1296,7 @@ class MistralModelOptMxfp4Mxfp8RoutedExpertsConfig(ModelOptMxFp8Config):
 
     @classmethod
     def get_min_capability(cls) -> int:
-        return 90
+        return 89
 
     @classmethod
     def from_config(  # type: ignore[override]
@@ -1035,7 +1338,14 @@ class MistralModelOptMxfp4Mxfp8RoutedExpertsConfig(ModelOptMxFp8Config):
         self, layer: torch.nn.Module, prefix: str
     ) -> QuantizeMethodBase | None:
         if isinstance(layer, RoutedExperts) and not self.is_layer_excluded(prefix):
-            if current_platform.is_device_capability_family(120):
+            if os.getenv("VLLM_ML5_EXPERT_SLAB_DIRS", "").strip():
+                if current_platform.has_device_capability(89):
+                    return MistralStreamingMxfp4MoEMethod(
+                        moe=layer.moe_config, prefix=prefix
+                    )
+            if current_platform.is_device_capability_family(120) or (
+                current_platform.is_device_capability(89)
+            ):
                 return MistralSm120Mxfp4MoEMethod(
                     moe=layer.moe_config, packed=self.packed_routed_experts
                 )

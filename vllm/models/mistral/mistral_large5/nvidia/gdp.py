@@ -1220,7 +1220,7 @@ class MistralGDPAttention(GatedDeltaNetAttention):
             return False
         use_sm120_prep = (
             current_platform.is_cuda()
-            and current_platform.is_device_capability_family(120)
+            and current_platform.has_device_capability(89)
             and hasattr(torch.ops._C, "gdn_decode_prep_sm120")
             and os.getenv("VLLM_SM120_GDN_DECODE_PREP", "1") != "0"
             and self.w_decay_beta.weight.dtype in (torch.bfloat16, torch.float16)
@@ -1300,7 +1300,7 @@ class MistralGDPAttention(GatedDeltaNetAttention):
         if (
             (1 + self.num_spec) not in self.cake_windows
             and current_platform.is_cuda()
-            and current_platform.is_device_capability_family(120)
+            and current_platform.has_device_capability(89)
             and hasattr(torch.ops._C, "gdn_decode_prep_sm120")
             and os.getenv("VLLM_SM120_GDN_DECODE_PREP", "1") != "0"
         ):
@@ -1537,7 +1537,7 @@ class MistralGDPAttention(GatedDeltaNetAttention):
             and self.head_k_dim == 128
             and self.head_v_dim % 8 == 0
             and q.dtype in (torch.bfloat16, torch.float16)
-            and current_platform.is_device_capability_family(120)
+            and current_platform.has_device_capability(89)
             and hasattr(torch.ops._C, "gdp_decode_sm120")
         ):
             torch.ops._C.gdp_decode_sm120(
@@ -1612,7 +1612,7 @@ class MistralGDPAttention(GatedDeltaNetAttention):
             and mixed_qkv.stride(1) == 1
             and (mixed_qkv.stride(0) % 4 == 0)
             and (mixed_qkv.data_ptr() & 7) == 0
-            and current_platform.is_device_capability_family(120)
+            and current_platform.has_device_capability(89)
             and hasattr(torch.ops._C, "gdp_conv1d_prep_prefill_sm120")
             and os.getenv("VLLM_SM120_FUSED_GDP_CONV_PREP", "1") != "0"
             and os.getenv("VLLM_SM120_COMPACT_GDP_PREFILL", "1") != "0"
@@ -1863,7 +1863,7 @@ class MistralGDPAttention(GatedDeltaNetAttention):
             and output.dtype in (torch.bfloat16, torch.float16)
             and self.head_v_dim == 64
             and os.getenv("VLLM_SM120_CUDA_ONORM", "1") != "0"
-            and current_platform.is_device_capability_family(120)
+            and current_platform.has_device_capability(89)
             and hasattr(torch.ops._C, "rmsnorm_gated_silu_sm120")
         ):
             normed_out = torch.empty_like(output)
@@ -1887,7 +1887,7 @@ class MistralGDPAttention(GatedDeltaNetAttention):
             and o_in.dtype == torch.bfloat16
             and o_in.shape[1] % 8 == 0
             and os.getenv("VLLM_SM120_BF16_GEMV", "1") != "0"
-            and current_platform.is_device_capability_family(120)
+            and current_platform.has_device_capability(89)
             and hasattr(torch.ops._C, "bf16_w16a16_gemv_sm120")
             and not isinstance(self.o_proj, BaseLayerWithLoRA)
             and getattr(self.o_proj, "bias", None) is None
