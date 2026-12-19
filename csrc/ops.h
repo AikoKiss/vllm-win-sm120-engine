@@ -152,7 +152,25 @@ void bf16_screened_lm_head_argmax_g32(
     torch::stable::Tensor const& w_q8, torch::stable::Tensor const& w_scale_g32,
     torch::stable::Tensor const& w_res_norm, torch::stable::Tensor& ws_ub,
     torch::stable::Tensor& ws_meta_u32, torch::stable::Tensor& ws_cand_ids,
-    torch::stable::Tensor& out_ids, torch::stable::Tensor& out_vals);
+    torch::stable::Tensor& out_ids, torch::stable::Tensor& out_vals,
+    std::optional<torch::stable::Tensor> const& grammar_bitmask = std::nullopt,
+    std::optional<torch::stable::Tensor> const& logit_bitmask_row = std::nullopt);
+
+void bf16_screened_lm_head_sparse_draft(
+    torch::stable::Tensor const& x, torch::stable::Tensor const& w_bf16,
+    torch::stable::Tensor const& w_q8, torch::stable::Tensor const& w_scale_g32,
+    torch::stable::Tensor const& w_res_norm,
+    torch::stable::Tensor const& idx_mapping,
+    torch::stable::Tensor const& allow_sparse,
+    torch::stable::Tensor const& temperature,
+    torch::stable::Tensor const& min_p, torch::stable::Tensor const& seeds,
+    torch::stable::Tensor const& pos, torch::stable::Tensor const& draft_step,
+    torch::stable::Tensor& ws_ub, torch::stable::Tensor& ws_meta_u32,
+    torch::stable::Tensor& ws_cand_ids, torch::stable::Tensor& ws_cand_logits,
+    torch::stable::Tensor& draft_cand_cnt,
+    torch::stable::Tensor& draft_cand_ids,
+    torch::stable::Tensor& draft_cand_probs,
+    torch::stable::Tensor& out_draft_tokens);
 
 void bf16_screened_lm_head_minp_sample(
     torch::stable::Tensor const& x, torch::stable::Tensor const& w_bf16,
@@ -166,9 +184,16 @@ void bf16_screened_lm_head_minp_sample(
     torch::stable::Tensor const& cu_num_logits,
     torch::stable::Tensor const& idx_mapping,
     torch::stable::Tensor const& prefill_len, int64_t num_spec_steps,
-    torch::stable::Tensor& ws_ub, torch::stable::Tensor& ws_meta_u32,
-    torch::stable::Tensor& ws_cand_ids, torch::stable::Tensor& ws_cand_logits,
-    torch::stable::Tensor& out_sampled, torch::stable::Tensor& out_num_sampled);
+    std::optional<torch::stable::Tensor> const& draft_cand_cnt,
+    std::optional<torch::stable::Tensor> const& draft_cand_ids,
+    std::optional<torch::stable::Tensor> const& draft_cand_probs,
+    std::optional<torch::stable::Tensor> const& ws_q_dense,
+    bool use_block_verification, torch::stable::Tensor& ws_ub,
+    torch::stable::Tensor& ws_meta_u32, torch::stable::Tensor& ws_cand_ids,
+    torch::stable::Tensor& ws_cand_logits, torch::stable::Tensor& out_sampled,
+    torch::stable::Tensor& out_num_sampled,
+    std::optional<torch::stable::Tensor> const& grammar_bitmask = std::nullopt,
+    std::optional<torch::stable::Tensor> const& logit_bitmask_row = std::nullopt);
 
 void bf16_lm_head_prepare_screen_int6(torch::stable::Tensor const& w_bf16,
                                       torch::stable::Tensor& w_q6_lo,

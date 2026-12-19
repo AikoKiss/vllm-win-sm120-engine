@@ -140,6 +140,7 @@ __global__ void __launch_bounds__(256)
 //   ws_cand_count[M]   : uint32_t (initialized to 0)
 //   ws_cand_ids[M * MAX_CAND] : int32_t
 constexpr int kMaxCandPerRow = 32768;
+constexpr int kMaxSparseDraft = 8192;
 
 __global__ void __launch_bounds__(256)
     compute_x_norm_and_init_kernel(const __nv_bfloat16* __restrict__ x,
@@ -404,7 +405,7 @@ __global__ void __launch_bounds__(256)
   const int idx = blockIdx.x * blockDim.x + threadIdx.x;
   const int stride = gridDim.x * blockDim.x;
   for (int v = idx; v < V; v += stride) {
-    if (ub_row[v] >= thr) {
+    if (ub_row[v] > -FLT_MAX * 0.5f && ub_row[v] >= thr) {
       uint32_t pos = atomicAdd(&cand_count[m], 1u);
       if (pos < kMaxCandPerRow) {
         out_ids[pos] = v;
@@ -424,7 +425,8 @@ __global__ void __launch_bounds__(256)
         const __nv_bfloat16* __restrict__ w_bf16,
         const uint32_t* __restrict__ cand_count,
         const int32_t* __restrict__ cand_ids, float* __restrict__ partial_buf,
-        int M, int V, int H) {
+        int M, int V, int H, const int32_t* __restrict__ bm_ptr = nullptr,
+        const int32_t* __restrict__ bm_row_map = nullptr, int bm_stride = 0) {
   const int cta = blockIdx.x;
   const int m = blockIdx.y;
   if (m >= M) return;
@@ -432,6 +434,9 @@ __global__ void __launch_bounds__(256)
   const uint32_t raw_cnt = cand_count[m];
   const bool overflow = (raw_cnt > kMaxCandPerRow);
   const int total = overflow ? V : static_cast<int>(raw_cnt);
+  const int b_row = (overflow && bm_ptr != nullptr && bm_row_map != nullptr)
+                        ? bm_row_map[m]
+                        : -1;
 
   float* p_vals = partial_buf + static_cast<int64_t>(m) * V;
   int32_t* p_ids = reinterpret_cast<int32_t*>(p_vals + gridDim.x);
@@ -456,6 +461,11 @@ __global__ void __launch_bounds__(256)
 
   for (int c = cta * 8 + warp; c < total; c += stride) {
     const int v = overflow ? c : ids[c];
+    if (b_row >= 0) {
+      uint32_t word = static_cast<uint32_t>(
+          __ldg(bm_ptr + static_cast<int64_t>(b_row) * bm_stride + (v >> 5)));
+      if (((word >> (v & 31)) & 1u) == 0u) continue;
+    }
     const __nv_bfloat16* w_row = w_bf16 + static_cast<int64_t>(v) * H;
     float dot = 0.0f;
     for (int k = lane * 8; k < H; k += 256) {
@@ -1119,7 +1129,7 @@ __global__ void __launch_bounds__(256)
   const int idx = blockIdx.x * blockDim.x + threadIdx.x;
   const int stride = gridDim.x * blockDim.x;
   for (int v = idx; v < V; v += stride) {
-    if (ub_row[v] >= thr) {
+    if (ub_row[v] > -FLT_MAX * 0.5f && ub_row[v] >= thr) {
       uint32_t pos = atomicAdd(&cand_count[m], 1u);
       if (pos < kMaxCandPerRow) {
         out_ids[pos] = v;
@@ -1317,7 +1327,10 @@ __global__ void __launch_bounds__(256)
                                const float* __restrict__ x_norm_ptr,
                                uint32_t* __restrict__ max_lb_u32,
                                float* __restrict__ ub_buf, int M, int V,
-                               int H) {
+                               int H,
+                               const int32_t* __restrict__ bm_ptr = nullptr,
+                               const int32_t* __restrict__ bm_row_map = nullptr,
+                               int bm_stride = 0) {
   const int warp = threadIdx.x >> 5;
   const int lane = threadIdx.x & 31;
   const int m = blockIdx.y;
@@ -1326,12 +1339,24 @@ __global__ void __launch_bounds__(256)
   const int num_g = H >> 5;
   const __nv_bfloat16* x_row = x + static_cast<int64_t>(m) * H;
   const float xn = x_norm_ptr[m];
+  const int b_row =
+      (bm_ptr != nullptr && bm_row_map != nullptr) ? bm_row_map[m] : -1;
   float local_max_lb = -FLT_MAX;
 
   const int total_warps = gridDim.x * 8;
   const int global_warp = blockIdx.x * 8 + warp;
 
   for (int v = global_warp; v < V; v += total_warps) {
+    if (b_row >= 0) {
+      uint32_t word = static_cast<uint32_t>(
+          __ldg(bm_ptr + static_cast<int64_t>(b_row) * bm_stride + (v >> 5)));
+      if (((word >> (v & 31)) & 1u) == 0u) {
+        if (lane == 0) {
+          ub_buf[static_cast<int64_t>(m) * V + v] = -FLT_MAX;
+        }
+        continue;
+      }
+    }
     const int8_t* q_row = w_q8 + static_cast<int64_t>(v) * H;
     const __half* s_row = w_scale_g32 + static_cast<int64_t>(v) * num_g;
     float est = 0.0f;
@@ -1384,7 +1409,10 @@ __global__ void __launch_bounds__(256)
                                      const float* __restrict__ x_norm_ptr,
                                      uint32_t* __restrict__ max_lb_u32,
                                      float* __restrict__ ub_buf, int M, int V,
-                                     int H) {
+                                     int H,
+                                     const int32_t* __restrict__ bm_ptr = nullptr,
+                                     const int32_t* __restrict__ bm_row_map = nullptr,
+                                     int bm_stride = 0) {
   const int warp = threadIdx.x >> 5;
   const int lane = threadIdx.x & 31;
   const int m0 = blockIdx.y * TILE_M;
@@ -1408,16 +1436,45 @@ __global__ void __launch_bounds__(256)
 
   float xn[TILE_M];
   float local_max_lb[TILE_M];
+  int b_row[TILE_M];
 #pragma unroll
   for (int tm = 0; tm < TILE_M; ++tm) {
-    xn[tm] = (m0 + tm < M) ? x_norm_ptr[m0 + tm] : 0.0f;
+    const bool valid = (m0 + tm < M);
+    xn[tm] = valid ? x_norm_ptr[m0 + tm] : 0.0f;
     local_max_lb[tm] = -FLT_MAX;
+    b_row[tm] = (valid && bm_ptr != nullptr && bm_row_map != nullptr)
+                    ? bm_row_map[m0 + tm]
+                    : -1;
   }
 
   const int total_warps = gridDim.x * 8;
   const int global_warp = blockIdx.x * 8 + warp;
 
   for (int v = global_warp; v < V; v += total_warps) {
+    bool allowed[TILE_M];
+    bool any_allowed = false;
+#pragma unroll
+    for (int tm = 0; tm < TILE_M; ++tm) {
+      bool ok = (m0 + tm < M);
+      if (ok && b_row[tm] >= 0) {
+        uint32_t word = static_cast<uint32_t>(__ldg(
+            bm_ptr + static_cast<int64_t>(b_row[tm]) * bm_stride + (v >> 5)));
+        ok = (((word >> (v & 31)) & 1u) != 0u);
+      }
+      allowed[tm] = ok;
+      any_allowed = any_allowed || ok;
+    }
+    if (!any_allowed) {
+      if (lane == 0) {
+#pragma unroll
+        for (int tm = 0; tm < TILE_M; ++tm) {
+          if (m0 + tm < M) {
+            ub_buf[static_cast<int64_t>(m0 + tm) * V + v] = -FLT_MAX;
+          }
+        }
+      }
+      continue;
+    }
     const int8_t* q_row = w_q8 + static_cast<int64_t>(v) * H;
     const __half* s_row = w_scale_g32 + static_cast<int64_t>(v) * num_g;
     float est[TILE_M];
@@ -1468,11 +1525,15 @@ __global__ void __launch_bounds__(256)
     for (int tm = 0; tm < TILE_M; ++tm) {
       float d = warp_reduce_sum(est[tm]);
       if (lane == 0 && (m0 + tm < M)) {
-        const float margin = xn[tm] * rn;
-        const float lb = d - margin;
-        const float ub = d + margin;
-        ub_buf[static_cast<int64_t>(m0 + tm) * V + v] = ub;
-        if (lb > local_max_lb[tm]) local_max_lb[tm] = lb;
+        if (!allowed[tm]) {
+          ub_buf[static_cast<int64_t>(m0 + tm) * V + v] = -FLT_MAX;
+        } else {
+          const float margin = xn[tm] * rn;
+          const float lb = d - margin;
+          const float ub = d + margin;
+          ub_buf[static_cast<int64_t>(m0 + tm) * V + v] = ub;
+          if (lb > local_max_lb[tm]) local_max_lb[tm] = lb;
+        }
       }
     }
   }
@@ -1523,16 +1584,16 @@ __global__ void __launch_bounds__(256)
   const int idx = blockIdx.x * blockDim.x + threadIdx.x;
   const int stride = gridDim.x * blockDim.x;
   for (int v = idx; v < V; v += stride) {
-    if (ub_row[v] >= thr) {
+    if (ub_row[v] > -FLT_MAX * 0.5f && ub_row[v] >= thr) {
       uint32_t pos = atomicAdd(&cand_count[m], 1u);
       if (pos < kMaxCandPerRow) {
         out_ids[pos] = v;
       }
     }
   }
-  if (idx == 0 && draft_sampled != nullptr) {
-    const int64_t d = draft_sampled[m];
-    if (d >= 0 && d < V && ub_row[d] < thr) {
+  if (idx == 0 && draft_sampled != nullptr && (m + 1) < M) {
+    const int64_t d = draft_sampled[m + 1];
+    if (d >= 0 && d < V && ub_row[d] > -FLT_MAX * 0.5f && ub_row[d] < thr) {
       uint32_t pos = atomicAdd(&cand_count[m], 1u);
       if (pos < kMaxCandPerRow) {
         out_ids[pos] = static_cast<int32_t>(d);
@@ -1571,6 +1632,7 @@ __global__ void __launch_bounds__(256)
 
   const int stride = gridDim.x * 8;
   for (int c = cta * 8 + warp; c < total; c += stride) {
+    if (overflow && out_row[c] <= -FLT_MAX * 0.5f) continue;
     const int v = overflow ? c : ids[c];
     const __nv_bfloat16* w_row = w_bf16 + static_cast<int64_t>(v) * H;
     float dot = 0.0f;
@@ -1597,9 +1659,240 @@ __global__ void __launch_bounds__(256)
   }
 }
 
-// Stage 4: Exact sparse min_p sampling + one-hot speculative rejection verify
-// using parallel Gumbel-Max (100% mathematically identical to exact inverse-CDF
-// softmax over min_p-filtered exact BF16 logits, handles overflow identically).
+// ============================================================================
+// 4b. Sparse Probabilistic min_p MTP Drafting (INT8-g32 Screened, <=8192 supp)
+// ============================================================================
+__global__ void __launch_bounds__(256)
+    filter_sparse_draft_candidates_kernel(
+        const float* __restrict__ ub_buf,
+        const uint32_t* __restrict__ max_lb_u32,
+        const int64_t* __restrict__ idx_mapping,
+        const uint8_t* __restrict__ allow_sparse,
+        const float* __restrict__ temperature,
+        const float* __restrict__ min_p, uint32_t* __restrict__ cand_count,
+        int32_t* __restrict__ cand_ids, int M, int V) {
+  const int r = blockIdx.y;
+  if (r >= M) return;
+  const int64_t req_state = idx_mapping[r];
+  if (req_state < 0) return;
+  const float T = temperature[req_state];
+  const float mp = min_p[req_state];
+  const bool use_sparse =
+      (allow_sparse[req_state] != 0) && (T > 0.0f) && (mp > 0.0f);
+  const float base_lb = ordered_u32_to_float(max_lb_u32[r]);
+  const float thr = use_sparse ? (base_lb + T * logf(mp) - 1e-4f) : base_lb;
+
+  const float* ub_row = ub_buf + static_cast<int64_t>(r) * V;
+  int32_t* out_ids = cand_ids + static_cast<int64_t>(r) * kMaxCandPerRow;
+  const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+  const int stride = gridDim.x * blockDim.x;
+  for (int v = idx; v < V; v += stride) {
+    if (ub_row[v] >= thr) {
+      uint32_t pos = atomicAdd(&cand_count[r], 1u);
+      if (pos < kMaxCandPerRow) {
+        out_ids[pos] = v;
+      }
+    }
+  }
+}
+
+__global__ void __launch_bounds__(256)
+    sparse_draft_finalize_kernel(
+        const uint32_t* __restrict__ cand_count,
+        const int32_t* __restrict__ cand_ids,
+        const float* __restrict__ cand_logits,
+        const float* __restrict__ full_logits_ub,
+        const int64_t* __restrict__ idx_mapping,
+        const uint8_t* __restrict__ allow_sparse,
+        const float* __restrict__ temperature,
+        const float* __restrict__ min_p, const int64_t* __restrict__ seeds,
+        const int64_t* __restrict__ pos_arr,
+        const int64_t* __restrict__ draft_step_ptr,
+        int32_t* __restrict__ draft_cand_cnt,
+        int32_t* __restrict__ draft_cand_ids,
+        float* __restrict__ draft_cand_probs,
+        int64_t* __restrict__ out_draft_tokens, int M, int V, int num_spec) {
+  const int r = blockIdx.x;
+  if (r >= M) return;
+  const int64_t req_state = idx_mapping[r];
+  if (req_state < 0) {
+    if (threadIdx.x == 0) out_draft_tokens[r] = 0;
+    return;
+  }
+
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int step = static_cast<int>(draft_step_ptr[0]);
+  const float T = temperature[req_state];
+  const float mp = min_p[req_state];
+  const uint32_t raw_cnt = cand_count[r];
+  const bool overflow_full = (raw_cnt > kMaxCandPerRow);
+  const bool use_sparse =
+      (allow_sparse[req_state] != 0) && (T > 0.0f) && (mp > 0.0f);
+
+  const int cnt = overflow_full ? V : static_cast<int>(raw_cnt);
+  const float* l_ptr =
+      overflow_full ? (full_logits_ub + static_cast<int64_t>(r) * V)
+                    : (cand_logits + static_cast<int64_t>(r) * kMaxCandPerRow);
+  const int32_t* id_ptr = cand_ids + static_cast<int64_t>(r) * kMaxCandPerRow;
+
+  const int64_t cache_slot = req_state * num_spec + step;
+  int32_t* out_cids = draft_cand_ids + cache_slot * kMaxSparseDraft;
+  float* out_cprobs = draft_cand_probs + cache_slot * kMaxSparseDraft;
+
+  __shared__ float s_f32[8];
+  __shared__ int32_t s_i32[8];
+  __shared__ float s_zmax;
+  __shared__ float s_inv_z;
+  __shared__ uint32_t s_n_surv;
+
+  if (!use_sparse) {
+    // Exact greedy fallback -> draft_cand_cnt = 0 (exact one-hot q = delta_d)
+    float bv = -FLT_MAX;
+    int bi = -1;
+    for (int c = tid; c < cnt; c += 256) {
+      float z = l_ptr[c];
+      int vid = overflow_full ? c : id_ptr[c];
+      if (bi < 0 || z > bv || (z == bv && vid < bi)) {
+        bv = z;
+        bi = vid;
+      }
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+      float ov = __shfl_xor_sync(0xffffffffu, bv, off);
+      int oi = __shfl_xor_sync(0xffffffffu, bi, off);
+      if (oi >= 0 && (bi < 0 || ov > bv || (ov == bv && oi < bi))) {
+        bv = ov;
+        bi = oi;
+      }
+    }
+    if (lane == 0) {
+      s_f32[warp] = bv;
+      s_i32[warp] = bi;
+    }
+    __syncthreads();
+    if (tid == 0) {
+      float fv = -FLT_MAX;
+      int fi = 0;
+#pragma unroll
+      for (int w = 0; w < 8; ++w) {
+        if (s_i32[w] >= 0 &&
+            (w == 0 || s_f32[w] > fv || (s_f32[w] == fv && s_i32[w] < fi))) {
+          fv = s_f32[w];
+          fi = s_i32[w];
+        }
+      }
+      out_draft_tokens[r] = static_cast<int64_t>(fi);
+      draft_cand_cnt[cache_slot] = 0;
+    }
+    return;
+  }
+
+  // Sparse probabilistic min_p draft path
+  const float inv_T = 1.0f / T;
+  const float log_mp = logf(mp);
+  const int64_t seed = seeds[req_state];
+  const int64_t cur_pos = pos_arr[r];
+
+  // Pass 1: exact z_max
+  float local_max = -FLT_MAX;
+  for (int c = tid; c < cnt; c += 256) {
+    local_max = fmaxf(local_max, l_ptr[c]);
+  }
+  local_max = warp_reduce_max(local_max);
+  if (lane == 0) s_f32[warp] = local_max;
+  __syncthreads();
+  if (tid == 0) {
+    float mx = -FLT_MAX;
+#pragma unroll
+    for (int w = 0; w < 8; ++w) mx = fmaxf(mx, s_f32[w]);
+    s_zmax = mx;
+    s_n_surv = 0u;
+  }
+  __syncthreads();
+
+  const float s_max = s_zmax * inv_T;
+  const float s_thr = s_max + log_mp;
+
+  // Pass 2: exact sumexp
+  float local_se = 0.0f;
+  for (int c = tid; c < cnt; c += 256) {
+    float s = l_ptr[c] * inv_T;
+    if (s >= s_thr) {
+      local_se += expf(s - s_max);
+    }
+  }
+  local_se = warp_reduce_sum(local_se);
+  if (lane == 0) s_f32[warp] = local_se;
+  __syncthreads();
+  if (tid == 0) {
+    float se = 0.0f;
+#pragma unroll
+    for (int w = 0; w < 8; ++w) se += s_f32[w];
+    s_inv_z = (se > 0.0f) ? (1.0f / se) : 0.0f;
+  }
+  __syncthreads();
+
+  // Pass 3: compactly store (vid, p_v) and sample draft token via Gumbel-Max
+  const float inv_z = s_inv_z;
+  const uint32_t domain = 0x707u ^ static_cast<uint32_t>(step);
+  float best_g = -FLT_MAX;
+  int best_v = -1;
+  for (int c = tid; c < cnt; c += 256) {
+    float s = l_ptr[c] * inv_T;
+    if (s >= s_thr) {
+      int vid = overflow_full ? c : id_ptr[c];
+      float pv = expf(s - s_max) * inv_z;
+      uint32_t pos = atomicAdd(&s_n_surv, 1u);
+      if (pos < kMaxSparseDraft) {
+        out_cids[pos] = vid;
+        out_cprobs[pos] = pv;
+      }
+      float u =
+          lmh_uniform_open01(seed, cur_pos, static_cast<uint32_t>(vid), domain);
+      float g = s - logf(-logf(u));
+      if (best_v < 0 || g > best_g || (g == best_g && vid < best_v)) {
+        best_g = g;
+        best_v = vid;
+      }
+    }
+  }
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {
+    float og = __shfl_xor_sync(0xffffffffu, best_g, off);
+    int ov = __shfl_xor_sync(0xffffffffu, best_v, off);
+    if (ov >= 0 && (best_v < 0 || og > best_g || (og == best_g && ov < best_v))) {
+      best_g = og;
+      best_v = ov;
+    }
+  }
+  if (lane == 0) {
+    s_f32[warp] = best_g;
+    s_i32[warp] = best_v;
+  }
+  __syncthreads();
+  if (tid == 0) {
+    float fg = -FLT_MAX;
+    int fv = 0;
+#pragma unroll
+    for (int w = 0; w < 8; ++w) {
+      if (s_i32[w] >= 0 &&
+          (w == 0 || s_f32[w] > fg || (s_f32[w] == fg && s_i32[w] < fv))) {
+        fg = s_f32[w];
+        fv = s_i32[w];
+      }
+    }
+    out_draft_tokens[r] = static_cast<int64_t>(fv);
+    draft_cand_cnt[cache_slot] =
+        (s_n_surv <= kMaxSparseDraft) ? static_cast<int32_t>(s_n_surv) : 0;
+  }
+}
+
+// Stage 4: Exact sparse min_p sampling + one-hot OR sparse-probabilistic
+// speculative verification (both Leviathan Standard and Sun et al. Block
+// Verification!). Zero CPU sync, handles rare full-vocab overflow identically.
 __global__ void __launch_bounds__(256)
     sparse_minp_rejection_sample_kernel(
         const uint32_t* __restrict__ cand_count,
@@ -1612,7 +1905,12 @@ __global__ void __launch_bounds__(256)
         const int32_t* __restrict__ prefill_len,
         const float* __restrict__ temperature,
         const float* __restrict__ min_p, const int64_t* __restrict__ seeds,
-        const int64_t* __restrict__ pos_arr, int64_t* __restrict__ out_sampled,
+        const int64_t* __restrict__ pos_arr,
+        const int32_t* __restrict__ draft_cand_cnt,
+        const int32_t* __restrict__ draft_cand_ids,
+        const float* __restrict__ draft_cand_probs,
+        float* __restrict__ ws_q_dense, int use_block_verif,
+        int64_t* __restrict__ out_sampled,
         int32_t* __restrict__ out_num_sampled, int num_reqs, int V,
         int num_spec_steps) {
   const int r = blockIdx.x;
@@ -1626,6 +1924,7 @@ __global__ void __launch_bounds__(256)
   const int row_start = cu_num_logits[r];
   const int row_end = cu_num_logits[r + 1];
   const int n_logits = row_end - row_start;
+  const int num_drafts = n_logits - 1;
   const int pf_len = prefill_len[req_state];
   const float T = temperature[req_state];
   const float inv_T = 1.0f / T;
@@ -1634,7 +1933,6 @@ __global__ void __launch_bounds__(256)
   const int out_stride = num_spec_steps + 1;
   int64_t* out_row = out_sampled + static_cast<int64_t>(r) * out_stride;
 
-  // Chunked prefill check: if the request has not finished prefill, emit 0.
   const int64_t first_pos = pos_arr[row_start];
   const int64_t last_pos = pos_arr[row_end - 1];
   if (last_pos < static_cast<int64_t>(pf_len) - 1) {
@@ -1642,12 +1940,312 @@ __global__ void __launch_bounds__(256)
     return;
   }
 
+  const bool has_sparse_q =
+      (draft_cand_cnt != nullptr && draft_cand_ids != nullptr &&
+       draft_cand_probs != nullptr && ws_q_dense != nullptr);
+
   __shared__ float s_f32[8];
   __shared__ int32_t s_i32[8];
   __shared__ float s_zmax;
+  __shared__ float s_sumexp;
   __shared__ float s_dlogit;
   __shared__ int32_t s_accept;
 
+  if (use_block_verif && num_drafts > 0 && num_drafts <= 8) {
+    // Exact Sun et al. (NeurIPS 2024) Block Verification over sparse min_p!
+    __shared__ int64_t s_d_arr[8];
+    __shared__ int32_t s_qcnt_arr[8];
+    __shared__ float s_zmax_arr[8];
+    __shared__ float s_se_arr[8];
+    __shared__ float s_pd_arr[8];
+    __shared__ float s_pcum_arr[8];
+    __shared__ int32_t s_acc_len;
+
+    // Pass A: compute z_max, sumexp, scatter sparse q, p_d, q_d, p_cum
+    float prev_log_p = 0.0f;
+    for (int step = 0; step < num_drafts; ++step) {
+      const int m = row_start + step;
+      const uint32_t raw_cnt = cand_count[m];
+      const bool overflow = (raw_cnt > kMaxCandPerRow);
+      const int cnt = overflow ? V : static_cast<int>(raw_cnt);
+      const float* l_ptr =
+          overflow ? (full_logits_ub + static_cast<int64_t>(m) * V)
+                   : (cand_logits + static_cast<int64_t>(m) * kMaxCandPerRow);
+      const int32_t* id_ptr = cand_ids + static_cast<int64_t>(m) * kMaxCandPerRow;
+
+      int64_t d = (draft_sampled != nullptr) ? draft_sampled[m + 1] : -1;
+      if (d < 0 || d >= V) d = -1;
+      if (d >= 0 && first_pos < static_cast<int64_t>(pf_len)) d = -1;
+      int32_t q_cnt = 0;
+      if (has_sparse_q && d >= 0) {
+        q_cnt = draft_cand_cnt[static_cast<int64_t>(req_state) * num_spec_steps + step];
+        if (q_cnt < 0 || q_cnt > kMaxSparseDraft) q_cnt = 0;
+      }
+      if (tid == 0) {
+        s_d_arr[step] = d;
+        s_qcnt_arr[step] = q_cnt;
+      }
+      if (q_cnt > 0) {
+        const int64_t cache_slot =
+            static_cast<int64_t>(req_state) * num_spec_steps + step;
+        const int32_t* q_ids = draft_cand_ids + cache_slot * kMaxSparseDraft;
+        const float* q_pr = draft_cand_probs + cache_slot * kMaxSparseDraft;
+        float* q_row = ws_q_dense + static_cast<int64_t>(m) * V;
+        for (int k = tid; k < q_cnt; k += 256) {
+          q_row[q_ids[k]] = q_pr[k];
+        }
+      }
+
+      float local_max = -FLT_MAX;
+      float local_dl = -FLT_MAX;
+      for (int c = tid; c < cnt; c += 256) {
+        float z = l_ptr[c];
+        if (z > local_max) local_max = z;
+        if (d >= 0) {
+          int vid = overflow ? c : id_ptr[c];
+          if (vid == static_cast<int>(d)) local_dl = z;
+        }
+      }
+      local_max = warp_reduce_max(local_max);
+      if (lane == 0) s_f32[warp] = local_max;
+      __syncthreads();
+      if (tid == 0) {
+        float mx = -FLT_MAX;
+#pragma unroll
+        for (int w = 0; w < 8; ++w) mx = fmaxf(mx, s_f32[w]);
+        s_zmax = mx;
+        s_zmax_arr[step] = mx;
+      }
+      __syncthreads();
+      local_dl = warp_reduce_max(local_dl);
+      if (lane == 0) s_f32[warp] = local_dl;
+      __syncthreads();
+      if (tid == 0) {
+        float dl = -FLT_MAX;
+#pragma unroll
+        for (int w = 0; w < 8; ++w) dl = fmaxf(dl, s_f32[w]);
+        s_dlogit = dl;
+      }
+      __syncthreads();
+
+      const float s_max = s_zmax * inv_T;
+      const float s_thr = s_max + log_mp;
+      float local_se = 0.0f;
+      for (int c = tid; c < cnt; c += 256) {
+        float s = l_ptr[c] * inv_T;
+        if (s >= s_thr) local_se += expf(s - s_max);
+      }
+      local_se = warp_reduce_sum(local_se);
+      if (lane == 0) s_f32[warp] = local_se;
+      __syncthreads();
+      if (tid == 0) {
+        float se = 0.0f;
+#pragma unroll
+        for (int w = 0; w < 8; ++w) se += s_f32[w];
+        s_se_arr[step] = se;
+        float sd = s_dlogit * inv_T;
+        float p_d = (d >= 0 && sd >= s_thr && se > 0.0f) ? (expf(sd - s_max) / se) : 0.0f;
+        s_pd_arr[step] = p_d;
+        float q_d = 1.0f;
+        if (q_cnt > 0 && d >= 0) {
+          q_d = ws_q_dense[static_cast<int64_t>(m) * V + d];
+        }
+        if (d < 0) {
+          s_pcum_arr[step] = 0.0f;
+          prev_log_p = -FLT_MAX;
+        } else if (p_d > 0.0f && q_d > 0.0f && prev_log_p > -1e30f) {
+          prev_log_p = fminf(prev_log_p + logf(p_d) - logf(q_d), 0.0f);
+          s_pcum_arr[step] = expf(prev_log_p);
+        } else {
+          prev_log_p = -FLT_MAX;
+          s_pcum_arr[step] = 0.0f;
+        }
+      }
+      __syncthreads();
+    }
+
+    // Pass B: Sun et al. backward-recoverable joint acceptance length
+    if (tid == 0) s_acc_len = 0;
+    __syncthreads();
+    for (int i = 0; i < num_drafts; ++i) {
+      if (s_d_arr[i] < 0) break;
+      const float p_cum_i = s_pcum_arr[i];
+      float h_i = p_cum_i;
+      if (i < num_drafts - 1 && s_d_arr[i + 1] >= 0) {
+        const int m_next = row_start + i + 1;
+        const int32_t q_cnt_n = s_qcnt_arr[i + 1];
+        float R = 0.0f;
+        if (q_cnt_n == 0) {
+          R = p_cum_i * (1.0f - s_pd_arr[i + 1]);
+        } else {
+          const uint32_t raw_cnt_n = cand_count[m_next];
+          const bool ovf_n = (raw_cnt_n > kMaxCandPerRow);
+          const int cnt_n = ovf_n ? V : static_cast<int>(raw_cnt_n);
+          const float* l_n =
+              ovf_n ? (full_logits_ub + static_cast<int64_t>(m_next) * V)
+                    : (cand_logits + static_cast<int64_t>(m_next) * kMaxCandPerRow);
+          const int32_t* id_n = cand_ids + static_cast<int64_t>(m_next) * kMaxCandPerRow;
+          const float* q_row_n = ws_q_dense + static_cast<int64_t>(m_next) * V;
+          const float s_max_n = s_zmax_arr[i + 1] * inv_T;
+          const float s_thr_n = s_max_n + log_mp;
+          const float inv_se_n = (s_se_arr[i + 1] > 0.0f) ? (1.0f / s_se_arr[i + 1]) : 0.0f;
+          float local_R = 0.0f;
+          for (int c = tid; c < cnt_n; c += 256) {
+            float s = l_n[c] * inv_T;
+            if (s >= s_thr_n) {
+              int vid = ovf_n ? c : id_n[c];
+              float pv = expf(s - s_max_n) * inv_se_n;
+              float qv = q_row_n[vid];
+              float diff = p_cum_i * pv - qv;
+              if (diff > 0.0f) local_R += diff;
+            }
+          }
+          local_R = warp_reduce_sum(local_R);
+          if (lane == 0) s_f32[warp] = local_R;
+          __syncthreads();
+          if (tid == 0) {
+            float total_R = 0.0f;
+#pragma unroll
+            for (int w = 0; w < 8; ++w) total_R += s_f32[w];
+            s_sumexp = total_R;
+          }
+          __syncthreads();
+          R = s_sumexp;
+        }
+        const float denom = R + 1.0f - p_cum_i;
+        h_i = (denom > 0.0f) ? (R / denom) : 1.0f;
+      }
+      if (tid == 0) {
+        float u = lmh_uniform_open01(seed, pos_arr[row_start + i], 0u,
+                                     0x401u ^ static_cast<uint32_t>(i));
+        if (u <= h_i) s_acc_len = i + 1;
+      }
+      __syncthreads();
+    }
+
+    // Store accepted drafts
+    const int tau = s_acc_len;
+    if (tid == 0) {
+      for (int i = 0; i < tau; ++i) out_row[i] = s_d_arr[i];
+    }
+
+    // Pass C: exact resample at tau (or bonus token if tau == num_drafts)
+    const int m_res = row_start + tau;
+    const uint32_t raw_cnt_r = cand_count[m_res];
+    const bool ovf_r = (raw_cnt_r > kMaxCandPerRow);
+    const int cnt_r = ovf_r ? V : static_cast<int>(raw_cnt_r);
+    const float* l_r =
+        ovf_r ? (full_logits_ub + static_cast<int64_t>(m_res) * V)
+              : (cand_logits + static_cast<int64_t>(m_res) * kMaxCandPerRow);
+    const int32_t* id_r = cand_ids + static_cast<int64_t>(m_res) * kMaxCandPerRow;
+    const int64_t cur_pos = pos_arr[m_res];
+
+    float zmax_r = -FLT_MAX;
+    float inv_se_r = 0.0f;
+    bool is_bonus = (tau == num_drafts || s_d_arr[tau] < 0);
+    int32_t q_cnt_r = (!is_bonus) ? s_qcnt_arr[tau] : 0;
+    if (is_bonus) {
+      float lm = -FLT_MAX;
+      for (int c = tid; c < cnt_r; c += 256) lm = fmaxf(lm, l_r[c]);
+      lm = warp_reduce_max(lm);
+      if (lane == 0) s_f32[warp] = lm;
+      __syncthreads();
+      if (tid == 0) {
+        float mx = -FLT_MAX;
+#pragma unroll
+        for (int w = 0; w < 8; ++w) mx = fmaxf(mx, s_f32[w]);
+        s_zmax = mx;
+      }
+      __syncthreads();
+      zmax_r = s_zmax;
+    } else {
+      zmax_r = s_zmax_arr[tau];
+      inv_se_r = (s_se_arr[tau] > 0.0f) ? (1.0f / s_se_arr[tau]) : 0.0f;
+    }
+    const float s_max_r = zmax_r * inv_T;
+    const float s_thr_r = s_max_r + log_mp;
+    const float p_prefix = (tau == 0) ? 1.0f : s_pcum_arr[tau - 1];
+    const float* q_row_r =
+        (q_cnt_r > 0) ? (ws_q_dense + static_cast<int64_t>(m_res) * V) : nullptr;
+    const int64_t d_res = is_bonus ? -1 : s_d_arr[tau];
+    const uint32_t domain = is_bonus ? 0x303u : 0x505u;
+
+    float best_g = -FLT_MAX;
+    int best_v = -1;
+    for (int c = tid; c < cnt_r; c += 256) {
+      float s = l_r[c] * inv_T;
+      if (s >= s_thr_r) {
+        int vid = ovf_r ? c : id_r[c];
+        float log_w = s;
+        if (!is_bonus) {
+          if (q_cnt_r == 0) {
+            if (vid == static_cast<int>(d_res)) continue;
+          } else {
+            float pv = expf(s - s_max_r) * inv_se_r;
+            float qv = q_row_r[vid];
+            float diff = p_prefix * pv - qv;
+            if (diff <= 0.0f) continue;
+            log_w = logf(diff);
+          }
+        }
+        float u = lmh_uniform_open01(seed, cur_pos, static_cast<uint32_t>(vid),
+                                     domain);
+        float g = log_w - logf(-logf(u));
+        if (best_v < 0 || g > best_g || (g == best_g && vid < best_v)) {
+          best_g = g;
+          best_v = vid;
+        }
+      }
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+      float og = __shfl_xor_sync(0xffffffffu, best_g, off);
+      int ov = __shfl_xor_sync(0xffffffffu, best_v, off);
+      if (ov >= 0 && (best_v < 0 || og > best_g || (og == best_g && ov < best_v))) {
+        best_g = og;
+        best_v = ov;
+      }
+    }
+    if (lane == 0) {
+      s_f32[warp] = best_g;
+      s_i32[warp] = best_v;
+    }
+    __syncthreads();
+    if (tid == 0) {
+      float fg = -FLT_MAX;
+      int fv = -1;
+#pragma unroll
+      for (int w = 0; w < 8; ++w) {
+        if (s_i32[w] >= 0 &&
+            (fv < 0 || s_f32[w] > fg || (s_f32[w] == fg && s_i32[w] < fv))) {
+          fg = s_f32[w];
+          fv = s_i32[w];
+        }
+      }
+      if (fv < 0) fv = (d_res >= 0) ? static_cast<int>(d_res) : 0;
+      out_row[tau] = static_cast<int64_t>(fv);
+      out_num_sampled[r] = tau + 1;
+    }
+
+    // Clear every scattered sparse q entry back to exact 0.0f!
+    if (has_sparse_q) {
+      for (int step = 0; step < num_drafts; ++step) {
+        int32_t q_cnt = s_qcnt_arr[step];
+        if (q_cnt > 0) {
+          const int64_t cache_slot =
+              static_cast<int64_t>(req_state) * num_spec_steps + step;
+          const int32_t* q_ids = draft_cand_ids + cache_slot * kMaxSparseDraft;
+          float* q_row = ws_q_dense + static_cast<int64_t>(row_start + step) * V;
+          for (int k = tid; k < q_cnt; k += 256) {
+            q_row[q_ids[k]] = 0.0f;
+          }
+        }
+      }
+    }
+    return;
+  }
+
+  // Standard Leviathan et al. path (handles both one-hot and sparse prob q!)
   int emitted = 0;
   for (int step = 0; step < n_logits; ++step) {
     const int m = row_start + step;
@@ -1662,12 +2260,28 @@ __global__ void __launch_bounds__(256)
 
     const bool has_draft = (step < n_logits - 1);
     int64_t d = -1;
+    int32_t q_cnt = 0;
     if (has_draft && draft_sampled != nullptr) {
-      d = draft_sampled[m];
-      // Placeholder drafts inside prefill are rejected.
-      if (d >= 0 && step > 0 && first_pos < static_cast<int64_t>(pf_len)) {
+      d = draft_sampled[m + 1];
+      if (d < 0 || d >= V) d = -1;
+      if (d >= 0 && first_pos < static_cast<int64_t>(pf_len)) {
         d = -1;
       }
+      if (has_sparse_q && d >= 0) {
+        q_cnt = draft_cand_cnt[static_cast<int64_t>(req_state) * num_spec_steps + step];
+        if (q_cnt < 0 || q_cnt > kMaxSparseDraft) q_cnt = 0;
+      }
+    }
+
+    float* q_row = nullptr;
+    const int32_t* q_ids = nullptr;
+    if (q_cnt > 0) {
+      const int64_t cache_slot =
+          static_cast<int64_t>(req_state) * num_spec_steps + step;
+      q_ids = draft_cand_ids + cache_slot * kMaxSparseDraft;
+      const float* q_pr = draft_cand_probs + cache_slot * kMaxSparseDraft;
+      q_row = ws_q_dense + static_cast<int64_t>(m) * V;
+      for (int k = tid; k < q_cnt; k += 256) q_row[q_ids[k]] = q_pr[k];
     }
 
     // Pass 1: exact z_max over candidates (and draft logit if present)
@@ -1682,10 +2296,7 @@ __global__ void __launch_bounds__(256)
       }
     }
     local_max = warp_reduce_max(local_max);
-    local_dl = warp_reduce_max(local_dl);
-    if (lane == 0) {
-      s_f32[warp] = local_max;
-    }
+    if (lane == 0) s_f32[warp] = local_max;
     __syncthreads();
     if (tid == 0) {
       float mx = -FLT_MAX;
@@ -1694,9 +2305,8 @@ __global__ void __launch_bounds__(256)
       s_zmax = mx;
     }
     __syncthreads();
-    if (lane == 0) {
-      s_f32[warp] = local_dl;
-    }
+    local_dl = warp_reduce_max(local_dl);
+    if (lane == 0) s_f32[warp] = local_dl;
     __syncthreads();
     if (tid == 0) {
       float dl = -FLT_MAX;
@@ -1708,25 +2318,18 @@ __global__ void __launch_bounds__(256)
 
     const float s_max = s_zmax * inv_T;
     const float s_thr = s_max + log_mp;
-
-    // For speculative draft positions, run exact one-hot accept/reject test
     bool need_sample = true;
     bool exclude_draft = false;
+    float inv_se = 0.0f;
     if (has_draft) {
       if (d < 0) {
-        // Placeholder draft: stop emitting here (wait, rejected at step)
-        if (tid == 0) {
-          s_accept = 0;
-        }
+        if (tid == 0) s_accept = 0;
         __syncthreads();
-        exclude_draft = false;
       } else {
         float local_se = 0.0f;
         for (int c = tid; c < cnt; c += 256) {
           float s = l_ptr[c] * inv_T;
-          if (s >= s_thr) {
-            local_se += expf(s - s_max);
-          }
+          if (s >= s_thr) local_se += expf(s - s_max);
         }
         local_se = warp_reduce_sum(local_se);
         if (lane == 0) s_f32[warp] = local_se;
@@ -1735,12 +2338,16 @@ __global__ void __launch_bounds__(256)
           float se = 0.0f;
 #pragma unroll
           for (int w = 0; w < 8; ++w) se += s_f32[w];
+          s_sumexp = se;
           float sd = s_dlogit * inv_T;
           float p_d = (sd >= s_thr && se > 0.0f) ? (expf(sd - s_max) / se) : 0.0f;
+          float q_d = (q_cnt > 0) ? q_row[d] : 1.0f;
+          float ratio = (q_d > 0.0f) ? fminf(p_d / q_d, 1.0f) : 0.0f;
           float u = lmh_uniform_open01(seed, cur_pos, 0u, 0x101u);
-          s_accept = (u < p_d) ? 1 : 0;
+          s_accept = (u < ratio) ? 1 : 0;
         }
         __syncthreads();
+        inv_se = (s_sumexp > 0.0f) ? (1.0f / s_sumexp) : 0.0f;
         if (s_accept) {
           if (tid == 0) out_row[step] = d;
           emitted = step + 1;
@@ -1752,8 +2359,6 @@ __global__ void __launch_bounds__(256)
     }
 
     if (need_sample) {
-      // Exact Gumbel-Max sampling over unmasked min_p tokens
-      // (excluding draft token d on rejection -> exact residual distribution!).
       const uint32_t domain = exclude_draft ? 0x202u : 0x303u;
       float best_g = -FLT_MAX;
       int best_v = -1;
@@ -1761,10 +2366,21 @@ __global__ void __launch_bounds__(256)
         float s = l_ptr[c] * inv_T;
         if (s >= s_thr) {
           int vid = overflow ? c : id_ptr[c];
-          if (exclude_draft && vid == static_cast<int>(d)) continue;
+          float log_w = s;
+          if (exclude_draft) {
+            if (q_cnt == 0) {
+              if (vid == static_cast<int>(d)) continue;
+            } else {
+              float pv = expf(s - s_max) * inv_se;
+              float qv = q_row[vid];
+              float diff = pv - qv;
+              if (diff <= 0.0f) continue;
+              log_w = logf(diff);
+            }
+          }
           float u = lmh_uniform_open01(seed, cur_pos, static_cast<uint32_t>(vid),
                                        domain);
-          float g = s - logf(-logf(u));
+          float g = log_w - logf(-logf(u));
           if (best_v < 0 || g > best_g || (g == best_g && vid < best_v)) {
             best_g = g;
             best_v = vid;
@@ -1796,19 +2412,24 @@ __global__ void __launch_bounds__(256)
             fv = s_i32[w];
           }
         }
-        // Fallback only if draft had probability 1.0 (should be unreachable).
         if (fv < 0) fv = (d >= 0) ? static_cast<int>(d) : 0;
         out_row[step] = static_cast<int64_t>(fv);
       }
       __syncthreads();
+    }
+
+    // Always clear sparse q entries for row m before moving on or breaking!
+    if (q_cnt > 0) {
+      for (int k = tid; k < q_cnt; k += 256) q_row[q_ids[k]] = 0.0f;
+    }
+
+    if (need_sample) {
       emitted = step + 1;
       break;
     }
   }
 
-  if (tid == 0) {
-    out_num_sampled[r] = emitted;
-  }
+  if (tid == 0) out_num_sampled[r] = emitted;
 }
 
 // ----------------------------------------------------------------------------
@@ -2441,7 +3062,9 @@ void bf16_screened_lm_head_argmax_g32(
     torch::stable::Tensor const& w_q8, torch::stable::Tensor const& w_scale_g32,
     torch::stable::Tensor const& w_res_norm, torch::stable::Tensor& ws_ub,
     torch::stable::Tensor& ws_meta_u32, torch::stable::Tensor& ws_cand_ids,
-    torch::stable::Tensor& out_ids, torch::stable::Tensor& out_vals) {
+    torch::stable::Tensor& out_ids, torch::stable::Tensor& out_vals,
+    std::optional<torch::stable::Tensor> const& grammar_bitmask,
+    std::optional<torch::stable::Tensor> const& logit_bitmask_row) {
   using torch::headeronly::ScalarType;
   const int M = static_cast<int>(x.size(0));
   const int H = static_cast<int>(x.size(1));
@@ -2449,6 +3072,116 @@ void bf16_screened_lm_head_argmax_g32(
   STD_TORCH_CHECK(H % 32 == 0 && w_bf16.size(1) == H &&
                       w_scale_g32.scalar_type() == ScalarType::Half,
                   "bf16_screened_lm_head_argmax_g32: invalid shapes/dtypes");
+  if (M == 0) return;
+
+  const int32_t* bm_ptr = nullptr;
+  const int32_t* bm_row_map = nullptr;
+  int bm_stride = 0;
+  if (grammar_bitmask.has_value() && logit_bitmask_row.has_value()) {
+    STD_TORCH_CHECK(grammar_bitmask->is_cuda() &&
+                        grammar_bitmask->scalar_type() == ScalarType::Int &&
+                        logit_bitmask_row->is_cuda() &&
+                        logit_bitmask_row->scalar_type() == ScalarType::Int &&
+                        logit_bitmask_row->numel() >= M,
+                    "bf16_screened_lm_head_argmax_g32: invalid grammar bitmask");
+    bm_ptr = static_cast<const int32_t*>(grammar_bitmask->data_ptr());
+    bm_row_map = static_cast<const int32_t*>(logit_bitmask_row->data_ptr());
+    bm_stride = static_cast<int>(grammar_bitmask->stride(0));
+  }
+
+  torch::stable::accelerator::DeviceGuard dg(x.get_device_index());
+  cudaStream_t stream = get_current_cuda_stream(x.get_device_index());
+
+  float* x_norm_ptr = static_cast<float*>(ws_meta_u32.data_ptr());
+  uint32_t* max_lb_ptr = static_cast<uint32_t*>(ws_meta_u32.data_ptr()) + M;
+  uint32_t* cand_cnt_ptr = static_cast<uint32_t*>(ws_meta_u32.data_ptr()) + 2 * M;
+
+  vllm::basalt_lmhead::compute_x_norm_and_init_kernel<<<M, 256, 0, stream>>>(
+      static_cast<const __nv_bfloat16*>(x.data_ptr()), x_norm_ptr, max_lb_ptr,
+      cand_cnt_ptr, M, H);
+
+  int grid_x = min((V + 7) / 8, 512);
+  const __nv_bfloat16* x_p = static_cast<const __nv_bfloat16*>(x.data_ptr());
+  const int8_t* wq_p = static_cast<const int8_t*>(w_q8.data_ptr());
+  const __half* ws_p = static_cast<const __half*>(w_scale_g32.data_ptr());
+  const float* wr_p = static_cast<const float*>(w_res_norm.data_ptr());
+  float* ub_p = static_cast<float*>(ws_ub.data_ptr());
+  if (M == 1 || H > 4096) {
+    vllm::basalt_lmhead::screen_q8_g32_pass1_kernel<<<dim3(grid_x, M), 256, 0, stream>>>(
+        x_p, wq_p, ws_p, wr_p, x_norm_ptr, max_lb_ptr, ub_p, M, V, H,
+        bm_ptr, bm_row_map, bm_stride);
+  } else if (M <= 2) {
+    size_t smem = static_cast<size_t>(2) * H * sizeof(__nv_bfloat16);
+    vllm::basalt_lmhead::screen_q8_g32_pass1_tiled_kernel<2>
+        <<<dim3(grid_x, (M + 1) / 2), 256, smem, stream>>>(
+            x_p, wq_p, ws_p, wr_p, x_norm_ptr, max_lb_ptr, ub_p, M, V, H,
+            bm_ptr, bm_row_map, bm_stride);
+  } else if (M <= 4 || H > 2048) {
+    size_t smem = static_cast<size_t>(4) * H * sizeof(__nv_bfloat16);
+    vllm::basalt_lmhead::screen_q8_g32_pass1_tiled_kernel<4>
+        <<<dim3(grid_x, (M + 3) / 4), 256, smem, stream>>>(
+            x_p, wq_p, ws_p, wr_p, x_norm_ptr, max_lb_ptr, ub_p, M, V, H,
+            bm_ptr, bm_row_map, bm_stride);
+  } else {
+    size_t smem = static_cast<size_t>(8) * H * sizeof(__nv_bfloat16);
+    vllm::basalt_lmhead::screen_q8_g32_pass1_tiled_kernel<8>
+        <<<dim3(grid_x, (M + 7) / 8), 256, smem, stream>>>(
+            x_p, wq_p, ws_p, wr_p, x_norm_ptr, max_lb_ptr, ub_p, M, V, H,
+            bm_ptr, bm_row_map, bm_stride);
+  }
+
+  int filter_grid = min((V + 255) / 256, 256);
+  vllm::basalt_lmhead::filter_candidates_kernel<<<dim3(filter_grid, M), 256, 0, stream>>>(
+      static_cast<const float*>(ws_ub.data_ptr()), max_lb_ptr, cand_cnt_ptr,
+      static_cast<int32_t*>(ws_cand_ids.data_ptr()), M, V);
+
+  int refine_ctas = min(64, max(1, V / 2));
+  vllm::basalt_lmhead::refine_exact_bf16_argmax_parallel_kernel<<<
+      dim3(refine_ctas, M), 256, 0, stream>>>(
+      static_cast<const __nv_bfloat16*>(x.data_ptr()),
+      static_cast<const __nv_bfloat16*>(w_bf16.data_ptr()), cand_cnt_ptr,
+      static_cast<const int32_t*>(ws_cand_ids.data_ptr()),
+      static_cast<float*>(ws_ub.data_ptr()), M, V, H,
+      bm_ptr, bm_row_map, bm_stride);
+  vllm::basalt_lmhead::refine_exact_bf16_argmax_reduce_kernel<<<
+      M, 64, 0, stream>>>(static_cast<const float*>(ws_ub.data_ptr()),
+                          static_cast<int64_t*>(out_ids.data_ptr()),
+                          static_cast<float*>(out_vals.data_ptr()), M, V,
+                          refine_ctas);
+  STD_TORCH_CHECK(cudaGetLastError() == cudaSuccess,
+                  "bf16_screened_lm_head_argmax_g32 launch failed");
+}
+
+void bf16_screened_lm_head_sparse_draft(
+    torch::stable::Tensor const& x, torch::stable::Tensor const& w_bf16,
+    torch::stable::Tensor const& w_q8, torch::stable::Tensor const& w_scale_g32,
+    torch::stable::Tensor const& w_res_norm,
+    torch::stable::Tensor const& idx_mapping,
+    torch::stable::Tensor const& allow_sparse,
+    torch::stable::Tensor const& temperature,
+    torch::stable::Tensor const& min_p, torch::stable::Tensor const& seeds,
+    torch::stable::Tensor const& pos, torch::stable::Tensor const& draft_step,
+    torch::stable::Tensor& ws_ub, torch::stable::Tensor& ws_meta_u32,
+    torch::stable::Tensor& ws_cand_ids, torch::stable::Tensor& ws_cand_logits,
+    torch::stable::Tensor& draft_cand_cnt,
+    torch::stable::Tensor& draft_cand_ids,
+    torch::stable::Tensor& draft_cand_probs,
+    torch::stable::Tensor& out_draft_tokens) {
+  using torch::headeronly::ScalarType;
+  const int M = static_cast<int>(x.size(0));
+  const int H = static_cast<int>(x.size(1));
+  const int V = static_cast<int>(w_bf16.size(0));
+  const int num_spec = static_cast<int>(draft_cand_cnt.size(1));
+  STD_TORCH_CHECK(x.is_cuda() && x.scalar_type() == ScalarType::BFloat16 &&
+                      w_bf16.scalar_type() == ScalarType::BFloat16 &&
+                      w_scale_g32.scalar_type() == ScalarType::Half &&
+                      idx_mapping.scalar_type() == ScalarType::Long &&
+                      allow_sparse.scalar_type() == ScalarType::Byte &&
+                      seeds.scalar_type() == ScalarType::Long &&
+                      pos.scalar_type() == ScalarType::Long &&
+                      draft_step.scalar_type() == ScalarType::Long &&
+                      H % 32 == 0 && w_bf16.size(1) == H,
+                  "bf16_screened_lm_head_sparse_draft: invalid shapes/dtypes");
   if (M == 0) return;
 
   torch::stable::accelerator::DeviceGuard dg(x.get_device_index());
@@ -2488,25 +3221,39 @@ void bf16_screened_lm_head_argmax_g32(
             x_p, wq_p, ws_p, wr_p, x_norm_ptr, max_lb_ptr, ub_p, M, V, H);
   }
 
-  int filter_grid = min((V + 255) / 256, 256);
-  vllm::basalt_lmhead::filter_candidates_kernel<<<dim3(filter_grid, M), 256, 0, stream>>>(
-      static_cast<const float*>(ws_ub.data_ptr()), max_lb_ptr, cand_cnt_ptr,
+  const int filter_grid = min((V + 255) / 256, 256);
+  vllm::basalt_lmhead::filter_sparse_draft_candidates_kernel<<<
+      dim3(filter_grid, M), 256, 0, stream>>>(
+      ub_p, max_lb_ptr, static_cast<const int64_t*>(idx_mapping.data_ptr()),
+      static_cast<const uint8_t*>(allow_sparse.data_ptr()),
+      static_cast<const float*>(temperature.data_ptr()),
+      static_cast<const float*>(min_p.data_ptr()), cand_cnt_ptr,
       static_cast<int32_t*>(ws_cand_ids.data_ptr()), M, V);
 
-  int refine_ctas = min(64, max(1, V / 2));
-  vllm::basalt_lmhead::refine_exact_bf16_argmax_parallel_kernel<<<
+  const int refine_ctas = min(256, max(1, V / 2));
+  vllm::basalt_lmhead::refine_exact_bf16_minp_kernel<<<
       dim3(refine_ctas, M), 256, 0, stream>>>(
-      static_cast<const __nv_bfloat16*>(x.data_ptr()),
-      static_cast<const __nv_bfloat16*>(w_bf16.data_ptr()), cand_cnt_ptr,
+      x_p, static_cast<const __nv_bfloat16*>(w_bf16.data_ptr()), cand_cnt_ptr,
       static_cast<const int32_t*>(ws_cand_ids.data_ptr()),
-      static_cast<float*>(ws_ub.data_ptr()), M, V, H);
-  vllm::basalt_lmhead::refine_exact_bf16_argmax_reduce_kernel<<<
-      M, 64, 0, stream>>>(static_cast<const float*>(ws_ub.data_ptr()),
-                          static_cast<int64_t*>(out_ids.data_ptr()),
-                          static_cast<float*>(out_vals.data_ptr()), M, V,
-                          refine_ctas);
+      static_cast<float*>(ws_cand_logits.data_ptr()), ub_p, M, V, H);
+
+  vllm::basalt_lmhead::sparse_draft_finalize_kernel<<<M, 256, 0, stream>>>(
+      cand_cnt_ptr, static_cast<const int32_t*>(ws_cand_ids.data_ptr()),
+      static_cast<const float*>(ws_cand_logits.data_ptr()), ub_p,
+      static_cast<const int64_t*>(idx_mapping.data_ptr()),
+      static_cast<const uint8_t*>(allow_sparse.data_ptr()),
+      static_cast<const float*>(temperature.data_ptr()),
+      static_cast<const float*>(min_p.data_ptr()),
+      static_cast<const int64_t*>(seeds.data_ptr()),
+      static_cast<const int64_t*>(pos.data_ptr()),
+      static_cast<const int64_t*>(draft_step.data_ptr()),
+      static_cast<int32_t*>(draft_cand_cnt.data_ptr()),
+      static_cast<int32_t*>(draft_cand_ids.data_ptr()),
+      static_cast<float*>(draft_cand_probs.data_ptr()),
+      static_cast<int64_t*>(out_draft_tokens.data_ptr()), M, V, num_spec);
+
   STD_TORCH_CHECK(cudaGetLastError() == cudaSuccess,
-                  "bf16_screened_lm_head_argmax_g32 launch failed");
+                  "bf16_screened_lm_head_sparse_draft launch failed");
 }
 
 void bf16_screened_lm_head_minp_sample(
@@ -2521,9 +3268,16 @@ void bf16_screened_lm_head_minp_sample(
     torch::stable::Tensor const& cu_num_logits,
     torch::stable::Tensor const& idx_mapping,
     torch::stable::Tensor const& prefill_len, int64_t num_spec_steps,
-    torch::stable::Tensor& ws_ub, torch::stable::Tensor& ws_meta_u32,
-    torch::stable::Tensor& ws_cand_ids, torch::stable::Tensor& ws_cand_logits,
-    torch::stable::Tensor& out_sampled, torch::stable::Tensor& out_num_sampled) {
+    std::optional<torch::stable::Tensor> const& draft_cand_cnt,
+    std::optional<torch::stable::Tensor> const& draft_cand_ids,
+    std::optional<torch::stable::Tensor> const& draft_cand_probs,
+    std::optional<torch::stable::Tensor> const& ws_q_dense,
+    bool use_block_verification, torch::stable::Tensor& ws_ub,
+    torch::stable::Tensor& ws_meta_u32, torch::stable::Tensor& ws_cand_ids,
+    torch::stable::Tensor& ws_cand_logits, torch::stable::Tensor& out_sampled,
+    torch::stable::Tensor& out_num_sampled,
+    std::optional<torch::stable::Tensor> const& grammar_bitmask,
+    std::optional<torch::stable::Tensor> const& logit_bitmask_row) {
   using torch::headeronly::ScalarType;
   const int M = static_cast<int>(x.size(0));
   const int H = static_cast<int>(x.size(1));
@@ -2532,6 +3286,13 @@ void bf16_screened_lm_head_minp_sample(
   STD_TORCH_CHECK(x.is_cuda() && x.scalar_type() == ScalarType::BFloat16 &&
                       w_bf16.scalar_type() == ScalarType::BFloat16 &&
                       w_scale_g32.scalar_type() == ScalarType::Half &&
+                      expanded_idx_mapping.scalar_type() == ScalarType::Int &&
+                      seeds.scalar_type() == ScalarType::Long &&
+                      pos.scalar_type() == ScalarType::Long &&
+                      draft_sampled.scalar_type() == ScalarType::Long &&
+                      cu_num_logits.scalar_type() == ScalarType::Int &&
+                      idx_mapping.scalar_type() == ScalarType::Int &&
+                      prefill_len.scalar_type() == ScalarType::Int &&
                       H % 32 == 0 && w_bf16.size(1) == H,
                   "bf16_screened_lm_head_minp_sample: invalid shapes/dtypes");
   STD_TORCH_CHECK(ws_ub.numel() >= static_cast<int64_t>(M) * V &&
@@ -2544,6 +3305,21 @@ void bf16_screened_lm_head_minp_sample(
                               vllm::basalt_lmhead::kMaxCandPerRow,
                   "bf16_screened_lm_head_minp_sample: workspace too small");
   if (M == 0 || num_reqs == 0) return;
+
+  const int32_t* bm_ptr = nullptr;
+  const int32_t* bm_row_map = nullptr;
+  int bm_stride = 0;
+  if (grammar_bitmask.has_value() && logit_bitmask_row.has_value()) {
+    STD_TORCH_CHECK(grammar_bitmask->is_cuda() &&
+                        grammar_bitmask->scalar_type() == ScalarType::Int &&
+                        logit_bitmask_row->is_cuda() &&
+                        logit_bitmask_row->scalar_type() == ScalarType::Int &&
+                        logit_bitmask_row->numel() >= M,
+                    "bf16_screened_lm_head_minp_sample: invalid grammar bitmask");
+    bm_ptr = static_cast<const int32_t*>(grammar_bitmask->data_ptr());
+    bm_row_map = static_cast<const int32_t*>(logit_bitmask_row->data_ptr());
+    bm_stride = static_cast<int>(grammar_bitmask->stride(0));
+  }
 
   torch::stable::accelerator::DeviceGuard dg(x.get_device_index());
   cudaStream_t stream = get_current_cuda_stream(x.get_device_index());
@@ -2564,22 +3340,26 @@ void bf16_screened_lm_head_minp_sample(
   float* ub_p = static_cast<float*>(ws_ub.data_ptr());
   if (M == 1 || H > 4096) {
     vllm::basalt_lmhead::screen_q8_g32_pass1_kernel<<<dim3(grid_x, M), 256, 0, stream>>>(
-        x_p, wq_p, ws_p, wr_p, x_norm_ptr, max_lb_ptr, ub_p, M, V, H);
+        x_p, wq_p, ws_p, wr_p, x_norm_ptr, max_lb_ptr, ub_p, M, V, H,
+        bm_ptr, bm_row_map, bm_stride);
   } else if (M <= 2) {
     size_t smem = static_cast<size_t>(2) * H * sizeof(__nv_bfloat16);
     vllm::basalt_lmhead::screen_q8_g32_pass1_tiled_kernel<2>
         <<<dim3(grid_x, (M + 1) / 2), 256, smem, stream>>>(
-            x_p, wq_p, ws_p, wr_p, x_norm_ptr, max_lb_ptr, ub_p, M, V, H);
+            x_p, wq_p, ws_p, wr_p, x_norm_ptr, max_lb_ptr, ub_p, M, V, H,
+            bm_ptr, bm_row_map, bm_stride);
   } else if (M <= 4 || H > 2048) {
     size_t smem = static_cast<size_t>(4) * H * sizeof(__nv_bfloat16);
     vllm::basalt_lmhead::screen_q8_g32_pass1_tiled_kernel<4>
         <<<dim3(grid_x, (M + 3) / 4), 256, smem, stream>>>(
-            x_p, wq_p, ws_p, wr_p, x_norm_ptr, max_lb_ptr, ub_p, M, V, H);
+            x_p, wq_p, ws_p, wr_p, x_norm_ptr, max_lb_ptr, ub_p, M, V, H,
+            bm_ptr, bm_row_map, bm_stride);
   } else {
     size_t smem = static_cast<size_t>(8) * H * sizeof(__nv_bfloat16);
     vllm::basalt_lmhead::screen_q8_g32_pass1_tiled_kernel<8>
         <<<dim3(grid_x, (M + 7) / 8), 256, smem, stream>>>(
-            x_p, wq_p, ws_p, wr_p, x_norm_ptr, max_lb_ptr, ub_p, M, V, H);
+            x_p, wq_p, ws_p, wr_p, x_norm_ptr, max_lb_ptr, ub_p, M, V, H,
+            bm_ptr, bm_row_map, bm_stride);
   }
 
   const int filter_grid = min((V + 255) / 256, 256);
@@ -2599,6 +3379,22 @@ void bf16_screened_lm_head_minp_sample(
       static_cast<const int32_t*>(ws_cand_ids.data_ptr()),
       static_cast<float*>(ws_cand_logits.data_ptr()), ub_p, M, V, H);
 
+  const int32_t* d_cnt_p =
+      draft_cand_cnt.has_value()
+          ? static_cast<const int32_t*>(draft_cand_cnt->data_ptr())
+          : nullptr;
+  const int32_t* d_ids_p =
+      draft_cand_ids.has_value()
+          ? static_cast<const int32_t*>(draft_cand_ids->data_ptr())
+          : nullptr;
+  const float* d_pr_p =
+      draft_cand_probs.has_value()
+          ? static_cast<const float*>(draft_cand_probs->data_ptr())
+          : nullptr;
+  float* qd_p = ws_q_dense.has_value()
+                    ? static_cast<float*>(ws_q_dense->data_ptr())
+                    : nullptr;
+
   vllm::basalt_lmhead::sparse_minp_rejection_sample_kernel<<<
       num_reqs, 256, 0, stream>>>(
       cand_cnt_ptr, static_cast<const int32_t*>(ws_cand_ids.data_ptr()),
@@ -2611,7 +3407,8 @@ void bf16_screened_lm_head_minp_sample(
       static_cast<const float*>(temperature.data_ptr()),
       static_cast<const float*>(min_p.data_ptr()),
       static_cast<const int64_t*>(seeds.data_ptr()),
-      static_cast<const int64_t*>(pos.data_ptr()),
+      static_cast<const int64_t*>(pos.data_ptr()), d_cnt_p, d_ids_p, d_pr_p,
+      qd_p, use_block_verification ? 1 : 0,
       static_cast<int64_t*>(out_sampled.data_ptr()),
       static_cast<int32_t*>(out_num_sampled.data_ptr()), num_reqs, V,
       static_cast<int>(num_spec_steps));
@@ -2729,6 +3526,8 @@ STABLE_TORCH_LIBRARY_IMPL(_C, CUDA, m) {
          TORCH_BOX(&bf16_lm_head_prepare_screen_g32));
   m.impl("bf16_screened_lm_head_argmax_g32",
          TORCH_BOX(&bf16_screened_lm_head_argmax_g32));
+  m.impl("bf16_screened_lm_head_sparse_draft",
+         TORCH_BOX(&bf16_screened_lm_head_sparse_draft));
   m.impl("bf16_screened_lm_head_minp_sample",
          TORCH_BOX(&bf16_screened_lm_head_minp_sample));
   m.impl("bf16_lm_head_prepare_screen_int6",

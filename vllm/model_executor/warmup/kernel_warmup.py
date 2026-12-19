@@ -486,7 +486,10 @@ def _mistral_large5_sm120_prefill_warmup(worker: "Worker") -> None:
                 apply_temperature,
                 gumbel_sample,
             )
-            from vllm.v1.worker.gpu.sample.min_p import apply_min_p
+            from vllm.v1.worker.gpu.sample.min_p import (
+                apply_draft_min_p_pre_temp,
+                apply_min_p,
+            )
 
             vocab_size = int(worker.model_runner.model_config.get_vocab_size())
             logits_f32 = torch.zeros((2, vocab_size), dtype=torch.float32, device=dev)
@@ -496,6 +499,10 @@ def _mistral_large5_sm120_prefill_warmup(worker: "Worker") -> None:
             seed_t = torch.tensor([0], dtype=torch.int64, device=dev)
             pos_t = torch.zeros((2,), dtype=torch.int64, device=dev)
             apply_min_p(logits_f32, exp_idx, min_p_t)
+            logits_bf16 = torch.zeros((2, vocab_size), dtype=torch.bfloat16, device=dev)
+            idx_i64 = torch.zeros((2,), dtype=torch.int64, device=dev)
+            apply_draft_min_p_pre_temp(logits_bf16, idx_i64, temp_t, min_p_t)
+            del logits_bf16, idx_i64
             apply_temperature(logits_f32, exp_idx, temp_t)
             gumbel_sample(
                 logits_f32,

@@ -225,6 +225,9 @@ class DraftModelSpeculator(BaseSpeculator):
         self.temperature = torch.zeros(
             self.max_num_reqs, dtype=torch.float32, device=device
         )
+        self.min_p = torch.zeros(
+            self.max_num_reqs, dtype=torch.float32, device=device
+        )
         self.seeds = torch.zeros(self.max_num_reqs, dtype=torch.int64, device=device)
         self.draft_tokens = torch.zeros(
             self.max_num_reqs,
@@ -317,6 +320,48 @@ class DraftModelSpeculator(BaseSpeculator):
                 )
         if self.use_draft_logits:
             self._init_draft_logits(target_model)
+
+        self._use_sparse_prob_draft = False
+        self.sparse_draft_cand_cnt: torch.Tensor | None = None
+        self.sparse_draft_cand_ids: torch.Tensor | None = None
+        self.sparse_draft_cand_probs: torch.Tensor | None = None
+        self.allow_sparse_prob_draft = torch.zeros(
+            self.max_num_reqs, dtype=torch.uint8, device=self.device
+        )
+        self._allow_sparse_np = np.zeros(self.max_num_reqs, dtype=np.uint8)
+        if (
+            self._use_screened_draft_argmax
+            and not self.use_draft_logits
+            and os.getenv("VLLM_SM120_SPARSE_PROB_DRAFT", "1") != "0"
+        ):
+            spec_head = getattr(self.model.lm_head, "_screened_bf16_head", None)
+            if (
+                spec_head is not None
+                and hasattr(spec_head, "supports_sparse_draft")
+                and spec_head.supports_sparse_draft()
+            ):
+                k_max = 8192
+                self.sparse_draft_cand_cnt = torch.zeros(
+                    (self.max_num_reqs, self.num_speculative_steps),
+                    dtype=torch.int32,
+                    device=self.device,
+                )
+                self.sparse_draft_cand_ids = torch.empty(
+                    (self.max_num_reqs, self.num_speculative_steps, k_max),
+                    dtype=torch.int32,
+                    device=self.device,
+                )
+                self.sparse_draft_cand_probs = torch.empty(
+                    (self.max_num_reqs, self.num_speculative_steps, k_max),
+                    dtype=torch.float32,
+                    device=self.device,
+                )
+                self._use_sparse_prob_draft = True
+                # Ensure target's ws_q_dense is preallocated before CUDA graph capture.
+                spec_head._ensure_q_dense(16)
+                logger.info(
+                    "Enabled SM120 INT8-g32 sparse probabilistic min_p MTP drafting."
+                )
 
         all_attn_layers = get_layers_from_vllm_config(
             self.vllm_config,
@@ -621,6 +666,29 @@ class DraftModelSpeculator(BaseSpeculator):
                 and hidden_states.shape[0] <= 32
             )
         ):
+            if (
+                getattr(self, "_use_sparse_prob_draft", False)
+                and hidden_states.shape[0] <= 8
+                and hidden_states.dtype == torch.bfloat16
+            ):
+                spec_head = getattr(self.model.lm_head, "_screened_bf16_head", None)
+                if spec_head is not None:
+                    assert self.sparse_draft_cand_cnt is not None
+                    assert self.sparse_draft_cand_ids is not None
+                    assert self.sparse_draft_cand_probs is not None
+                    return spec_head.sparse_draft_sample(
+                        hidden_states,
+                        idx_mapping,
+                        self.allow_sparse_prob_draft,
+                        temperature,
+                        self.min_p,
+                        seeds,
+                        sample_src_positions,
+                        draft_step,
+                        self.sparse_draft_cand_cnt,
+                        self.sparse_draft_cand_ids,
+                        self.sparse_draft_cand_probs,
+                    )
             return self.get_draft_top_tokens(hidden_states, spec_step_idx)
 
         logits = self.compute_draft_logits(hidden_states, spec_step_idx)
@@ -639,6 +707,14 @@ class DraftModelSpeculator(BaseSpeculator):
                 num_steps=num_steps,
             )
         elif draft_logits is not None:
+            if os.getenv("VLLM_SM120_DRAFT_MIN_P", "1") != "0":
+                from vllm.v1.worker.gpu.sample.min_p import (
+                    apply_draft_min_p_pre_temp,
+                )
+
+                apply_draft_min_p_pre_temp(
+                    logits, idx_mapping, temperature, self.min_p
+                )
             sampled = gumbel_sample(
                 logits,
                 idx_mapping,
@@ -715,6 +791,41 @@ class DraftModelSpeculator(BaseSpeculator):
             self.draft_logits.assign(
                 input_batch.idx_mapping, input_batch.idx_mapping_np
             )
+        if hasattr(sampler, "sampling_states") and hasattr(
+            sampler.sampling_states, "min_p"
+        ):
+            ss = sampler.sampling_states
+            self.min_p.copy_(ss.min_p.gpu)
+            if getattr(self, "_use_sparse_prob_draft", False):
+                idx_np = input_batch.idx_mapping_np
+                self._allow_sparse_np.fill(0)
+                if (
+                    input_batch.num_reqs <= 8
+                    and not getattr(sampler, "compute_nans", False)
+                    and not getattr(sampler, "return_sampling_mask", False)
+                ):
+                    temps_np = ss.temperature.np[idx_np]
+                    minps_np = ss.min_p.np[idx_np]
+                    top_p_np = ss.top_p.np[idx_np]
+                    top_k_np = ss.top_k.np[idx_np]
+                    nlp_np = ss.num_logprobs[idx_np]
+                    extra_np = getattr(
+                        sampler,
+                        "has_extra_logits_processing",
+                        np.zeros(self.max_num_reqs, dtype=bool),
+                    )[idx_np]
+                    eligible = (
+                        (temps_np > 0.0)
+                        & (minps_np > 0.0)
+                        & (top_p_np == 1.0)
+                        & (top_k_np == ss.vocab_size)
+                        & (nlp_np == -1)
+                        & (~extra_np)
+                    )
+                    self._allow_sparse_np[idx_np] = eligible.astype(np.uint8)
+                self.allow_sparse_prob_draft.copy_(
+                    torch.from_numpy(self._allow_sparse_np), non_blocking=True
+                )
 
     def _copy_request_inputs(
         self,

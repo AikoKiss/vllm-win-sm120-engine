@@ -321,7 +321,18 @@ STABLE_TORCH_LIBRARY_FRAGMENT(_C, ops) {
       "                                 Tensor w_scale_g32, Tensor w_res_norm,"
       "                                 Tensor! ws_ub, Tensor! ws_meta_u32,"
       "                                 Tensor! ws_cand_ids, Tensor! out_ids,"
-      "                                 Tensor! out_vals) -> ()");
+      "                                 Tensor! out_vals,"
+      "                                 Tensor? grammar_bitmask=None,"
+      "                                 Tensor? logit_bitmask_row=None) -> ()");
+  ops.def(
+      "bf16_screened_lm_head_sparse_draft("
+      "    Tensor x, Tensor w_bf16, Tensor w_q8, Tensor w_scale_g32,"
+      "    Tensor w_res_norm, Tensor idx_mapping, Tensor allow_sparse,"
+      "    Tensor temperature, Tensor min_p, Tensor seeds, Tensor pos,"
+      "    Tensor draft_step, Tensor! ws_ub, Tensor! ws_meta_u32,"
+      "    Tensor! ws_cand_ids, Tensor! ws_cand_logits,"
+      "    Tensor! draft_cand_cnt, Tensor! draft_cand_ids,"
+      "    Tensor! draft_cand_probs, Tensor! out_draft_tokens) -> ()");
   ops.def(
       "bf16_screened_lm_head_minp_sample("
       "    Tensor x, Tensor w_bf16, Tensor w_q8, Tensor w_scale_g32,"
@@ -329,9 +340,14 @@ STABLE_TORCH_LIBRARY_FRAGMENT(_C, ops) {
       "    Tensor temperature, Tensor min_p, Tensor seeds, Tensor pos,"
       "    Tensor draft_sampled, Tensor cu_num_logits, Tensor idx_mapping,"
       "    Tensor prefill_len, int num_spec_steps,"
+      "    Tensor? draft_cand_cnt, Tensor? draft_cand_ids,"
+      "    Tensor? draft_cand_probs, Tensor? ws_q_dense,"
+      "    bool use_block_verification,"
       "    Tensor! ws_ub, Tensor! ws_meta_u32, Tensor! ws_cand_ids,"
       "    Tensor! ws_cand_logits, Tensor! out_sampled,"
-      "    Tensor! out_num_sampled) -> ()");
+      "    Tensor! out_num_sampled,"
+      "    Tensor? grammar_bitmask=None,"
+      "    Tensor? logit_bitmask_row=None) -> ()");
   ops.def(
       "bf16_lm_head_prepare_screen_int6(Tensor w_bf16, Tensor! w_q6_lo,"
       "                                 Tensor! w_q6_hi, Tensor! w_scale_g64,"

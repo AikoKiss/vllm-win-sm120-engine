@@ -1786,6 +1786,65 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         )
         return block_tables, slot_mappings
 
+    def _prepare_screened_grammar_bitmask(
+        self,
+        input_batch: InputBatch,
+        grammar_output: GrammarOutput | None,
+        num_logits: int,
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+        if grammar_output is None or not grammar_output.structured_output_request_ids:
+            return None, None
+        sow = self.structured_outputs_worker
+        if sow is None:
+            return None, None
+        from vllm.utils.torch_utils import async_tensor_h2d
+
+        bm_np = grammar_output.grammar_bitmask
+        num_masks = int(bm_np.shape[0])
+        stride = int(sow.mask_stride)
+        if num_masks > sow.grammar_bitmask.shape[0]:
+            return None, None
+        req_id_to_idx = {req_id: i for i, req_id in enumerate(input_batch.req_ids)}
+        cu_np = input_batch.cu_num_logits_np
+        bm_rows_np = np.full(num_logits, -1, dtype=np.int32)
+        for g_idx, req_id in enumerate(grammar_output.structured_output_request_ids):
+            r_idx = req_id_to_idx.get(req_id)
+            if r_idx is None:
+                continue
+            l_start = int(cu_np[r_idx])
+            l_cnt = min(stride, int(cu_np[r_idx + 1]) - l_start)
+            base_row = g_idx * stride
+            for pos_i in range(l_cnt):
+                if l_start + pos_i < num_logits:
+                    bm_rows_np[l_start + pos_i] = base_row + pos_i
+
+        row_cpu = getattr(self, "_screened_bm_row_cpu", None)
+        if row_cpu is None or row_cpu.shape[0] < num_logits:
+            from vllm.utils.torch_utils import PIN_MEMORY
+
+            row_cpu = torch.empty(
+                (max(16, num_logits),),
+                dtype=torch.int32,
+                device="cpu",
+                pin_memory=PIN_MEMORY,
+            )
+            self._screened_bm_row_cpu = row_cpu
+        row_cpu[:num_logits].copy_(torch.from_numpy(bm_rows_np))
+
+        row_buf = getattr(self, "_screened_bm_row_gpu", None)
+        if row_buf is None or row_buf.shape[0] < num_logits:
+            row_buf = torch.empty(
+                (max(16, num_logits),), dtype=torch.int32, device=self.device
+            )
+            self._screened_bm_row_gpu = row_buf
+        with torch.cuda.stream(sow.copy_stream):
+            bitmask_gpu = async_tensor_h2d(bm_np, out=sow.grammar_bitmask[:num_masks])
+            row_gpu = row_buf[:num_logits].copy_(
+                row_cpu[:num_logits], non_blocking=True
+            )
+        torch.cuda.current_stream().wait_stream(sow.copy_stream)
+        return bitmask_gpu, row_gpu
+
     def _try_screened_greedy_sample(
         self,
         hidden_states: torch.Tensor,
@@ -1795,7 +1854,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         if (
             os.getenv("VLLM_WIN_GREEDY_SCREENED_VERIFY", "1") == "0"
             or self.batch_sharder is not None
-            or grammar_output is not None
+            or (
+                grammar_output is not None
+                and grammar_output.structured_output_request_ids
+                and self.structured_outputs_worker is None
+            )
             or input_batch.num_reqs == 0
             or self.sampler is None
             or self.sampler.compute_nans
@@ -1861,9 +1924,28 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 screened = spec_screened
         if screened is None:
             return None
+        has_bm = (
+            grammar_output is not None
+            and bool(grammar_output.structured_output_request_ids)
+        )
+        if has_bm and not getattr(screened, "_use_g32", False):
+            return None
+        bm_gpu, bm_rows_gpu = self._prepare_screened_grammar_bitmask(
+            input_batch, grammar_output, num_logits
+        )
+        if has_bm and bm_gpu is None:
+            return None
 
         sample_hidden_states = hidden_states[input_batch.logits_indices]
-        target_argmax, _ = screened.greedy_argmax(sample_hidden_states)
+        target_argmax, _ = screened.greedy_argmax(
+            sample_hidden_states,
+            grammar_bitmask=bm_gpu,
+            logit_bitmask_row=bm_rows_gpu,
+        )
+        if bm_gpu is not None and self.structured_outputs_worker is not None:
+            self.structured_outputs_worker.copy_stream.wait_stream(
+                torch.cuda.current_stream()
+            )
         if is_spec:
             assert self.rejection_sampler is not None
             return self.rejection_sampler.verify_greedy_token_ids(
@@ -1894,7 +1976,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         if (
             os.getenv("VLLM_WIN_MINP_SCREENED_VERIFY", "1") == "0"
             or self.batch_sharder is not None
-            or grammar_output is not None
+            or (
+                grammar_output is not None
+                and grammar_output.structured_output_request_ids
+                and self.structured_outputs_worker is None
+            )
             or input_batch.num_reqs == 0
             or self.sampler is None
             or self.sampler.compute_nans
@@ -1972,6 +2058,15 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 screened = spec_screened
         if screened is None or not hasattr(screened, "supports_minp_sample") or not screened.supports_minp_sample():
             return None
+        has_bm = (
+            grammar_output is not None
+            and bool(grammar_output.structured_output_request_ids)
+        )
+        bm_gpu, bm_rows_gpu = self._prepare_screened_grammar_bitmask(
+            input_batch, grammar_output, num_logits
+        )
+        if has_bm and bm_gpu is None:
+            return None
 
         from vllm.v1.worker.gpu.spec_decode.rejection_sampler import gather_draft_sampled
 
@@ -1989,6 +2084,24 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             draft_sampled = input_batch.positions.new_full((num_logits,), -1, dtype=torch.int64)
             pos = input_batch.positions[input_batch.logits_indices]
 
+        draft_cand_cnt = None
+        draft_cand_ids = None
+        draft_cand_probs = None
+        use_block_verif = False
+        if (
+            is_spec
+            and self.speculator is not None
+            and getattr(self.speculator, "_use_sparse_prob_draft", False)
+        ):
+            draft_cand_cnt = self.speculator.sparse_draft_cand_cnt
+            draft_cand_ids = self.speculator.sparse_draft_cand_ids
+            draft_cand_probs = self.speculator.sparse_draft_cand_probs
+            assert self.rejection_sampler is not None
+            use_block_verif = (
+                self.rejection_sampler.use_block_verification
+                or os.getenv("VLLM_SM120_SPARSE_BLOCK_VERIFY", "1") != "0"
+            )
+
         sampled, num_sampled = screened.minp_rejection_sample(
             sample_hidden_states,
             input_batch.expanded_idx_mapping,
@@ -2001,7 +2114,17 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             input_batch.idx_mapping,
             self.sampler.req_states.prefill_len.gpu,
             num_spec_steps,
+            draft_cand_cnt=draft_cand_cnt,
+            draft_cand_ids=draft_cand_ids,
+            draft_cand_probs=draft_cand_probs,
+            use_block_verification=use_block_verif,
+            grammar_bitmask=bm_gpu,
+            logit_bitmask_row=bm_rows_gpu,
         )
+        if bm_gpu is not None and self.structured_outputs_worker is not None:
+            self.structured_outputs_worker.copy_stream.wait_stream(
+                torch.cuda.current_stream()
+            )
         num_sampled, num_rejected = get_num_sampled_and_rejected(
             num_sampled,
             input_batch.seq_lens,
