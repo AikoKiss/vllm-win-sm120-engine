@@ -329,6 +329,8 @@ class DraftModelSpeculator(BaseSpeculator):
             self.max_num_reqs, dtype=torch.uint8, device=self.device
         )
         self._allow_sparse_np = np.zeros(self.max_num_reqs, dtype=np.uint8)
+        self._last_prepare_sig: tuple[Any, ...] | None = None
+        self._last_copy_sig: tuple[Any, ...] | None = None
         if (
             self._use_screened_draft_argmax
             and not self.use_draft_logits
@@ -400,6 +402,14 @@ class DraftModelSpeculator(BaseSpeculator):
         """Whether every draft logits write on this speculator's path honors
         DraftLogitsCache.row_mapping."""
         return False
+
+    def add_request(self, req_index: int) -> None:
+        self._last_prepare_sig = None
+        self._last_copy_sig = None
+
+    def reset_state(self) -> None:
+        self._last_prepare_sig = None
+        self._last_copy_sig = None
 
     def _init_draft_logits(self, target_model: nn.Module) -> None:
         """Allocate the draft logits cache.
@@ -688,6 +698,7 @@ class DraftModelSpeculator(BaseSpeculator):
                         self.sparse_draft_cand_cnt,
                         self.sparse_draft_cand_ids,
                         self.sparse_draft_cand_probs,
+                        out_top1_prob=self.draft_token_confidence_probs,
                     )
             return self.get_draft_top_tokens(hidden_states, spec_step_idx)
 
@@ -795,9 +806,38 @@ class DraftModelSpeculator(BaseSpeculator):
             sampler.sampling_states, "min_p"
         ):
             ss = sampler.sampling_states
+            idx_np = input_batch.idx_mapping_np
+            use_sparse = getattr(self, "_use_sparse_prob_draft", False)
+            dirty_track = os.getenv("VLLM_SM120_DIRTY_SPEC_INPUTS", "1") != "0"
+            if dirty_track:
+                temps_np = ss.temperature.np[idx_np]
+                minps_np = ss.min_p.np[idx_np]
+                top_p_np = ss.top_p.np[idx_np]
+                top_k_np = ss.top_k.np[idx_np]
+                nlp_np = ss.num_logprobs[idx_np]
+                extra_arr = getattr(sampler, "has_extra_logits_processing", None)
+                extra_b = (
+                    extra_arr[idx_np].tobytes()
+                    if extra_arr is not None
+                    else b""
+                )
+                sig = (
+                    input_batch.num_reqs,
+                    idx_np.tobytes(),
+                    temps_np.tobytes(),
+                    minps_np.tobytes(),
+                    top_p_np.tobytes(),
+                    top_k_np.tobytes(),
+                    nlp_np.tobytes(),
+                    extra_b,
+                    bool(getattr(sampler, "compute_nans", False)),
+                    bool(getattr(sampler, "return_sampling_mask", False)),
+                )
+                if sig == self._last_prepare_sig:
+                    return
+                self._last_prepare_sig = sig
             self.min_p.copy_(ss.min_p.gpu)
-            if getattr(self, "_use_sparse_prob_draft", False):
-                idx_np = input_batch.idx_mapping_np
+            if use_sparse:
                 self._allow_sparse_np.fill(0)
                 if (
                     input_batch.num_reqs <= 8

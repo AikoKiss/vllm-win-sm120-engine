@@ -1072,7 +1072,7 @@ def triton_sparse_mqa_fp8_fwd(
         and indices.stride(2) == 1
         and current_platform.is_device_capability_family(120)
         and hasattr(torch.ops._C, "sparse_mqa_fp8_decode_sm120")
-        and os.getenv("VLLM_SM120_CUDA_SPARSE_MQA", "1") != "0"
+        and os.getenv("VLLM_SM120_CUDA_SPARSE_MQA", "0") != "0"
     ):
         s_q, h_q, _ = q.shape
         if out is None:

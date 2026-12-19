@@ -1128,6 +1128,18 @@ def sparse_attn_indexer(
                 weights[:num_padded_tokens],
                 logits_dtype,
             )
+            import os as _os
+
+            skip_below = (
+                int(topk_tokens)
+                if (
+                    dcp_world_size == 1
+                    and candidate_blocks is None
+                    and not needs_padded_path
+                    and _os.getenv("VLLM_SM120_SKIP_SHORT_INDEXER", "1") != "0"
+                )
+                else 0
+            )
             logits = fp8_fp4_paged_mqa_logits(
                 (padded_q_quant_cast, padded_q_scale),
                 kv_cache,
@@ -1138,6 +1150,7 @@ def sparse_attn_indexer(
                 max_model_len=max_model_len,
                 logits_dtype=logits_dtype,
                 indices=decode_metadata.indices,
+                skip_below_seq_len=skip_below,
             )
             # Keeping bf16 halves top-k/candidate reads. SM100 decode is varlen:
             # one context length per row.

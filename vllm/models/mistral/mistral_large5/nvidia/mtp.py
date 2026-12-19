@@ -3,6 +3,7 @@
 """vLLM-native sequential MTP drafter (`MistralLarge5MTP`) for Mistral Large 5."""
 
 import copy
+import os
 from collections.abc import Iterable
 from typing import ClassVar
 
@@ -41,6 +42,10 @@ from vllm.models.mistral.mistral_large5.nvidia.model import (
     prepare_ml5_weights,
 )
 from vllm.models.mistral.mistral_large5.nvidia.moe import MistralLatentMoE
+from vllm.models.mistral.mistral_large5.nvidia.routed_moe_overlap import (
+    RoutedMoEOverlap,
+    make_routed_moe_stream,
+)
 from vllm.models.mistral.mistral_large5.nvidia.sparse_mqa import (
     MistralSparseMQAAttention,
 )
@@ -315,9 +320,13 @@ class MistralLarge5MTPDecoderLayer(nn.Module):
         config: PreTrainedConfig,
         is_moe: bool,
         topk_indices_buffer: torch.Tensor,
+        moe_side_stream: torch.cuda.Stream | None = None,
         prefix: str,
     ) -> None:
         super().__init__()
+        self.hidden_size = config.hidden_size
+        self.routed_moe_overlap: RoutedMoEOverlap | None = None
+        self.prefix = prefix
         self.input_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.post_attention_layernorm = RMSNorm(
             config.hidden_size, eps=config.rms_norm_eps
@@ -343,6 +352,19 @@ class MistralLarge5MTPDecoderLayer(nn.Module):
                 has_shortcut=self.has_shortcut,
                 uses_wide_residual=False,
             )
+            if (
+                moe_side_stream is not None
+                and os.getenv("VLLM_SM120_MTP_MOE_OVERLAP", "1") != "0"
+            ):
+                self.routed_moe_overlap = RoutedMoEOverlap.register(
+                    self.mlp.experts,
+                    moe_side_stream,
+                    prefix,
+                    vllm_config.compilation_config,
+                    self.mlp.routed_prologue,
+                    self.mlp.routed_epilogue,
+                    self.mlp.latent_size,
+                )
         else:
             self.mlp = ClampedReLU2FeedForward(
                 hidden_size=config.hidden_size,
@@ -365,16 +387,53 @@ class MistralLarge5MTPDecoderLayer(nn.Module):
             normed_attn, residual = self.input_layernorm(hidden_states, residual)
 
         shortcut_in = residual if self.has_shortcut else None
+        overlap = self.routed_moe_overlap if isinstance(self.mlp, MistralLatentMoE) else None
+        overlap_shortcut: torch.Tensor | None = None
+        overlap_token: torch.Tensor | None = None
+        if (
+            overlap is not None
+            and isinstance(self.mlp, MistralLatentMoE)
+            and self.has_shortcut
+            and self.mlp.shortcut_norm is not None
+            and shortcut_in is not None
+        ):
+            from vllm.utils.torch_utils import _encode_layer_name
+
+            overlap_layer_name = _encode_layer_name(overlap.name)
+            overlap_shortcut = self.mlp.shortcut_norm(shortcut_in)
+            overlap_token = torch.ops.vllm.mistral_large5_routed_moe_fork(
+                overlap_shortcut, normed_attn, None, None, overlap_layer_name
+            )
+
         attn_out = self.self_attn(normed_attn)
         normed_ffn, residual = self.post_attention_layernorm(attn_out, residual)
 
         if isinstance(self.mlp, MistralLatentMoE):
-            if self.has_shortcut:
-                assert shortcut_in is not None and self.mlp.shortcut_norm is not None
-                routed_in = self.mlp.shortcut_norm(shortcut_in)
+            if overlap is not None and overlap_token is not None and overlap_shortcut is not None:
+                from vllm.utils.torch_utils import _encode_layer_name
+
+                overlap_layer_name = _encode_layer_name(overlap.name)
+                shared_out = self.mlp.shared_experts(normed_ffn)
+                routed_out = torch.ops.vllm.mistral_large5_routed_moe_join(
+                    overlap_token,
+                    overlap_shortcut,
+                    None,
+                    None,
+                    shared_out,
+                    overlap_layer_name,
+                    self.hidden_size
+                    if overlap.tp1_side_epilogue
+                    else overlap.latent_size,
+                )
+                if not overlap.pending_final:
+                    routed_out = self.mlp.routed_epilogue(routed_out, reduced=False)
             else:
-                routed_in = normed_ffn
-            routed_out, shared_out = self.mlp(normed_ffn, routed_in, routed_in)
+                if self.has_shortcut:
+                    assert shortcut_in is not None and self.mlp.shortcut_norm is not None
+                    routed_in = self.mlp.shortcut_norm(shortcut_in)
+                else:
+                    routed_in = normed_ffn
+                routed_out, shared_out = self.mlp(normed_ffn, routed_in, routed_in)
             if final_norm is not None and residual.is_cuda and residual.dtype == torch.bfloat16:
                 return (
                     _fused_residual_add_two_rms_norm(
@@ -453,6 +512,11 @@ class MistralLarge5MTPModel(nn.Module):
         ffn_types = getattr(
             config, "ffn_layer_types", ["moe"] * config.num_hidden_layers
         )
+        moe_side_stream = (
+            make_routed_moe_stream(vllm_config)
+            if os.getenv("VLLM_SM120_MTP_MOE_OVERLAP", "1") != "0"
+            else None
+        )
         self.layers = nn.ModuleDict(
             {
                 str(layer_offset + i): MistralLarge5MTPDecoderLayer(
@@ -460,6 +524,7 @@ class MistralLarge5MTPModel(nn.Module):
                     config=config,
                     is_moe=(ffn_types[i] == "moe"),
                     topk_indices_buffer=self.topk_indices_buffer,
+                    moe_side_stream=moe_side_stream,
                     prefix=maybe_prefix(prefix, f"layers.{layer_offset + i}"),
                 )
                 for i in range(config.num_hidden_layers)

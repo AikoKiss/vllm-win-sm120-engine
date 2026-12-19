@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import os
 from dataclasses import dataclass
 from typing import Any
 
@@ -119,6 +120,7 @@ class MambaHybridModelState(DefaultModelState):
             self._mamba_src_off_gpu = torch.zeros(
                 self.max_num_reqs, dtype=torch.int32, device=self.device
             )
+            self._mamba_steps_since_add = np.zeros(self.max_num_reqs, dtype=np.int32)
 
     def add_request(self, req_index: int, new_req_data: NewRequestData) -> None:
         super().add_request(req_index, new_req_data)
@@ -134,6 +136,7 @@ class MambaHybridModelState(DefaultModelState):
             self._mamba_state_idx_gpu[req_index].fill_(
                 (new_req_data.num_computed_tokens - 1) // mamba_block_size
             )
+            self._mamba_steps_since_add[req_index] = 0
 
     def _get_mamba_group_info(
         self, kv_cache_config: KVCacheConfig
@@ -213,6 +216,25 @@ class MambaHybridModelState(DefaultModelState):
         assert ctx is not None
 
         replayssm = ctx.replayssm
+        if (
+            replayssm is None
+            and os.getenv("VLLM_SM120_SKIP_MAMBA_PRECOPY", "1") != "0"
+            and input_batch.seq_lens_cpu_upper_bound is not None
+        ):
+            mbs = int(mamba_spec.block_size)
+            margin = (int(self.vllm_config.num_speculative_tokens) + 2) * 3
+            idx_np = input_batch.idx_mapping_np
+            ub_np = input_batch.seq_lens_cpu_upper_bound[:num_reqs].numpy()
+            steps_arr = self._mamba_steps_since_add[idx_np]
+            can_skip = bool(np.all(steps_arr >= 2)) and bool(
+                np.all(ub_np > margin)
+            )
+            if can_skip:
+                lo_blk = (ub_np - margin - 1) // mbs
+                hi_blk = (ub_np - 1) // mbs
+                if bool(np.all(lo_blk == hi_blk)):
+                    return
+            self._mamba_steps_since_add[idx_np] += 1
         # This decision kernel fast-exits per request when no block boundary is
         # crossed. Avoiding the launch would require a CPU sync under async
         # scheduling.

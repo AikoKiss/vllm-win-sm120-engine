@@ -484,6 +484,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 max_reqs=self.max_num_reqs,
                 max_cols=max(1, self.decode_query_len),
             )
+        self._unified_decode_graphs: dict[tuple[str, int, int], dict[str, Any]] = {}
+        self._unified_decode_disabled: set[tuple[str, int, int]] = set()
 
         draft_logits = (
             self.speculator.draft_logits
@@ -1868,7 +1870,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         ):
             return None
         num_logits = int(input_batch.logits_indices.shape[0])
-        if not (1 <= num_logits <= 4):
+        if not (1 <= num_logits <= 8):
             return None
         idx_mapping_np = input_batch.idx_mapping_np
         if (
@@ -2140,6 +2142,537 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             num_rejected=num_rejected,
             sampling_mask_tensors=None,
         )
+
+    def _resolve_screened_lm_head(self) -> Any | None:
+        target = getattr(self.model, "language_model", self.model)
+        lm_head = getattr(target, "lm_head", None) or getattr(
+            self.model, "lm_head", None
+        )
+        lp = getattr(target, "logits_processor", None) or getattr(
+            self.model, "logits_processor", None
+        )
+        if (
+            lm_head is None
+            or lp is None
+            or getattr(lm_head, "bias", None) is not None
+            or getattr(lm_head, "weight", None) is None
+            or getattr(lp, "scale", 1.0) != 1.0
+            or getattr(lp, "soft_cap", None) is not None
+            or getattr(lp, "logits_as_input", False)
+        ):
+            return None
+        screened = getattr(lm_head, "_screened_bf16_head", None)
+        if screened is None and self.speculator is not None:
+            spec_model = getattr(self.speculator, "model", None)
+            spec_head = getattr(spec_model, "lm_head", None)
+            spec_screened = (
+                getattr(spec_head, "_screened_bf16_head", None)
+                if spec_head is not None
+                else None
+            )
+            if (
+                spec_screened is not None
+                and spec_head.weight.data_ptr() == lm_head.weight.data_ptr()
+                and spec_head.weight.shape == lm_head.weight.shape
+            ):
+                screened = spec_screened
+        return screened
+
+    def _launch_or_replay_graph(
+        self, graph_obj: torch.cuda.CUDAGraph, exec_h: int
+    ) -> None:
+        if (
+            self._rust_driver is not None
+            and exec_h
+            and not torch.cuda.graphs._global_replay_start_hooks
+            and not torch.cuda.graphs._global_replay_end_hooks
+        ):
+            self._rust_driver.launch_graph(exec_h, self.main_stream.cuda_stream)
+        else:
+            graph_obj.replay()
+
+    def _try_unified_decode_step(
+        self,
+        input_batch: InputBatch,
+        attn_metadata: dict[str, Any] | None,
+        slot_mappings_by_layer: dict[str, torch.Tensor] | None,
+        hidden_states: torch.Tensor,
+        aux_hidden_states: list[torch.Tensor] | None,
+        grammar_output: GrammarOutput | None,
+        finished_req_ids: set[str],
+        ec_connector_output: ECConnectorOutput | None,
+        cudagraph_stats: Any,
+        num_spec_tokens: int,
+    ) -> AsyncOutput | None:
+        if os.getenv("VLLM_SM120_UNIFIED_DECODE_GRAPH", "0") == "0":
+            return None
+        if (
+            not self.is_last_pp_rank
+            or self.pp_handler is not None
+            or self.pcp_manager is not None
+            or self.dcp_size != 1
+            or self.dp_size != 1
+            or self.batch_sharder is not None
+            or self.lora_config is not None
+            or self.adaptive_verification is not None
+            or self.aux_output_connector is not None
+            or self.speculator is None
+            or self.sampler is None
+            or self.rejection_sampler is None
+            or self.cudagraph_manager is None
+            or self.cudagraph_manager.hidden_states is None
+            or attn_metadata is None
+            or slot_mappings_by_layer is None
+            or aux_hidden_states is not None
+            or self._rust_input_ring is None
+            or input_batch.has_prefill
+            or not input_batch.decode_graph_eligible
+            or (
+                grammar_output is not None
+                and bool(grammar_output.structured_output_request_ids)
+            )
+            or hidden_states.dtype != torch.bfloat16
+            or self.sampler.compute_nans
+            or self.sampler.return_sampling_mask
+            or self.sampler.trace_replay_state is not None
+        ):
+            return None
+
+        from vllm.v1.worker.gpu.spec_decode.target_dependent_ar.speculator import (
+            TargetDependentARSpeculator,
+            prepare_prefill_inputs as prepare_draft_prefill_inputs,
+        )
+
+        spec = self.speculator
+        if (
+            not isinstance(spec, TargetDependentARSpeculator)
+            or not spec.supports_decode_metadata_update
+            or not spec.can_reuse_target_attn_metadata
+            or spec.draft_logits is not None
+            or spec.draft_watermarker is not None
+            or spec.acceptance_estimator is not None
+        ):
+            return None
+
+        if spec.supports_mm_inputs and self.model_state.supports_mm_inputs:
+            mm_inputs = self.model_state.gather_mm_embeddings(
+                input_batch, draft_lookahead=1
+            )
+            if mm_inputs is not None and len(mm_inputs[0]) > 0:
+                return None
+
+        num_reqs = input_batch.num_reqs
+        if (
+            num_reqs not in (1, 2, 4, 8)
+            or num_reqs != input_batch.num_reqs_after_padding
+            or num_spec_tokens != self.num_speculative_steps
+            or num_spec_tokens <= 0
+        ):
+            return None
+        num_tokens = num_reqs * (num_spec_tokens + 1)
+        if (
+            input_batch.num_tokens != num_tokens
+            or input_batch.num_tokens_after_padding != num_tokens
+            or input_batch.num_draft_tokens != num_reqs * num_spec_tokens
+            or int(input_batch.logits_indices.shape[0]) != num_tokens
+            or hidden_states.data_ptr()
+            != self.cudagraph_manager.hidden_states.data_ptr()
+            or input_batch.idx_mapping.data_ptr()
+            != self._static_idx_mapping.data_ptr()
+            or input_batch.cu_num_logits.data_ptr()
+            != self._static_cu_num_logits.data_ptr()
+            or input_batch.query_start_loc.data_ptr()
+            != self.input_buffers.query_start_loc.data_ptr()
+            or input_batch.seq_lens.data_ptr() != self.input_buffers.seq_lens.data_ptr()
+        ):
+            return None
+
+        rs = self.rejection_sampler
+        if (
+            rs.watermark_key is not None
+            or rs.synthetic_conditional_rates is not None
+            or rs.use_block_verification
+            or rs.fly_window_size != 0
+        ):
+            return None
+
+        idx_mapping_np = input_batch.idx_mapping_np
+        ss = self.sampler.sampling_states
+        if self.sampler.get_logprobs_dims(idx_mapping_np) is not None:
+            return None
+        screened = self._resolve_screened_lm_head()
+        if screened is None:
+            return None
+
+        temps_np = ss.temperature.np[idx_mapping_np]
+        if (
+            os.getenv("VLLM_WIN_GREEDY_SCREENED_VERIFY", "1") != "0"
+            and not bool(np.any(self.sampler.needs_logits_processing[idx_mapping_np]))
+            and bool(np.all(temps_np == 0.0))
+        ):
+            mode = "greedy"
+        elif (
+            os.getenv("VLLM_WIN_MINP_SCREENED_VERIFY", "1") != "0"
+            and hasattr(screened, "supports_minp_sample")
+            and screened.supports_minp_sample()
+            and getattr(spec, "_use_sparse_prob_draft", False)
+            and bool(np.all(temps_np > 0.0))
+            and bool(np.all(ss.min_p.np[idx_mapping_np] > 0.0))
+            and bool(np.all(ss.top_p.np[idx_mapping_np] == 1.0))
+            and bool(np.all(ss.top_k.np[idx_mapping_np] == ss.vocab_size))
+            and not bool(
+                np.any(self.sampler.has_extra_logits_processing[idx_mapping_np])
+            )
+        ):
+            mode = "minp_sparse"
+        else:
+            return None
+
+        key = (mode, num_reqs, num_spec_tokens)
+        if key in self._unified_decode_disabled:
+            return None
+
+        B = num_reqs
+        d = num_spec_tokens
+        T = num_tokens
+        static_hidden = self.cudagraph_manager.hidden_states[:T]
+        static_idx = self._static_idx_mapping[:B]
+        static_cu = self._static_cu_num_logits[: B + 1]
+        static_qsl = self.input_buffers.query_start_loc[: B + 1]
+        static_seq_lens = self.input_buffers.seq_lens[:B]
+        static_input_ids = self.input_buffers.input_ids[:T]
+        static_positions = self.input_buffers.positions[:T]
+        prefill_len_gpu = self.sampler.req_states.prefill_len.gpu
+
+        entry = self._unified_decode_graphs.get(key)
+        if entry is None:
+            try:
+                from vllm.v1.worker.gpu.spec_decode.rejection_sampler import (
+                    _greedy_rejection_verify_kernel,
+                    gather_draft_sampled,
+                )
+
+                pool = self.cudagraph_manager.pool or torch.cuda.graph_pool_handle()
+                static_expanded_idx = torch.empty(
+                    (T,), dtype=torch.int64, device=self.device
+                )
+                static_expanded_local_pos = (
+                    torch.arange(d + 1, dtype=torch.int32, device=self.device)
+                    .repeat(B)
+                    .contiguous()
+                )
+                static_logits_indices = torch.arange(
+                    T, dtype=torch.int64, device=self.device
+                )
+                static_sampled = torch.empty(
+                    (B, d + 1), dtype=torch.int64, device=self.device
+                )
+                static_num_sampled_raw = torch.empty(
+                    (B,), dtype=torch.int32, device=self.device
+                )
+                static_num_sampled = torch.empty(
+                    (B,), dtype=torch.int32, device=self.device
+                )
+                static_num_rejected = torch.empty(
+                    (B,), dtype=torch.int32, device=self.device
+                )
+                static_target_argmax = torch.empty(
+                    (T,), dtype=torch.int64, device=self.device
+                )
+                static_target_vals = torch.empty(
+                    (T,), dtype=torch.float32, device=self.device
+                )
+                use_block_verif = (
+                    os.getenv("VLLM_SM120_SPARSE_BLOCK_VERIFY", "1") != "0"
+                )
+                # Pre-allocate workspaces before capture.
+                screened._ensure_ws(T, need_lb=(mode == "minp_sparse"))
+                if mode == "minp_sparse":
+                    screened._ensure_q_dense(T)
+
+                g_a = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(g_a, pool=pool, stream=self.main_stream):
+                    static_expanded_idx.copy_(
+                        static_idx.unsqueeze(1).expand(B, d + 1).reshape(T)
+                    )
+                    draft_sampled, pos = gather_draft_sampled(
+                        static_input_ids,
+                        static_positions,
+                        static_logits_indices,
+                        static_expanded_idx,
+                        static_expanded_local_pos,
+                        prefill_len_gpu,
+                    )
+                    if mode == "minp_sparse":
+                        screened.minp_rejection_sample(
+                            static_hidden,
+                            static_expanded_idx,
+                            ss.temperature.gpu,
+                            ss.min_p.gpu,
+                            ss.seeds.gpu,
+                            pos,
+                            draft_sampled,
+                            static_cu,
+                            static_idx,
+                            prefill_len_gpu,
+                            d,
+                            draft_cand_cnt=spec.sparse_draft_cand_cnt,
+                            draft_cand_ids=spec.sparse_draft_cand_ids,
+                            draft_cand_probs=spec.sparse_draft_cand_probs,
+                            use_block_verification=use_block_verif,
+                            out_sampled=static_sampled,
+                            out_num_sampled=static_num_sampled_raw,
+                        )
+                    else:
+                        screened.greedy_argmax(
+                            static_hidden,
+                            out_ids=static_target_argmax,
+                            out_vals=static_target_vals,
+                        )
+                        _greedy_rejection_verify_kernel[(B,)](
+                            static_sampled,
+                            static_sampled.stride(0),
+                            static_num_sampled_raw,
+                            static_target_argmax,
+                            draft_sampled,
+                            static_cu,
+                            num_warps=1,
+                        )
+                    ns, nr = get_num_sampled_and_rejected(
+                        static_num_sampled_raw,
+                        static_seq_lens,
+                        static_cu,
+                        static_idx,
+                        prefill_len_gpu,
+                    )
+                    static_num_sampled.copy_(ns)
+                    static_num_rejected.copy_(nr)
+                exec_a = (
+                    g_a.raw_cuda_graph_exec()
+                    if hasattr(g_a, "raw_cuda_graph_exec")
+                    else 0
+                )
+
+                # Build draft decode metadata once for Graph #B.
+                decode_batch_desc = BatchExecutionDescriptor(
+                    cg_mode=CUDAGraphMode.FULL,
+                    num_tokens=B,
+                    num_reqs=B,
+                    uniform_token_count=1,
+                )
+                draft_attn_metadata = None
+                draft_slot_mappings = None
+                if d > 1:
+                    draft_slot_mappings_t = spec.block_tables.slot_mappings[:, :B]
+                    draft_slot_mappings = build_slot_mappings_by_layer(
+                        draft_slot_mappings_t, spec.kv_cache_config
+                    )
+                    draft_attn_metadata = spec._build_uniform_attn_metadata(
+                        batch_desc=decode_batch_desc,
+                        num_reqs=B,
+                        num_query_per_req=1,
+                        seq_lens_cpu_upper_bound=torch.full(
+                            (B,), spec.max_model_len, dtype=torch.int32, device="cpu"
+                        ),
+                        step=1,
+                    )
+                spec._map_kernel_block_tables()
+
+                # Populate speculator's prepare_propose once before Graph #B capture.
+                spec.prepare_propose(
+                    input_batch, static_num_sampled, static_num_rejected, self.sampler
+                )
+                # Ensure Graph #B sees a clean non-dirty copy of request inputs.
+                step_static_batch = InputBatch(
+                    req_ids=input_batch.req_ids,
+                    num_reqs=B,
+                    num_reqs_after_padding=B,
+                    idx_mapping=static_idx,
+                    idx_mapping_np=idx_mapping_np,
+                    expanded_idx_mapping=static_expanded_idx,
+                    expanded_local_pos=static_expanded_local_pos,
+                    num_scheduled_tokens=input_batch.num_scheduled_tokens,
+                    num_tokens=T,
+                    num_tokens_after_padding=T,
+                    num_draft_tokens=B * d,
+                    num_draft_tokens_per_req=input_batch.num_draft_tokens_per_req,
+                    num_admitted_draft_tokens=input_batch.num_admitted_draft_tokens,
+                    query_start_loc=static_qsl,
+                    query_start_loc_np=input_batch.query_start_loc_np,
+                    seq_lens=static_seq_lens,
+                    seq_lens_cpu_upper_bound=input_batch.seq_lens_cpu_upper_bound,
+                    dcp_local_seq_lens=None,
+                    num_computed_tokens_np=input_batch.num_computed_tokens_np,
+                    prefill_len_np=input_batch.prefill_len_np,
+                    num_computed_prefill_tokens_np=input_batch.num_computed_prefill_tokens_np,
+                    is_prefilling_np=input_batch.is_prefilling_np,
+                    has_prefill=False,
+                    prefill_runs_as_decode_np=input_batch.prefill_runs_as_decode_np,
+                    decode_graph_eligible=True,
+                    max_seq_len_np=input_batch.max_seq_len_np,
+                    input_ids=static_input_ids,
+                    positions=static_positions,
+                    is_padding=input_batch.is_padding,
+                    logits_indices=static_logits_indices,
+                    cu_num_logits=static_cu,
+                    cu_num_logits_np=input_batch.cu_num_logits_np,
+                    has_structured_output_reqs=False,
+                    prompt_lens=None,
+                    fast_prefill=None,
+                    max_query_len=None,
+                )
+                g_b = torch.cuda.CUDAGraph()
+                with (
+                    use_workspace_lane(self._draft_workspace_lane),
+                    torch.cuda.graph(g_b, pool=pool, stream=self.main_stream),
+                ):
+                    self.postprocess_sampled(
+                        static_idx,
+                        static_sampled,
+                        static_num_sampled,
+                        static_num_rejected,
+                        static_qsl,
+                    )
+                    spec._copy_request_inputs(
+                        B,
+                        static_idx,
+                        ss.temperature.gpu,
+                        ss.seeds.gpu,
+                        dummy_run=False,
+                    )
+                    prepare_draft_prefill_inputs(
+                        spec.last_token_indices,
+                        spec.current_draft_step,
+                        spec.input_buffers,
+                        step_static_batch,
+                        static_num_sampled,
+                        static_num_rejected,
+                        self.req_states.last_sampled_tokens,
+                        self.req_states.next_prefill_tokens,
+                        spec.max_num_reqs,
+                    )
+                    spec.hidden_states[:T].copy_(
+                        get_drafter_hidden_states(self.model, static_hidden)
+                    )
+                    spec._prefill(
+                        B,
+                        T,
+                        attn_metadata,
+                        slot_mappings_by_layer,
+                        None,
+                        CUDAGraphMode.FULL,
+                    )
+                    spec._prepare_decode_inputs(
+                        step_static_batch,
+                        static_num_rejected,
+                        B,
+                        False,
+                        decode_batch_desc,
+                    )
+                    if d > 1:
+                        spec._fused_multi_step_decode(
+                            B,
+                            B,
+                            draft_attn_metadata,
+                            draft_slot_mappings,
+                            None,
+                            CUDAGraphMode.FULL,
+                            d,
+                        )
+                    self.req_states.draft_tokens[static_idx] = spec.draft_tokens[:B]
+                exec_b = (
+                    g_b.raw_cuda_graph_exec()
+                    if hasattr(g_b, "raw_cuda_graph_exec")
+                    else 0
+                )
+
+                entry = {
+                    "g_a": g_a,
+                    "exec_a": exec_a,
+                    "g_b": g_b,
+                    "exec_b": exec_b,
+                    "static_sampled": static_sampled,
+                    "static_num_sampled": static_num_sampled,
+                    "static_num_rejected": static_num_rejected,
+                    "copy_done_event": torch.cuda.Event(blocking=False),
+                    "has_copy_event": False,
+                    "hits": 0,
+                }
+                self._unified_decode_graphs[key] = entry
+                logger.info(
+                    "Captured unified post-target CUDA graphs for key=%s (exec_a=%s exec_b=%s).",
+                    key,
+                    bool(exec_a),
+                    bool(exec_b),
+                )
+            except Exception as exc:
+                self._unified_decode_disabled.add(key)
+                logger.warning(
+                    "Unified post-target CUDA graph capture failed for key=%s (%s); "
+                    "falling back to eager post-target path.",
+                    key,
+                    exc,
+                )
+                return None
+
+        # Zero-stall GPU event wait so previous step's 32-byte D2H readback finished
+        # before Graph #A overwrites static_sampled / static_num_sampled.
+        if entry["has_copy_event"]:
+            self.main_stream.wait_event(entry["copy_done_event"])
+
+        # Launch Graph #A (verify + rejection sample + num_sampled/rejected).
+        self._launch_or_replay_graph(entry["g_a"], entry["exec_a"])
+
+        static_sampled = entry["static_sampled"]
+        static_num_sampled = entry["static_num_sampled"]
+        static_num_rejected = entry["static_num_rejected"]
+        sampler_output = SamplerOutput(
+            sampled_token_ids=static_sampled,
+            logprobs_tensors=None,
+            num_nans=None,
+            num_sampled=static_num_sampled,
+            num_rejected=static_num_rejected,
+            sampling_mask_tensors=None,
+        )
+        model_runner_output = ModelRunnerOutput(
+            req_ids=input_batch.req_ids,
+            sampled_token_ids=None,  # type: ignore
+            prompt_logprobs_dict={},  # type: ignore[arg-type]
+            prompt_token_id_logprobs_dict={},
+            cudagraph_stats=cudagraph_stats,
+        )
+        async_output = AsyncOutput(
+            model_runner_output=model_runner_output,
+            sampler_output=sampler_output,
+            num_sampled_tokens=static_num_sampled,
+            main_stream=self.main_stream,
+            copy_stream=self.output_copy_stream,
+            check_ep_fault=self.check_ep_fault,
+            pending_aux_output=None,
+            readback_ring=self._rust_readback_ring,
+        )
+        entry["copy_done_event"].record(self.output_copy_stream)
+        entry["has_copy_event"] = True
+
+        model_runner_output.kv_connector_output = self.kv_connector.post_forward(
+            finished_req_ids, defer_finalize=True
+        )
+        # Dirty-tracked: ~0 GPU work in steady state.
+        spec.prepare_propose(
+            input_batch, static_num_sampled, static_num_rejected, self.sampler
+        )
+        spec._map_kernel_block_tables()
+
+        # Launch Graph #B (postprocess + draft prefill + multi-step draft + scatter).
+        self._launch_or_replay_graph(entry["g_b"], entry["exec_b"])
+        entry["hits"] += 1
+
+        self.draft_tokens_handler.set_draft_tokens(
+            input_batch, spec.draft_tokens[:B, :d]
+        )
+        self.kv_connector.finalize_step()
+        model_runner_output.ec_connector_output = ec_connector_output
+        return async_output
 
     def sample(
         self,
@@ -2709,6 +3242,21 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # Last rank: sample tokens
         assert hidden_states is not None
         draft_hidden_states = hidden_states
+        if self.pcp_manager is None:
+            unified_out = self._try_unified_decode_step(
+                input_batch=input_batch,
+                attn_metadata=attn_metadata,
+                slot_mappings_by_layer=slot_mappings_by_layer,
+                hidden_states=hidden_states,
+                aux_hidden_states=aux_hidden_states,
+                grammar_output=grammar_output,
+                finished_req_ids=finished_req_ids,
+                ec_connector_output=ec_connector_output,
+                cudagraph_stats=cudagraph_stats,
+                num_spec_tokens=num_spec_tokens,
+            )
+            if unified_out is not None:
+                return unified_out
         if self.pcp_manager is not None:
             hidden_states, aux_hidden_states, input_batch = (
                 self.pcp_manager.restore_for_sampling(hidden_states, aux_hidden_states)
@@ -2847,7 +3395,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         if self.num_speculative_steps > 0:
             # Spec-decode and diffusion LLMs both use draft tokens but the latter does
             # not have a speculator (i.e. self.speculator is None)
-            draft_tokens = self.req_states.draft_tokens[input_batch.idx_mapping]
+            if self.speculator is None:
+                draft_tokens = self.req_states.draft_tokens[input_batch.idx_mapping]
             self.draft_tokens_handler.set_draft_tokens(
                 input_batch, draft_tokens[:, :num_spec_tokens]
             )

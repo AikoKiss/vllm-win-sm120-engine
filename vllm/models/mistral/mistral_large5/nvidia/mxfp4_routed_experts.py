@@ -731,6 +731,7 @@ class MistralSm120Mxfp4MoEMethod(FusedMoEMethodBase):
         N = layer.w13_weight.shape[1]
         clamp_scale = float(self.moe.activation_clamped_relu2_limit or 0.0)
 
+        cast("Any", layer)._sm120_fused_norm_applied = False
         sf_is_swizzled = bool(getattr(layer, "_sm120_sf_swizzled", False))
         decode_max_m = int(os.getenv("VLLM_SM120_MOE_DECODE_MAX_M", str(_SM120_MOE_DECODE_MAX_M)))
         if M <= decode_max_m:
@@ -764,6 +765,16 @@ class MistralSm120Mxfp4MoEMethod(FusedMoEMethodBase):
                         device=x_contig.device,
                     )
                     _SM120_META_WS[x_contig.device] = meta_ws
+            fused_norm = getattr(layer, "_sm120_fused_norm", None)
+            norm_weight = None
+            norm_eps = 1e-6
+            if (
+                fused_norm is not None
+                and K <= 4096
+                and os.getenv("VLLM_SM120_FUSED_MOE_NORM", "1") != "0"
+            ):
+                norm_weight, norm_eps = fused_norm
+                cast("Any", layer)._sm120_fused_norm_applied = True
             torch.ops._C.mxfp4_w4a16_moe_clamped_relu2_sm120(
                 out,
                 ws,
@@ -777,6 +788,8 @@ class MistralSm120Mxfp4MoEMethod(FusedMoEMethodBase):
                 clamp_scale,
                 meta_ws,
                 sf_is_swizzled,
+                norm_weight,
+                float(norm_eps),
             )
             return out
 

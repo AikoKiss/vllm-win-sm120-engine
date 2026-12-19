@@ -828,6 +828,7 @@ def fp8_fp4_paged_mqa_logits(
     max_model_len: int,
     logits_dtype: torch.dtype = torch.float32,
     indices: torch.Tensor | None = None,
+    skip_below_seq_len: int = 0,
 ) -> torch.Tensor:
     """Compute MQA logits using a paged KV-cache.
 
@@ -876,6 +877,7 @@ def fp8_fp4_paged_mqa_logits(
                 max_model_len=max_model_len,
                 logits_dtype=logits_dtype,
                 indices=indices,
+                skip_below_seq_len=skip_below_seq_len,
             )
         return _missing()
     # DeepGEMM asserts block_tables.stride(-1)==1. A trailing size-1 dim

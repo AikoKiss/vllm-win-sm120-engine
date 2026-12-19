@@ -364,6 +364,12 @@ class MistralLatentMoE(nn.Module):
             prefix=f"{prefix}.routed_expert_down_proj",
         )
         self.routed_expert_norm = RMSNorm(latent_size, eps=config.rms_norm_eps)
+        self._fuse_routed_norm = (
+            os.getenv("VLLM_SM120_FUSED_MOE_NORM", "1") != "0"
+            and current_platform.is_cuda()
+            and current_platform.is_device_capability_family(120)
+            and vllm_config.parallel_config.tensor_parallel_size == 1
+        )
         self.routed_expert_up_proj = ReplicatedLinear(
             latent_size,
             hidden_size,
@@ -409,6 +415,13 @@ class MistralLatentMoE(nn.Module):
             routed_experts_cls=ClampedReLU2RoutedExperts,
             reduce_results=True,
         )
+        if self._fuse_routed_norm:
+            re_mod = getattr(self.experts, "routed_experts", self.experts)
+            re_mod._sm120_fused_norm = (
+                self.routed_expert_norm.weight,
+                float(self.routed_expert_norm.variance_epsilon),
+            )
+            re_mod._sm120_fused_norm_applied = False
         self.latent_size = latent_size
         self.hidden_size = hidden_size
         self.shared_experts = ClampedReLU2FeedForward(
@@ -471,9 +484,11 @@ class MistralLatentMoE(nn.Module):
         """All-reduce if needed, apply latent norm, and project back to hidden_size."""
         if not reduced:
             routed_output = tensor_model_parallel_all_reduce(routed_output)
-        routed_output = self.routed_expert_norm(routed_output)
+        re_mod = getattr(self.experts, "routed_experts", self.experts)
+        if not getattr(re_mod, "_sm120_fused_norm_applied", False):
+            routed_output = self.routed_expert_norm(routed_output)
         up_out = _maybe_sm120_bf16_gemv(
-            self.routed_expert_up_proj, routed_output, 4, out_fp32=False
+            self.routed_expert_up_proj, routed_output, 1, out_fp32=False
         )
         if up_out is not None:
             return up_out
@@ -505,9 +520,11 @@ class MistralLatentMoE(nn.Module):
         routed_output = self.experts(routed_input, router_logits)
         if scatter is not None:
             routed_output = scatter(routed_output)
-        routed_output = self.routed_expert_norm(routed_output)
+        re_mod = getattr(self.experts, "routed_experts", self.experts)
+        if not getattr(re_mod, "_sm120_fused_norm_applied", False):
+            routed_output = self.routed_expert_norm(routed_output)
         uo = _maybe_sm120_bf16_gemv(
-            self.routed_expert_up_proj, routed_output, 4, out_fp32=False
+            self.routed_expert_up_proj, routed_output, 1, out_fp32=False
         )
         routed_output = (
             uo if uo is not None else self.routed_expert_up_proj(routed_output)[0]

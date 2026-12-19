@@ -358,7 +358,7 @@ def _mistral_large5_sm120_prefill_warmup(worker: "Worker") -> None:
             rows = torch.arange(4, dtype=torch.int32, device=dev)
             triton_sparse_mqa_fp8_gather_bf16(kv_fp8, rows)
             tmp.extend([kv_fp8, rows])
-            for s_q in (64, 33):
+            for s_q in (1, 2, 3, 4, 6, 8, 12, 16, 33, 64):
                 q_bf16 = torch.zeros((s_q, h_q, 256), dtype=torch.bfloat16, device=dev)
                 idx = torch.zeros((s_q, 1, 64), dtype=torch.int32, device=dev)
                 tkl = torch.full((s_q,), 32, dtype=torch.int32, device=dev)

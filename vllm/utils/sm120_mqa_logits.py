@@ -245,6 +245,7 @@ def _fp8_paged_mqa_logits_decode_kernel(
     NEXT_N: tl.constexpr,
     CTX_PER_ROW: tl.constexpr,
     HAS_INDICES: tl.constexpr,
+    SKIP_BELOW_SEQ_LEN: tl.constexpr = 0,
 ):
     tl.static_assert(HEAD_SIZE % 4 == 0)
     row = tl.program_id(0)
@@ -262,6 +263,8 @@ def _fp8_paged_mqa_logits_decode_kernel(
     else:
         seq_len = tl.load(ctx_lens_ptr + b) - NEXT_N + n + 1
     seq_len = tl.minimum(tl.maximum(seq_len, 0), max_model_len)
+    if SKIP_BELOW_SEQ_LEN > 0 and seq_len <= SKIP_BELOW_SEQ_LEN:
+        return
 
     h = tl.arange(0, H_PAD)
     h_mask = h < NUM_HEADS
@@ -404,6 +407,7 @@ def triton_fp8_paged_mqa_logits(
     max_model_len: int,
     logits_dtype: torch.dtype = torch.float32,
     indices: torch.Tensor | None = None,
+    skip_below_seq_len: int = 0,
 ) -> torch.Tensor:
     del schedule_metadata
     q_fp8, q_scale = q
@@ -470,6 +474,7 @@ def triton_fp8_paged_mqa_logits(
             N_SPLITS,
             next_n,
             ctx_per_row,
+            int(skip_below_seq_len),
         )
         return out_logits
 
@@ -502,6 +507,7 @@ def triton_fp8_paged_mqa_logits(
         NEXT_N=next_n,
         CTX_PER_ROW=ctx_per_row,
         HAS_INDICES=has_indices,
+        SKIP_BELOW_SEQ_LEN=int(skip_below_seq_len),
         num_warps=4,
     )
     return out_logits

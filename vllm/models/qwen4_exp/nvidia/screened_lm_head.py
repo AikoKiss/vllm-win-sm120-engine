@@ -42,14 +42,28 @@ class ScreenedBF16LMHead:
             and hasattr(torch.ops._C, "bf16_screened_lm_head_minp_sample")
             and os.getenv("VLLM_SM120_SCREENED_G32", "1") != "0"
         )
+        self._use_dp4a = (
+            self._use_g32
+            and h <= 4096
+            and os.getenv("VLLM_SM120_SCREENED_DP4A", "0") != "0"
+        )
         if self._use_g32:
             self.w_q8 = torch.empty((v, h), dtype=torch.int8, device=dev)
             self.w_scale_g32 = torch.empty(
                 (v, h // 32), dtype=torch.float16, device=dev
             )
             self.w_res_norm_g32 = torch.empty((v,), dtype=torch.float32, device=dev)
+            self.w_q8_norm_g32: torch.Tensor | None = (
+                torch.empty((v,), dtype=torch.float32, device=dev)
+                if self._use_dp4a
+                else None
+            )
             torch.ops._C.bf16_lm_head_prepare_screen_g32(
-                weight_bf16, self.w_q8, self.w_scale_g32, self.w_res_norm_g32
+                weight_bf16,
+                self.w_q8,
+                self.w_scale_g32,
+                self.w_res_norm_g32,
+                self.w_q8_norm_g32,
             )
             self.w_scale: torch.Tensor | None = None
             self.w_res_norm: torch.Tensor | None = None
@@ -62,6 +76,7 @@ class ScreenedBF16LMHead:
             )
             self.w_scale_g32 = None
             self.w_res_norm_g32 = None
+            self.w_q8_norm_g32 = None
 
         self._use_int6 = (
             h % 64 == 0
@@ -89,6 +104,28 @@ class ScreenedBF16LMHead:
             self.w_scale_g64 = None
             self.w_res_norm_int6 = None
 
+        self._draft_mode = os.getenv("VLLM_SM120_DRAFT_LM_HEAD", "mxfp4").lower()
+        self._use_mxfp4_draft = (
+            self._draft_mode == "mxfp4"
+            and h % 32 == 0
+            and hasattr(torch.ops._C, "bf16_lm_head_prepare_mxfp4")
+            and hasattr(torch.ops._C, "mxfp4_lm_head_sparse_draft")
+        )
+        if self._use_mxfp4_draft:
+            self.w_fp4: torch.Tensor | None = torch.empty(
+                (v, h // 2), dtype=torch.uint8, device=dev
+            )
+            self.w_sf_e8m0: torch.Tensor | None = torch.empty(
+                (v, h // 32), dtype=torch.uint8, device=dev
+            )
+            torch.ops._C.bf16_lm_head_prepare_mxfp4(
+                weight_bf16, self.w_fp4, self.w_sf_e8m0
+            )
+        else:
+            self.w_fp4 = None
+            self.w_sf_e8m0 = None
+        self._int6_max_m = int(os.getenv("VLLM_SM120_SCREENED_INT6_MAX_M", "4"))
+
         self._ws_m = 0
         self._ws_ub: torch.Tensor | None = None
         self._ws_lb: torch.Tensor | None = None
@@ -96,6 +133,9 @@ class ScreenedBF16LMHead:
         self._ws_cand: torch.Tensor | None = None
         self._ws_cand_logits: torch.Tensor | None = None
         self._ws_q_dense: torch.Tensor | None = None
+        self._ws_xq8: torch.Tensor | None = None
+        self._ws_xs: torch.Tensor | None = None
+        self._ws_xrn: torch.Tensor | None = None
         # Pre-allocate decode workspace so CUDA graph capture never mallocs.
         self._ensure_ws(16, need_lb=False, need_cand_logits=self._use_g32)
 
@@ -121,6 +161,14 @@ class ScreenedBF16LMHead:
                 if need_cand_logits
                 else None
             )
+            if self._use_dp4a:
+                self._ws_xq8 = torch.empty(
+                    (m, self.hidden_size), dtype=torch.int8, device=dev
+                )
+                self._ws_xs = torch.empty(
+                    (m, self.hidden_size // 32), dtype=torch.float32, device=dev
+                )
+                self._ws_xrn = torch.empty((m,), dtype=torch.float32, device=dev)
             self._ws_m = m
         else:
             dev = self.weight_bf16.device
@@ -138,6 +186,8 @@ class ScreenedBF16LMHead:
         hidden_bf16: torch.Tensor,
         grammar_bitmask: torch.Tensor | None = None,
         logit_bitmask_row: torch.Tensor | None = None,
+        out_ids: torch.Tensor | None = None,
+        out_vals: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Return mathematically exact (token_ids [M], max_logits [M])."""
         x = hidden_bf16.reshape(-1, self.hidden_size).contiguous()
@@ -146,10 +196,12 @@ class ScreenedBF16LMHead:
         assert self._ws_ub is not None
         assert self._ws_meta is not None
         assert self._ws_cand is not None
-        out_ids = torch.empty((m,), dtype=torch.int64, device=x.device)
-        out_vals = torch.empty((m,), dtype=torch.float32, device=x.device)
+        if out_ids is None:
+            out_ids = torch.empty((m,), dtype=torch.int64, device=x.device)
+        if out_vals is None:
+            out_vals = torch.empty((m,), dtype=torch.float32, device=x.device)
         has_bm = grammar_bitmask is not None and logit_bitmask_row is not None
-        if self._use_int6 and m == 1 and not has_bm:
+        if self._use_int6 and m <= self._int6_max_m:
             assert (
                 self.w_q6_lo is not None
                 and self.w_q6_hi is not None
@@ -168,9 +220,12 @@ class ScreenedBF16LMHead:
                 self._ws_cand,
                 out_ids,
                 out_vals,
+                grammar_bitmask if has_bm else None,
+                logit_bitmask_row if has_bm else None,
             )
         elif self._use_g32:
             assert self.w_scale_g32 is not None and self.w_res_norm_g32 is not None
+            use_dp4a = self._use_dp4a and m >= 2 and self.w_q8_norm_g32 is not None
             torch.ops._C.bf16_screened_lm_head_argmax_g32(
                 x,
                 self.weight_bf16,
@@ -184,6 +239,10 @@ class ScreenedBF16LMHead:
                 out_vals,
                 grammar_bitmask if has_bm else None,
                 logit_bitmask_row if has_bm else None,
+                self.w_q8_norm_g32 if use_dp4a else None,
+                self._ws_xq8 if use_dp4a else None,
+                self._ws_xs if use_dp4a else None,
+                self._ws_xrn if use_dp4a else None,
             )
         else:
             assert self.w_scale is not None and self.w_res_norm is not None
@@ -205,8 +264,17 @@ class ScreenedBF16LMHead:
         return self._use_g32
 
     def supports_sparse_draft(self) -> bool:
-        return self._use_g32 and hasattr(
-            torch.ops._C, "bf16_screened_lm_head_sparse_draft"
+        return (
+            self._use_mxfp4_draft
+            or (
+                self._draft_mode == "int6"
+                and self._use_int6
+                and hasattr(torch.ops._C, "int6_lm_head_sparse_draft")
+            )
+            or (
+                self._use_g32
+                and hasattr(torch.ops._C, "bf16_screened_lm_head_sparse_draft")
+            )
         )
 
     def _ensure_q_dense(self, m: int) -> torch.Tensor:
@@ -232,10 +300,10 @@ class ScreenedBF16LMHead:
         draft_cand_cnt: torch.Tensor,
         draft_cand_ids: torch.Tensor,
         draft_cand_probs: torch.Tensor,
+        out_top1_prob: torch.Tensor | None = None,
+        out_draft: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """Exact INT8-g32 screened sparse probabilistic min_p MTP drafting."""
-        assert self._use_g32 and self.w_scale_g32 is not None
-        assert self.w_res_norm_g32 is not None
+        """Single-pass MXFP4/INT6 (or exact INT8-g32 screened) sparse min_p draft."""
         x = hidden_bf16.reshape(-1, self.hidden_size).contiguous()
         m = x.shape[0]
         self._ensure_ws(m, need_lb=False, need_cand_logits=True)
@@ -245,19 +313,110 @@ class ScreenedBF16LMHead:
             and self._ws_cand is not None
             and self._ws_cand_logits is not None
         )
-        out_draft = torch.empty((m,), dtype=torch.int64, device=x.device)
+        if out_draft is None:
+            out_draft = torch.empty((m,), dtype=torch.int64, device=x.device)
+        idx_i64 = (
+            idx_mapping
+            if idx_mapping.dtype == torch.int64 and idx_mapping.is_contiguous()
+            else idx_mapping.to(torch.int64).contiguous()
+        )
+        pos_i64 = (
+            pos
+            if pos.dtype == torch.int64 and pos.is_contiguous()
+            else pos.to(torch.int64).contiguous()
+        )
+        if m > 4:
+            # TILE_M=8 with H=3072 exceeds 48KB default static+dynamic smem for
+            # single-pass draft kernels; chunk into 4-row tiles cleanly.
+            for i in range(0, m, 4):
+                j = min(m, i + 4)
+                self.sparse_draft_sample(
+                    x[i:j],
+                    idx_i64[i:j],
+                    allow_sparse,
+                    temperature,
+                    min_p,
+                    seeds,
+                    pos_i64[i:j],
+                    draft_step,
+                    draft_cand_cnt,
+                    draft_cand_ids,
+                    draft_cand_probs,
+                    out_top1_prob=out_top1_prob,
+                    out_draft=out_draft[i:j],
+                )
+            return out_draft
+        if self._use_mxfp4_draft:
+            assert self.w_fp4 is not None and self.w_sf_e8m0 is not None
+            torch.ops._C.mxfp4_lm_head_sparse_draft(
+                x,
+                self.w_fp4,
+                self.w_sf_e8m0,
+                idx_i64,
+                allow_sparse,
+                temperature,
+                min_p,
+                seeds,
+                pos_i64,
+                draft_step,
+                self._ws_ub,
+                self._ws_meta,
+                self._ws_cand,
+                self._ws_cand_logits,
+                draft_cand_cnt,
+                draft_cand_ids,
+                draft_cand_probs,
+                out_draft,
+                out_top1_prob,
+            )
+            return out_draft
+        if (
+            self._draft_mode == "int6"
+            and self._use_int6
+            and hasattr(torch.ops._C, "int6_lm_head_sparse_draft")
+        ):
+            assert (
+                self.w_q6_lo is not None
+                and self.w_q6_hi is not None
+                and self.w_scale_g64 is not None
+            )
+            torch.ops._C.int6_lm_head_sparse_draft(
+                x,
+                self.w_q6_lo,
+                self.w_q6_hi,
+                self.w_scale_g64,
+                idx_i64,
+                allow_sparse,
+                temperature,
+                min_p,
+                seeds,
+                pos_i64,
+                draft_step,
+                self._ws_ub,
+                self._ws_meta,
+                self._ws_cand,
+                self._ws_cand_logits,
+                draft_cand_cnt,
+                draft_cand_ids,
+                draft_cand_probs,
+                out_draft,
+                out_top1_prob,
+            )
+            return out_draft
+        assert self._use_g32 and self.w_scale_g32 is not None
+        assert self.w_res_norm_g32 is not None
         torch.ops._C.bf16_screened_lm_head_sparse_draft(
             x,
             self.weight_bf16,
             self.w_q8,
             self.w_scale_g32,
             self.w_res_norm_g32,
-            idx_mapping.to(torch.int64).contiguous(),
+            idx_i64,
             allow_sparse,
             temperature,
             min_p,
             seeds,
-            pos.to(torch.int64).contiguous(),
+            pos_i64,
             draft_step,
             self._ws_ub,
             self._ws_meta,
@@ -289,6 +448,8 @@ class ScreenedBF16LMHead:
         use_block_verification: bool = False,
         grammar_bitmask: torch.Tensor | None = None,
         logit_bitmask_row: torch.Tensor | None = None,
+        out_sampled: torch.Tensor | None = None,
+        out_num_sampled: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Exact min_p stochastic sampling + one-hot OR sparse-probabilistic
         (Standard or Sun et al. Block) speculative verification."""
@@ -306,25 +467,62 @@ class ScreenedBF16LMHead:
         assert self._ws_meta is not None
         assert self._ws_cand is not None
         assert self._ws_cand_logits is not None
-        out_sampled = torch.empty(
-            (num_reqs, num_spec_steps + 1), dtype=torch.int64, device=x.device
+        if out_sampled is None:
+            out_sampled = torch.empty(
+                (num_reqs, num_spec_steps + 1), dtype=torch.int64, device=x.device
+            )
+        if out_num_sampled is None:
+            out_num_sampled = torch.empty(
+                (num_reqs,), dtype=torch.int32, device=x.device
+            )
+        exp_i32 = (
+            expanded_idx_mapping
+            if expanded_idx_mapping.dtype == torch.int32
+            and expanded_idx_mapping.is_contiguous()
+            else expanded_idx_mapping.to(torch.int32).contiguous()
         )
-        out_num_sampled = torch.empty((num_reqs,), dtype=torch.int32, device=x.device)
+        pos_i64 = (
+            pos
+            if pos.dtype == torch.int64 and pos.is_contiguous()
+            else pos.to(torch.int64).contiguous()
+        )
+        ds_native = (
+            draft_sampled
+            if draft_sampled.dtype in (torch.int32, torch.int64)
+            and draft_sampled.is_contiguous()
+            else draft_sampled.to(torch.int64).contiguous()
+        )
+        cu_i32 = (
+            cu_num_logits
+            if cu_num_logits.dtype == torch.int32 and cu_num_logits.is_contiguous()
+            else cu_num_logits.to(torch.int32).contiguous()
+        )
+        idx_i32 = (
+            idx_mapping
+            if idx_mapping.dtype == torch.int32 and idx_mapping.is_contiguous()
+            else idx_mapping.to(torch.int32).contiguous()
+        )
+        pf_i32 = (
+            prefill_len
+            if prefill_len.dtype == torch.int32 and prefill_len.is_contiguous()
+            else prefill_len.to(torch.int32).contiguous()
+        )
+        use_dp4a = self._use_dp4a and m >= 2 and self.w_q8_norm_g32 is not None
         torch.ops._C.bf16_screened_lm_head_minp_sample(
             x,
             self.weight_bf16,
             self.w_q8,
             self.w_scale_g32,
             self.w_res_norm_g32,
-            expanded_idx_mapping.to(torch.int32).contiguous(),
+            exp_i32,
             temperature,
             min_p,
             seeds,
-            pos.to(torch.int64).contiguous(),
-            draft_sampled.to(torch.int64).contiguous(),
-            cu_num_logits.to(torch.int32).contiguous(),
-            idx_mapping.to(torch.int32).contiguous(),
-            prefill_len.to(torch.int32).contiguous(),
+            pos_i64,
+            ds_native,
+            cu_i32,
+            idx_i32,
+            pf_i32,
             num_spec_steps,
             draft_cand_cnt,
             draft_cand_ids,
@@ -339,6 +537,10 @@ class ScreenedBF16LMHead:
             out_num_sampled,
             grammar_bitmask if has_bm else None,
             logit_bitmask_row if has_bm else None,
+            self.w_q8_norm_g32 if use_dp4a else None,
+            self._ws_xq8 if use_dp4a else None,
+            self._ws_xs if use_dp4a else None,
+            self._ws_xrn if use_dp4a else None,
         )
         return out_sampled, out_num_sampled
 

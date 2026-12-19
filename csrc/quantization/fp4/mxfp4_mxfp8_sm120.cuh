@@ -575,6 +575,68 @@ __global__ void __launch_bounds__(128)
         if (sublane == 0)
           inter[static_cast<int64_t>(s0) * N + n] =
               apply_clamped_relu2_act<ActT>(acc0, clamp_scale);
+      } else if (c == 2) {
+        float acc0 = 0.0f, acc1 = 0.0f;
+        for (int blk = sublane; blk < num_k_blocks; blk += 8) {
+          uint4 w_vec = vllm::pdl::ld_global_cs_u4(reinterpret_cast<const uint4*>(
+              w_row + static_cast<int64_t>(blk) * 16));
+          uint8_t sf_byte;
+          if constexpr (SWIZZLED_SF) {
+            sf_byte = ld_global_cs_u8(
+                sf_expert + swizzled_sf1_byte_offset(n, blk, num_k_tiles));
+          } else {
+            sf_byte = ld_global_cs_u8(sf_row + blk);
+          }
+          float scale = ue8m0_to_f32(sf_byte);
+          const uint32_t w_words[4] = {w_vec.x, w_vec.y, w_vec.z, w_vec.w};
+          const int off = blk * 4;
+          float d0a = 0.0f, d0b = 0.0f, d1a = 0.0f, d1b = 0.0f;
+#pragma unroll
+          for (int g = 0; g < 4; ++g) {
+            uint32_t d[4];
+            e2m1x8_to_f16x2(w_words[g], d);
+            float2 wf0 = __half22float2(*reinterpret_cast<const __half2*>(&d[0]));
+            float2 wf1 = __half22float2(*reinterpret_cast<const __half2*>(&d[1]));
+            float2 wf2 = __half22float2(*reinterpret_cast<const __half2*>(&d[2]));
+            float2 wf3 = __half22float2(*reinterpret_cast<const __half2*>(&d[3]));
+            {
+              uint4 av = smem_a_grp[off + g];
+              float2 f0 = act2_to_float2<ActT>(av.x);
+              float2 f1 = act2_to_float2<ActT>(av.y);
+              float2 f2 = act2_to_float2<ActT>(av.z);
+              float2 f3 = act2_to_float2<ActT>(av.w);
+              d0a = fmaf(wf0.x, f0.x, fmaf(wf0.y, f0.y, d0a));
+              d0b = fmaf(wf1.x, f1.x, fmaf(wf1.y, f1.y, d0b));
+              d0a = fmaf(wf2.x, f2.x, fmaf(wf2.y, f2.y, d0a));
+              d0b = fmaf(wf3.x, f3.x, fmaf(wf3.y, f3.y, d0b));
+            }
+            {
+              uint4 av = smem_a_grp[k_u4 + off + g];
+              float2 f0 = act2_to_float2<ActT>(av.x);
+              float2 f1 = act2_to_float2<ActT>(av.y);
+              float2 f2 = act2_to_float2<ActT>(av.z);
+              float2 f3 = act2_to_float2<ActT>(av.w);
+              d1a = fmaf(wf0.x, f0.x, fmaf(wf0.y, f0.y, d1a));
+              d1b = fmaf(wf1.x, f1.x, fmaf(wf1.y, f1.y, d1b));
+              d1a = fmaf(wf2.x, f2.x, fmaf(wf2.y, f2.y, d1a));
+              d1b = fmaf(wf3.x, f3.x, fmaf(wf3.y, f3.y, d1b));
+            }
+          }
+          acc0 = fmaf(d0a + d0b, scale, acc0);
+          acc1 = fmaf(d1a + d1b, scale, acc1);
+        }
+        acc0 += __shfl_xor_sync(0xffffffffu, acc0, 4);
+        acc0 += __shfl_xor_sync(0xffffffffu, acc0, 2);
+        acc0 += __shfl_xor_sync(0xffffffffu, acc0, 1);
+        acc1 += __shfl_xor_sync(0xffffffffu, acc1, 4);
+        acc1 += __shfl_xor_sync(0xffffffffu, acc1, 2);
+        acc1 += __shfl_xor_sync(0xffffffffu, acc1, 1);
+        if (sublane == 0) {
+          inter[static_cast<int64_t>(s0) * N + n] =
+              apply_clamped_relu2_act<ActT>(acc0, clamp_scale);
+          inter[static_cast<int64_t>(s1) * N + n] =
+              apply_clamped_relu2_act<ActT>(acc1, clamp_scale);
+        }
       } else {
       float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
       for (int blk = sublane; blk < num_k_blocks; blk += 8) {
@@ -792,6 +854,71 @@ __global__ void __launch_bounds__(128)
         float rw = topk_weights_f32[s0];
         atomicAdd(&out_f32[static_cast<int64_t>(tok) * K + k_out], total * rw);
       }
+    } else if (c == 2) {
+      float acc0 = 0.0f, acc1 = 0.0f;
+      for (int blk = tid; blk < num_n_blocks; blk += 128) {
+        uint4 w_vec = vllm::pdl::ld_global_cs_u4(reinterpret_cast<const uint4*>(
+            w_row + static_cast<int64_t>(blk) * 16));
+        uint8_t sf_byte;
+        if constexpr (SWIZZLED_SF) {
+          sf_byte = ld_global_cs_u8(
+              sf_expert + swizzled_sf1_byte_offset(k_out, blk, num_n_tiles));
+        } else {
+          sf_byte = ld_global_cs_u8(sf_row + blk);
+        }
+        float scale = ue8m0_to_f32(sf_byte);
+        const uint32_t w_words[4] = {w_vec.x, w_vec.y, w_vec.z, w_vec.w};
+        const int64_t n_off = static_cast<int64_t>(blk) * 32;
+        float d0a = 0.0f, d0b = 0.0f, d1a = 0.0f, d1b = 0.0f;
+#pragma unroll
+        for (int g = 0; g < 4; ++g) {
+          uint32_t d[4];
+          e2m1x8_to_f16x2(w_words[g], d);
+          float2 wf0 = __half22float2(*reinterpret_cast<const __half2*>(&d[0]));
+          float2 wf1 = __half22float2(*reinterpret_cast<const __half2*>(&d[1]));
+          float2 wf2 = __half22float2(*reinterpret_cast<const __half2*>(&d[2]));
+          float2 wf3 = __half22float2(*reinterpret_cast<const __half2*>(&d[3]));
+          {
+            uint4 av = reinterpret_cast<const uint4*>(r0 + n_off)[g];
+            float2 f0 = act2_to_float2<ActT>(av.x);
+            float2 f1 = act2_to_float2<ActT>(av.y);
+            float2 f2 = act2_to_float2<ActT>(av.z);
+            float2 f3 = act2_to_float2<ActT>(av.w);
+            d0a = fmaf(wf0.x, f0.x, fmaf(wf0.y, f0.y, d0a));
+            d0b = fmaf(wf1.x, f1.x, fmaf(wf1.y, f1.y, d0b));
+            d0a = fmaf(wf2.x, f2.x, fmaf(wf2.y, f2.y, d0a));
+            d0b = fmaf(wf3.x, f3.x, fmaf(wf3.y, f3.y, d0b));
+          }
+          {
+            uint4 av = reinterpret_cast<const uint4*>(r1 + n_off)[g];
+            float2 f0 = act2_to_float2<ActT>(av.x);
+            float2 f1 = act2_to_float2<ActT>(av.y);
+            float2 f2 = act2_to_float2<ActT>(av.z);
+            float2 f3 = act2_to_float2<ActT>(av.w);
+            d1a = fmaf(wf0.x, f0.x, fmaf(wf0.y, f0.y, d1a));
+            d1b = fmaf(wf1.x, f1.x, fmaf(wf1.y, f1.y, d1b));
+            d1a = fmaf(wf2.x, f2.x, fmaf(wf2.y, f2.y, d1a));
+            d1b = fmaf(wf3.x, f3.x, fmaf(wf3.y, f3.y, d1b));
+          }
+        }
+        acc0 = fmaf(d0a + d0b, scale, acc0);
+        acc1 = fmaf(d1a + d1b, scale, acc1);
+      }
+      float v0 = warp_reduce_sum(acc0);
+      float v1 = warp_reduce_sum(acc1);
+      if (lane == 0) {
+        warp_sums[0][warp] = v0;
+        warp_sums[1][warp] = v1;
+      }
+      __syncthreads();
+      if (tid < 2) {
+        const int slot = (tid == 0) ? s0 : s1;
+        float total = warp_sums[tid][0] + warp_sums[tid][1] +
+                      warp_sums[tid][2] + warp_sums[tid][3];
+        int tok = slot / topk;
+        float rw = topk_weights_f32[slot];
+        atomicAdd(&out_f32[static_cast<int64_t>(tok) * K + k_out], total * rw);
+      }
     } else {
       float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
       for (int blk = tid; blk < num_n_blocks; blk += 128) {
@@ -908,6 +1035,90 @@ __global__ void __launch_bounds__(256)
   int idx = blockIdx.x * blockDim.x + threadIdx.x;
   if (idx < MK) {
     out[idx] = float_to_act<ActT>(out_f32[idx]);
+  }
+  vllm::pdl::pdl_launch_dependents();
+}
+
+// Fused f32 -> act rounding -> RMSNorm(weight, eps) -> act (1 CTA per token,
+// eliminates 29 separate RMSNorm launches + HBM round-trips per decode step!).
+// Preserves the exact ActT rounding point before RMSNorm variance.
+template <typename ActT>
+__global__ void __launch_bounds__(256)
+    mxfp4_moe_f32_to_rmsnorm_act_kernel(ActT* __restrict__ out,
+                                        const float* __restrict__ out_f32,
+                                        const ActT* __restrict__ norm_weight,
+                                        float eps, int K) {
+  const int m = blockIdx.x;
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const float* src = out_f32 + static_cast<int64_t>(m) * K;
+  ActT* dst = out + static_cast<int64_t>(m) * K;
+
+  vllm::pdl::pdl_wait();
+
+  float ss = 0.0f;
+  for (int i = tid; i < K; i += 256) {
+    float v = act_to_float<ActT>(float_to_act<ActT>(src[i]));
+    ss = fmaf(v, v, ss);
+  }
+  ss = warp_reduce_sum(ss);
+  __shared__ float s_ss[8];
+  if (lane == 0) s_ss[warp] = ss;
+  __syncthreads();
+  __shared__ float s_inv;
+  if (tid == 0) {
+    float tot = 0.0f;
+#pragma unroll
+    for (int w = 0; w < 8; ++w) tot += s_ss[w];
+    s_inv = rsqrtf(tot / static_cast<float>(K) + eps);
+  }
+  __syncthreads();
+  const float inv = s_inv;
+  for (int i = tid; i < K; i += 256) {
+    float v = act_to_float<ActT>(float_to_act<ActT>(src[i]));
+    float w = act_to_float<ActT>(norm_weight[i]);
+    dst[i] = float_to_act<ActT>(v * inv * w);
+  }
+  vllm::pdl::pdl_launch_dependents();
+}
+
+// Single-token M==1 RMSNorm helper (fuses norm directly after w2_reduce).
+template <typename ActT>
+__global__ void __launch_bounds__(256)
+    mxfp4_moe_rmsnorm_inplace_kernel(ActT* __restrict__ x,
+                                     const ActT* __restrict__ norm_weight,
+                                     float eps, int K) {
+  const int m = blockIdx.x;
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  ActT* row = x + static_cast<int64_t>(m) * K;
+
+  vllm::pdl::pdl_wait();
+
+  float ss = 0.0f;
+  for (int i = tid; i < K; i += 256) {
+    float v = act_to_float<ActT>(row[i]);
+    ss = fmaf(v, v, ss);
+  }
+  ss = warp_reduce_sum(ss);
+  __shared__ float s_ss[8];
+  if (lane == 0) s_ss[warp] = ss;
+  __syncthreads();
+  __shared__ float s_inv;
+  if (tid == 0) {
+    float tot = 0.0f;
+#pragma unroll
+    for (int w = 0; w < 8; ++w) tot += s_ss[w];
+    s_inv = rsqrtf(tot / static_cast<float>(K) + eps);
+  }
+  __syncthreads();
+  const float inv = s_inv;
+  for (int i = tid; i < K; i += 256) {
+    float v = act_to_float<ActT>(row[i]);
+    float w = act_to_float<ActT>(norm_weight[i]);
+    row[i] = float_to_act<ActT>(v * inv * w);
   }
   vllm::pdl::pdl_launch_dependents();
 }
@@ -1393,7 +1604,8 @@ __global__ void __launch_bounds__(256)
         int64_t stride_w_row, int64_t stride_kvblk_fp8,
         int64_t stride_kvblk_f32, int64_t scale_region_off,
         int64_t stride_bt_b, int64_t stride_logits_row, int max_blocks,
-        int max_model_len, int n_splits, int next_n) {
+        int max_model_len, int n_splits, int next_n,
+        int skip_below_seq_len = 0) {
   const int row = blockIdx.x;
   const int split = blockIdx.y;
   const int tid = threadIdx.x;  // 0..255
@@ -1408,7 +1620,9 @@ __global__ void __launch_bounds__(256)
                             : (ctx_lens_ptr[b] - next_n + n + 1);
   if (seq_len < 0) seq_len = 0;
   if (seq_len > max_model_len) seq_len = max_model_len;
-  if (seq_len == 0 || bt_row < 0) return;
+  if (seq_len == 0 || bt_row < 0 ||
+      (skip_below_seq_len > 0 && seq_len <= skip_below_seq_len))
+    return;
 
   // Cooperatively decode q[4, 128] FP8 -> SMEM float[4][128] (2 KB) ONCE!
   __shared__ float smem_q[4][128];
@@ -1524,7 +1738,7 @@ __global__ void __launch_bounds__(256)
         int64_t stride_w_row, int64_t stride_kvblk_fp8,
         int64_t stride_kvblk_f32, int64_t scale_region_off,
         int64_t stride_bt_b, int64_t stride_logits_row, int max_blocks,
-        int max_model_len, int n_splits) {
+        int max_model_len, int n_splits, int skip_below_seq_len = 0) {
   const int b = blockIdx.x;
   const int split = blockIdx.y;
   const int tid = threadIdx.x;  // 0..255
@@ -1535,7 +1749,9 @@ __global__ void __launch_bounds__(256)
   int max_seq_len = ctx_len;
   if (max_seq_len < 0) max_seq_len = 0;
   if (max_seq_len > max_model_len) max_seq_len = max_model_len;
-  if (max_seq_len == 0) return;
+  if (max_seq_len == 0 ||
+      (skip_below_seq_len > 0 && max_seq_len <= skip_below_seq_len))
+    return;
 
   __shared__ float smem_q[4][4][128];  // 8 KB: [n][h][d]
   __shared__ float smem_w[4][4];       // 64 B: [n][h]
@@ -2747,7 +2963,8 @@ static void launch_mxfp4_moe_clamped_relu2_swiz(
     torch::stable::Tensor const& topk_ids, int M, int N, int K, int E, int topk,
     int64_t w1_expert_bytes, int64_t w1_sf_expert_bytes, int64_t w2_expert_bytes,
     int64_t w2_sf_expert_bytes, float clamp_scale,
-    std::optional<torch::stable::Tensor> const& meta_ws, cudaStream_t stream) {
+    std::optional<torch::stable::Tensor> const& meta_ws,
+    const ActT* norm_weight_ptr, float norm_eps, cudaStream_t stream) {
   const int S = M * topk;
   const int num_k_tiles = ((K >> 5) + 3) >> 2;
   const int num_n_tiles = ((N >> 5) + 3) >> 2;
@@ -2800,13 +3017,24 @@ static void launch_mxfp4_moe_clamped_relu2_swiz(
                     "mxfp4_w4a16_moe_w2_grouped launch failed: ",
                     cudaGetErrorString(err2));
 
-    dim3 grid3((M * K + 255) / 256);
-    cudaError_t err3 = vllm::pdl::launch_pdl(
-        vllm::basalt_sm120::mxfp4_moe_f32_to_act_kernel<ActT>, grid3, dim3(256),
-        0, stream, static_cast<ActT*>(out.data_ptr()), out_f32, M * K);
-    STD_TORCH_CHECK(err3 == cudaSuccess,
-                    "mxfp4_moe_f32_to_act launch failed: ",
-                    cudaGetErrorString(err3));
+    if (norm_weight_ptr != nullptr && K <= 4096) {
+      cudaError_t err3 = vllm::pdl::launch_pdl(
+          vllm::basalt_sm120::mxfp4_moe_f32_to_rmsnorm_act_kernel<ActT>,
+          dim3(M), dim3(256), 0, stream, static_cast<ActT*>(out.data_ptr()),
+          out_f32, norm_weight_ptr, norm_eps, K);
+      STD_TORCH_CHECK(err3 == cudaSuccess,
+                      "mxfp4_moe_f32_to_rmsnorm_act launch failed: ",
+                      cudaGetErrorString(err3));
+    } else {
+      dim3 grid3((M * K + 255) / 256);
+      cudaError_t err3 = vllm::pdl::launch_pdl(
+          vllm::basalt_sm120::mxfp4_moe_f32_to_act_kernel<ActT>, grid3,
+          dim3(256), 0, stream, static_cast<ActT*>(out.data_ptr()), out_f32,
+          M * K);
+      STD_TORCH_CHECK(err3 == cudaSuccess,
+                      "mxfp4_moe_f32_to_act launch failed: ",
+                      cudaGetErrorString(err3));
+    }
     return;
   }
 
@@ -2856,6 +3084,15 @@ static void launch_mxfp4_moe_clamped_relu2_swiz(
   STD_TORCH_CHECK(err2 == cudaSuccess,
                   "mxfp4_w4a16_moe_clamped_relu2_sm120 W2 launch failed: ",
                   cudaGetErrorString(err2));
+  if (norm_weight_ptr != nullptr && K <= 4096) {
+    cudaError_t err3 = vllm::pdl::launch_pdl(
+        vllm::basalt_sm120::mxfp4_moe_rmsnorm_inplace_kernel<ActT>, dim3(M),
+        dim3(256), 0, stream, static_cast<ActT*>(out.data_ptr()),
+        norm_weight_ptr, norm_eps, K);
+    STD_TORCH_CHECK(err3 == cudaSuccess,
+                    "mxfp4_moe_rmsnorm_inplace launch failed: ",
+                    cudaGetErrorString(err3));
+  }
 }
 
 template <typename ActT, typename IdT>
@@ -2869,17 +3106,24 @@ static void launch_mxfp4_moe_clamped_relu2_impl(
     int64_t w1_expert_bytes, int64_t w1_sf_expert_bytes, int64_t w2_expert_bytes,
     int64_t w2_sf_expert_bytes, float clamp_scale,
     std::optional<torch::stable::Tensor> const& meta_ws, bool sf_is_swizzled,
+    std::optional<torch::stable::Tensor> const& norm_weight, float norm_eps,
     cudaStream_t stream) {
+  const ActT* nw_ptr =
+      norm_weight.has_value()
+          ? static_cast<const ActT*>(norm_weight->data_ptr())
+          : nullptr;
   if (sf_is_swizzled) {
     launch_mxfp4_moe_clamped_relu2_swiz<ActT, IdT, true>(
         out, workspace_inter, a, w1_fp4, w1_sf, w2_fp4, w2_sf, topk_weights_f32,
         topk_ids, M, N, K, E, topk, w1_expert_bytes, w1_sf_expert_bytes,
-        w2_expert_bytes, w2_sf_expert_bytes, clamp_scale, meta_ws, stream);
+        w2_expert_bytes, w2_sf_expert_bytes, clamp_scale, meta_ws, nw_ptr,
+        norm_eps, stream);
   } else {
     launch_mxfp4_moe_clamped_relu2_swiz<ActT, IdT, false>(
         out, workspace_inter, a, w1_fp4, w1_sf, w2_fp4, w2_sf, topk_weights_f32,
         topk_ids, M, N, K, E, topk, w1_expert_bytes, w1_sf_expert_bytes,
-        w2_expert_bytes, w2_sf_expert_bytes, clamp_scale, meta_ws, stream);
+        w2_expert_bytes, w2_sf_expert_bytes, clamp_scale, meta_ws, nw_ptr,
+        norm_eps, stream);
   }
 }
 
@@ -2890,8 +3134,8 @@ void mxfp4_w4a16_moe_clamped_relu2_sm120(
     torch::stable::Tensor const& w2_sf,
     torch::stable::Tensor const& topk_weights_f32,
     torch::stable::Tensor const& topk_ids, double clamp_scale,
-    std::optional<torch::stable::Tensor> const& meta_ws,
-    bool sf_is_swizzled) {
+    std::optional<torch::stable::Tensor> const& meta_ws, bool sf_is_swizzled,
+    std::optional<torch::stable::Tensor> const& norm_weight, double norm_eps) {
   using torch::headeronly::ScalarType;
   STD_TORCH_CHECK(a.is_cuda() && w1_fp4.is_cuda() && w2_fp4.is_cuda() &&
                       out.is_cuda() && workspace_inter.is_cuda(),
@@ -2914,12 +3158,19 @@ void mxfp4_w4a16_moe_clamped_relu2_sm120(
   }
   STD_TORCH_CHECK(topk_weights_f32.scalar_type() == ScalarType::Float,
                   "mxfp4_w4a16_moe_clamped_relu2_sm120: topk_weights must be float32");
+  if (norm_weight.has_value()) {
+    STD_TORCH_CHECK(norm_weight->is_cuda() &&
+                        norm_weight->scalar_type() == a.scalar_type() &&
+                        norm_weight->numel() == K,
+                    "mxfp4_w4a16_moe_clamped_relu2_sm120: norm_weight mismatch");
+  }
 
   const int64_t w1_expert_bytes = w1_fp4.stride(0);
   const int64_t w1_sf_expert_bytes = w1_sf.stride(0);
   const int64_t w2_expert_bytes = w2_fp4.stride(0);
   const int64_t w2_sf_expert_bytes = w2_sf.stride(0);
   const float cs = static_cast<float>(clamp_scale);
+  const float ne = static_cast<float>(norm_eps);
 
   torch::stable::accelerator::DeviceGuard device_guard(a.get_device_index());
   cudaStream_t stream = get_current_cuda_stream(a.get_device_index());
@@ -2930,13 +3181,13 @@ void mxfp4_w4a16_moe_clamped_relu2_sm120(
           out, workspace_inter, a, w1_fp4, w1_sf, w2_fp4, w2_sf,
           topk_weights_f32, topk_ids, M, N, K, E, topk, w1_expert_bytes,
           w1_sf_expert_bytes, w2_expert_bytes, w2_sf_expert_bytes, cs, meta_ws,
-          sf_is_swizzled, stream);
+          sf_is_swizzled, norm_weight, ne, stream);
     } else {
       launch_mxfp4_moe_clamped_relu2_impl<__nv_bfloat16, int64_t>(
           out, workspace_inter, a, w1_fp4, w1_sf, w2_fp4, w2_sf,
           topk_weights_f32, topk_ids, M, N, K, E, topk, w1_expert_bytes,
           w1_sf_expert_bytes, w2_expert_bytes, w2_sf_expert_bytes, cs, meta_ws,
-          sf_is_swizzled, stream);
+          sf_is_swizzled, norm_weight, ne, stream);
     }
   } else if (a.scalar_type() == ScalarType::Half) {
     if (topk_ids.scalar_type() == ScalarType::Int) {
@@ -2944,13 +3195,13 @@ void mxfp4_w4a16_moe_clamped_relu2_sm120(
           out, workspace_inter, a, w1_fp4, w1_sf, w2_fp4, w2_sf,
           topk_weights_f32, topk_ids, M, N, K, E, topk, w1_expert_bytes,
           w1_sf_expert_bytes, w2_expert_bytes, w2_sf_expert_bytes, cs, meta_ws,
-          sf_is_swizzled, stream);
+          sf_is_swizzled, norm_weight, ne, stream);
     } else {
       launch_mxfp4_moe_clamped_relu2_impl<__half, int64_t>(
           out, workspace_inter, a, w1_fp4, w1_sf, w2_fp4, w2_sf,
           topk_weights_f32, topk_ids, M, N, K, E, topk, w1_expert_bytes,
           w1_sf_expert_bytes, w2_expert_bytes, w2_sf_expert_bytes, cs, meta_ws,
-          sf_is_swizzled, stream);
+          sf_is_swizzled, norm_weight, ne, stream);
     }
   } else {
     STD_TORCH_CHECK(
@@ -3459,7 +3710,7 @@ static void launch_fp8_paged_mqa_logits_impl(
     torch::stable::Tensor const& block_tables,
     std::optional<torch::stable::Tensor> const& indices,
     int64_t scale_region_off, int max_model_len, int n_splits, int next_n,
-    bool ctx_per_row, cudaStream_t stream) {
+    bool ctx_per_row, int skip_below_seq_len, cudaStream_t stream) {
   const int rows = static_cast<int>(out_logits.size(0));
   const int max_blocks = static_cast<int>(block_tables.size(1));
   const bool has_indices = indices.has_value();
@@ -3484,7 +3735,7 @@ static void launch_fp8_paged_mqa_logits_impl(
         q_fp8_u8.stride(0), q_fp8_u8.stride(1), q_fp8_u8.stride(2),
         weights.stride(0), kv_val_u8.stride(0), kv_scale_f32.stride(0),
         scale_region_off, block_tables.stride(0), out_logits.stride(0),
-        max_blocks, max_model_len, n_splits);
+        max_blocks, max_model_len, n_splits, skip_below_seq_len);
   } else if (ctx_per_row) {
     if (has_indices) {
       err = vllm::pdl::launch_pdl(
@@ -3500,7 +3751,7 @@ static void launch_fp8_paged_mqa_logits_impl(
           q_fp8_u8.stride(0), q_fp8_u8.stride(1), q_fp8_u8.stride(2),
           weights.stride(0), kv_val_u8.stride(0), kv_scale_f32.stride(0),
           scale_region_off, block_tables.stride(0), out_logits.stride(0),
-          max_blocks, max_model_len, n_splits, next_n);
+          max_blocks, max_model_len, n_splits, next_n, skip_below_seq_len);
     } else {
       err = vllm::pdl::launch_pdl(
           vllm::basalt_sm120::fp8_paged_mqa_logits_h4_d128_sm120_kernel<
@@ -3515,7 +3766,7 @@ static void launch_fp8_paged_mqa_logits_impl(
           q_fp8_u8.stride(0), q_fp8_u8.stride(1), q_fp8_u8.stride(2),
           weights.stride(0), kv_val_u8.stride(0), kv_scale_f32.stride(0),
           scale_region_off, block_tables.stride(0), out_logits.stride(0),
-          max_blocks, max_model_len, n_splits, next_n);
+          max_blocks, max_model_len, n_splits, next_n, skip_below_seq_len);
     }
   } else {
     if (has_indices) {
@@ -3532,7 +3783,7 @@ static void launch_fp8_paged_mqa_logits_impl(
           q_fp8_u8.stride(0), q_fp8_u8.stride(1), q_fp8_u8.stride(2),
           weights.stride(0), kv_val_u8.stride(0), kv_scale_f32.stride(0),
           scale_region_off, block_tables.stride(0), out_logits.stride(0),
-          max_blocks, max_model_len, n_splits, next_n);
+          max_blocks, max_model_len, n_splits, next_n, skip_below_seq_len);
     } else {
       err = vllm::pdl::launch_pdl(
           vllm::basalt_sm120::fp8_paged_mqa_logits_h4_d128_sm120_kernel<
@@ -3547,7 +3798,7 @@ static void launch_fp8_paged_mqa_logits_impl(
           q_fp8_u8.stride(0), q_fp8_u8.stride(1), q_fp8_u8.stride(2),
           weights.stride(0), kv_val_u8.stride(0), kv_scale_f32.stride(0),
           scale_region_off, block_tables.stride(0), out_logits.stride(0),
-          max_blocks, max_model_len, n_splits, next_n);
+          max_blocks, max_model_len, n_splits, next_n, skip_below_seq_len);
     }
   }
   STD_TORCH_CHECK(err == cudaSuccess,
@@ -3563,7 +3814,7 @@ void fp8_paged_mqa_logits_sm120(
     torch::stable::Tensor const& block_tables,
     std::optional<torch::stable::Tensor> const& indices,
     int64_t scale_region_off, int64_t max_model_len, int64_t n_splits,
-    int64_t next_n, bool ctx_per_row) {
+    int64_t next_n, bool ctx_per_row, int64_t skip_below_seq_len) {
   using torch::headeronly::ScalarType;
   STD_TORCH_CHECK(out_logits.is_cuda() && q_fp8_u8.is_cuda() &&
                       kv_val_u8.is_cuda(),
@@ -3583,13 +3834,15 @@ void fp8_paged_mqa_logits_sm120(
         out_logits, q_fp8_u8, kv_val_u8, kv_scale_f32, weights, ctx_lens,
         block_tables, indices, scale_region_off,
         static_cast<int>(max_model_len), static_cast<int>(n_splits),
-        static_cast<int>(next_n), ctx_per_row, stream);
+        static_cast<int>(next_n), ctx_per_row,
+        static_cast<int>(skip_below_seq_len), stream);
   } else if (out_logits.scalar_type() == ScalarType::BFloat16) {
     launch_fp8_paged_mqa_logits_impl<__nv_bfloat16>(
         out_logits, q_fp8_u8, kv_val_u8, kv_scale_f32, weights, ctx_lens,
         block_tables, indices, scale_region_off,
         static_cast<int>(max_model_len), static_cast<int>(n_splits),
-        static_cast<int>(next_n), ctx_per_row, stream);
+        static_cast<int>(next_n), ctx_per_row,
+        static_cast<int>(skip_below_seq_len), stream);
   } else {
     STD_TORCH_CHECK(false,
                     "fp8_paged_mqa_logits_sm120 supports float32/bfloat16 out");
