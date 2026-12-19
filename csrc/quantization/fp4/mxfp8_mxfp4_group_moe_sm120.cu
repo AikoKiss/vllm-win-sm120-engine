@@ -405,8 +405,12 @@ void run_mxfp8_mxfp4_group_mm_sm120_impl(
       const char* v = std::getenv("VLLM_SM120_CUTLASS_MOE_TUNED");
       return (v == nullptr || v[0] != '0');
     }();
-    // Default 0 until Step 3 benchmarks variants 0..4 on RTX 5080
-    variant = tuned ? 0 : 0;
+    // Measured on RTX PRO 6000 Blackwell (188 SMs, 96 GB, cos=1.0000000):
+    //   gmm1 (N >= K, e.g. 4096x768): v=2 Pingpong/AlongN (-7.8% @4K, -15.9% @8K)
+    //   gmm2 (N <  K, e.g. 768x4096): v=1 Pingpong/AlongM (-2.9% @4K,  -4.4% @8K)
+    const int64_t n_dim = b_fp4.size(1);
+    const int64_t k_dim = b_fp4.size(2) * 2;
+    variant = tuned ? ((n_dim >= k_dim) ? 2 : 1) : 0;
   }
 
   if (variant == 1) {

@@ -996,12 +996,16 @@ __global__ void __launch_bounds__(128)
     const uint32_t w_words[8] = {w0.x, w0.y, w0.z, w0.w,
                                  w1.x, w1.y, w1.z, w1.w};
 
-    float sub[TILE_M];
+    float sub0[TILE_M];
+    float sub1[TILE_M];
 #pragma unroll
-    for (int m = 0; m < TILE_M; ++m) sub[m] = 0.0f;
+    for (int m = 0; m < TILE_M; ++m) {
+      sub0[m] = 0.0f;
+      sub1[m] = 0.0f;
+    }
 
-    // Stream 8 FP8 weights (2 uint32 words = 1 uint4 of ActT) at a time:
-    // eliminates the 32-register float wf[32] array -> higher SM120 occupancy!
+    // Stream 8 FP8 weights (2 uint32 words = 1 uint4 of ActT) at a time with
+    // dual independent accumulators to break the serial FMA dependency chain.
     const int k_u4_off = blk * 4;
     const int k_elem = blk * 32;
 #pragma unroll
@@ -1025,14 +1029,10 @@ __global__ void __launch_bounds__(128)
           float2 af1 = act2_to_float2<ActT>(av4.y);
           float2 af2 = act2_to_float2<ActT>(av4.z);
           float2 af3 = act2_to_float2<ActT>(av4.w);
-          sub[m] = fmaf(s0[0], af0.x, sub[m]);
-          sub[m] = fmaf(s0[1], af0.y, sub[m]);
-          sub[m] = fmaf(s0[2], af1.x, sub[m]);
-          sub[m] = fmaf(s0[3], af1.y, sub[m]);
-          sub[m] = fmaf(s1[0], af2.x, sub[m]);
-          sub[m] = fmaf(s1[1], af2.y, sub[m]);
-          sub[m] = fmaf(s1[2], af3.x, sub[m]);
-          sub[m] = fmaf(s1[3], af3.y, sub[m]);
+          sub0[m] = fmaf(s0[0], af0.x, fmaf(s0[1], af0.y, sub0[m]));
+          sub1[m] = fmaf(s0[2], af1.x, fmaf(s0[3], af1.y, sub1[m]));
+          sub0[m] = fmaf(s1[0], af2.x, fmaf(s1[1], af2.y, sub0[m]));
+          sub1[m] = fmaf(s1[2], af3.x, fmaf(s1[3], af3.y, sub1[m]));
         }
       }
     }
@@ -1040,7 +1040,7 @@ __global__ void __launch_bounds__(128)
 #pragma unroll
     for (int m = 0; m < TILE_M; ++m) {
       if (m0 + m < M) {
-        acc[m] = fmaf(sub[m], scale, acc[m]);
+        acc[m] = fmaf(sub0[m] + sub1[m], scale, acc[m]);
       }
     }
   }
@@ -3041,7 +3041,7 @@ static void launch_mxfp8_gemv_smem_dispatch(
   const size_t smem_bytes =
       static_cast<size_t>(TILE_M) * static_cast<size_t>(K) * sizeof(ActT);
   cudaError_t err;
-  if (smem_bytes <= 32768) {
+  if (smem_bytes <= 16384) {
     err = vllm::pdl::launch_pdl(
         vllm::basalt_sm120::mxfp8_w8a16_gemv_sm120_kernel<ActT, TILE_M,
                                                           HAS_BIAS, true,

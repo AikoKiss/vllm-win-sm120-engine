@@ -327,12 +327,12 @@ def _mistral_large5_sm120_prefill_warmup(worker: "Worker") -> None:
         try:
             from vllm.utils.sm120_mqa_logits import triton_fp8_mqa_logits
 
-            for k_len in (128, 129):
+            for k_len in (1, 17, 128, 129):
                 k_fp8 = torch.zeros((k_len, d_idx), dtype=torch.float8_e4m3fn, device=dev)
                 k_sf = torch.ones((k_len,), dtype=torch.float32, device=dev)
                 ks = torch.zeros((64,), dtype=torch.int32, device=dev)
                 ke = torch.full((64,), k_len, dtype=torch.int32, device=dev)
-                for m_tok in (32, 17):
+                for m_tok in (1, 4, 15, 17, 32):
                     q_fp8 = torch.zeros(
                         (m_tok, h_idx, d_idx), dtype=torch.float8_e4m3fn, device=dev
                     )
@@ -398,27 +398,43 @@ def _mistral_large5_sm120_prefill_warmup(worker: "Worker") -> None:
             )
 
             qsl = torch.tensor([0, 64], dtype=torch.int32, device=dev)
-            ulen = torch.tensor([64], dtype=torch.int32, device=dev)
-            ccl = torch.tensor([0, 64], dtype=torch.int32, device=dev)
+            ulen_a = torch.tensor([64], dtype=torch.int32, device=dev)
+            ccl_a = torch.tensor([0, 64], dtype=torch.int32, device=dev)
+            ulen_u = torch.tensor([0, 64], dtype=torch.int32, device=dev)[1:]
+            ccl_u = torch.tensor([0, 0, 64], dtype=torch.int32, device=dev)[1:]
             t2s = torch.empty((64,), dtype=torch.int32, device=dev)
             cks = torch.empty((64,), dtype=torch.int32, device=dev)
             cke = torch.empty((64,), dtype=torch.int32, device=dev)
-            tmp.extend([qsl, ulen, ccl, t2s, cks, cke])
-            _BUILD_PREFILL_CHUNK_METADATA_KERNEL(
-                qsl, ulen, ccl, ccl, t2s, cks, cke, 0, 64, 0, 1, 1, num_reqs=1, COMPRESS_RATIO=1
-            )
-            _BUILD_PREFILL_CHUNK_METADATA_KERNEL(
-                qsl, ulen, ccl, ccl, t2s, cks, cke, 0, 17, 0, 1, 1, num_reqs=1, COMPRESS_RATIO=1
-            )
-            _BUILD_PREFILL_CHUNK_METADATA_KERNEL(
-                qsl, ulen, ccl, ccl, t2s, cks, cke, 16, 33, 0, 1, 1, num_reqs=1, COMPRESS_RATIO=1
-            )
-            qsl_u = torch.tensor([0, 0, 64], dtype=torch.int32, device=dev)[1:]
-            ulen_u = torch.tensor([0, 64], dtype=torch.int32, device=dev)[1:]
-            ccl_u = torch.tensor([0, 0, 64], dtype=torch.int32, device=dev)[1:]
-            _BUILD_PREFILL_CHUNK_METADATA_KERNEL(
-                qsl_u, ulen_u, ccl_u, ccl_u, t2s, cks, cke, 16, 64, 0, 1, 1, num_reqs=1, COMPRESS_RATIO=1
-            )
+            tmp.extend([qsl, ulen_a, ccl_a, ulen_u, ccl_u, t2s, cks, cke])
+            for qs_start, qs_stop in (
+                (0, 1),
+                (0, 17),
+                (0, 64),
+                (1, 17),
+                (1, 64),
+                (2, 17),
+                (2, 64),
+                (16, 33),
+                (16, 64),
+            ):
+                for u_t in (ulen_a, ulen_u):
+                    for c_t in (ccl_a, ccl_u):
+                        _BUILD_PREFILL_CHUNK_METADATA_KERNEL(
+                            qsl,
+                            u_t,
+                            c_t,
+                            c_t,
+                            t2s,
+                            cks,
+                            cke,
+                            qs_start,
+                            qs_stop,
+                            0,
+                            1,
+                            1,
+                            num_reqs=1,
+                            COMPRESS_RATIO=1,
+                        )
         except Exception as exc:
             logger.warning("ML5 warmup (BuildPrefillChunkMetadataKernel) skipped: %s", exc)
 
@@ -462,6 +478,85 @@ def _mistral_large5_sm120_prefill_warmup(worker: "Worker") -> None:
                 del q, k, v, g, b, s0, cu
         except Exception as exc:
             logger.warning("ML5 warmup (gated_delta_net_prefill) skipped: %s", exc)
+
+        # 7. Sampling + spec-decode rejection kernels (min_p, temperature,
+        # FP32 gumbel, and masked/unmasked rejection_sample).
+        try:
+            from vllm.v1.worker.gpu.sample.gumbel import (
+                apply_temperature,
+                gumbel_sample,
+            )
+            from vllm.v1.worker.gpu.sample.min_p import apply_min_p
+
+            vocab_size = int(worker.model_runner.model_config.get_vocab_size())
+            logits_f32 = torch.zeros((2, vocab_size), dtype=torch.float32, device=dev)
+            exp_idx = torch.zeros((2,), dtype=torch.int32, device=dev)
+            min_p_t = torch.tensor([0.005], dtype=torch.float32, device=dev)
+            temp_t = torch.tensor([1.0], dtype=torch.float32, device=dev)
+            seed_t = torch.tensor([0], dtype=torch.int64, device=dev)
+            pos_t = torch.zeros((2,), dtype=torch.int64, device=dev)
+            apply_min_p(logits_f32, exp_idx, min_p_t)
+            apply_temperature(logits_f32, exp_idx, temp_t)
+            gumbel_sample(
+                logits_f32,
+                exp_idx,
+                temp_t,
+                seed_t,
+                pos_t,
+                apply_temperature=False,
+                is_drafting=False,
+            )
+            del logits_f32, exp_idx, min_p_t, temp_t, seed_t, pos_t
+
+            rs = getattr(worker.model_runner, "rejection_sampler", None)
+            spec = getattr(worker.model_runner, "speculator", None)
+            if rs is not None and spec is not None:
+                from vllm.v1.worker.gpu.spec_decode.rejection_sampler_utils import (
+                    rejection_sample,
+                )
+
+                num_spec = int(rs.num_speculative_steps)
+                n_log = num_spec + 1
+                t_logits = torch.zeros(
+                    (n_log, vocab_size), dtype=torch.float32, device=dev
+                )
+                d_samp = torch.zeros((n_log,), dtype=torch.int64, device=dev)
+                cu_log = torch.tensor([0, n_log], dtype=torch.int32, device=dev)
+                pos_s = torch.arange(n_log, dtype=torch.int64, device=dev)
+                idx_m = torch.zeros((1,), dtype=torch.int32, device=dev)
+                exp_m = torch.zeros((n_log,), dtype=torch.int32, device=dev)
+                exp_lp = torch.arange(n_log, dtype=torch.int32, device=dev)
+                temp_s = torch.tensor([1.0], dtype=torch.float32, device=dev)
+                seed_s = torch.tensor([0], dtype=torch.int64, device=dev)
+                for skip_masked in (False, True):
+                    rejection_sample(
+                        t_logits,
+                        None,
+                        d_samp,
+                        cu_log,
+                        pos_s,
+                        idx_m,
+                        exp_m,
+                        exp_lp,
+                        temp_s,
+                        seed_s,
+                        num_spec,
+                        use_fp64=rs.sampler.use_fp64_gumbel,
+                        skip_masked_vocab_blocks=skip_masked,
+                    )
+                del (
+                    t_logits,
+                    d_samp,
+                    cu_log,
+                    pos_s,
+                    idx_m,
+                    exp_m,
+                    exp_lp,
+                    temp_s,
+                    seed_s,
+                )
+        except Exception as exc:
+            logger.warning("ML5 warmup (sampling/min_p/rejection) skipped: %s", exc)
 
     tmp.clear()
     torch.accelerator.synchronize()
