@@ -7,6 +7,7 @@ happen during model execution.
 
 import gc
 import json
+import os
 import sys
 import time
 from collections.abc import Iterator
@@ -286,6 +287,190 @@ def _rocm_aiter_gemm_warmup(worker: "Worker") -> None:
     )
 
 
+def _mistral_large5_sm120_prefill_warmup(worker: "Worker") -> None:
+    """Pre-compile Triton kernels used by NemoChonk-Nano / ML5 SM120 prefill."""
+    if not current_platform.is_device_capability_family(120):
+        return
+    if os.getenv("VLLM_SM120_PREFILL_WARMUP", "1") == "0":
+        return
+    model = worker.get_model()
+    is_ml5 = any(
+        type(m).__module__.startswith("vllm.models.mistral.mistral_large5")
+        for m in model.modules()
+    )
+    if not is_ml5:
+        return
+
+    t0 = time.perf_counter()
+    dev = worker.device
+    logger.info("Warming up Mistral Large 5 SM120 prefill Triton kernels.")
+
+    # Discover typical head dimensions from model modules with NemoChonk defaults.
+    h_idx, d_idx = 4, 128
+    h_q = 16
+    h_gdp, hh_gdp, dk_gdp, dv_gdp = 24, 3, 128, 64
+    for m in model.modules():
+        if hasattr(m, "n_heads") and hasattr(m, "head_dim") and hasattr(m, "topk"):
+            h_idx = int(m.n_heads)
+            d_idx = int(m.head_dim)
+        elif hasattr(m, "local_v_heads") and hasattr(m, "num_householder"):
+            h_gdp = int(m.local_v_heads)
+            hh_gdp = int(m.num_householder)
+            dk_gdp = int(m.head_k_dim)
+            dv_gdp = int(m.head_v_dim)
+        elif hasattr(m, "num_heads") and getattr(m, "head_dim", None) == 256:
+            h_q = int(m.num_heads)
+
+    tmp: list[torch.Tensor] = []
+    with torch.inference_mode():
+        # 1. FP8 MQA indexer prefill logits (_fp8_mqa_logits_prefill_tiled_kernel)
+        try:
+            from vllm.utils.sm120_mqa_logits import triton_fp8_mqa_logits
+
+            for k_len in (128, 129):
+                k_fp8 = torch.zeros((k_len, d_idx), dtype=torch.float8_e4m3fn, device=dev)
+                k_sf = torch.ones((k_len,), dtype=torch.float32, device=dev)
+                ks = torch.zeros((64,), dtype=torch.int32, device=dev)
+                ke = torch.full((64,), k_len, dtype=torch.int32, device=dev)
+                for m_tok in (32, 17):
+                    q_fp8 = torch.zeros(
+                        (m_tok, h_idx, d_idx), dtype=torch.float8_e4m3fn, device=dev
+                    )
+                    w = torch.ones((m_tok, h_idx), dtype=torch.float32, device=dev)
+                    triton_fp8_mqa_logits(
+                        (q_fp8, None), (k_fp8, k_sf), w, ks[:m_tok], ke[:m_tok], k_len
+                    )
+                    del q_fp8, w
+                del k_fp8, k_sf, ks, ke
+        except Exception as exc:
+            logger.warning("ML5 warmup (fp8_mqa_logits) skipped: %s", exc)
+
+        # 2. Sparse MQA FP8 prefill kernels (s_q > 32 bypasses CUDA decode path)
+        try:
+            from vllm.models.mistral.mistral_large5.nvidia.sparse_mqa_triton import (
+                FP8_ROW_BYTES,
+                triton_sparse_mqa_fp8_fwd,
+                triton_sparse_mqa_fp8_gather_bf16,
+            )
+
+            kv_len = 128
+            kv_fp8 = torch.zeros((kv_len, 1, FP8_ROW_BYTES), dtype=torch.uint8, device=dev)
+            rows = torch.arange(4, dtype=torch.int32, device=dev)
+            triton_sparse_mqa_fp8_gather_bf16(kv_fp8, rows)
+            tmp.extend([kv_fp8, rows])
+            for s_q in (64, 33):
+                q_bf16 = torch.zeros((s_q, h_q, 256), dtype=torch.bfloat16, device=dev)
+                idx = torch.zeros((s_q, 1, 64), dtype=torch.int32, device=dev)
+                tkl = torch.full((s_q,), 32, dtype=torch.int32, device=dev)
+                for n_splits in (1, 2, 4, 8, 16):
+                    triton_sparse_mqa_fp8_fwd(
+                        q_bf16, kv_fp8, idx, 256**-0.5, num_splits=n_splits
+                    )
+                    triton_sparse_mqa_fp8_fwd(
+                        q_bf16,
+                        kv_fp8,
+                        idx,
+                        256**-0.5,
+                        topk_length=tkl,
+                        num_splits=n_splits,
+                    )
+                del q_bf16, idx, tkl
+        except Exception as exc:
+            logger.warning("ML5 warmup (sparse_mqa_fp8) skipped: %s", exc)
+
+        # 3. FLA l2norm_fwd (l2norm_fwd_kernel2)
+        try:
+            from vllm.third_party.flash_linear_attention.ops.l2norm import l2norm_fwd
+
+            for n_tok in (16, 17):
+                x = torch.randn(
+                    (1, n_tok, h_gdp, dk_gdp), dtype=torch.bfloat16, device=dev
+                )
+                l2norm_fwd(x)
+                del x
+        except Exception as exc:
+            logger.warning("ML5 warmup (l2norm_fwd) skipped: %s", exc)
+
+        # 4. BuildPrefillChunkMetadataKernel
+        try:
+            from vllm.v1.attention.backends.mla.indexer import (
+                _BUILD_PREFILL_CHUNK_METADATA_KERNEL,
+            )
+
+            qsl = torch.tensor([0, 64], dtype=torch.int32, device=dev)
+            ulen = torch.tensor([64], dtype=torch.int32, device=dev)
+            ccl = torch.tensor([0, 64], dtype=torch.int32, device=dev)
+            t2s = torch.empty((64,), dtype=torch.int32, device=dev)
+            cks = torch.empty((64,), dtype=torch.int32, device=dev)
+            cke = torch.empty((64,), dtype=torch.int32, device=dev)
+            tmp.extend([qsl, ulen, ccl, t2s, cks, cke])
+            _BUILD_PREFILL_CHUNK_METADATA_KERNEL(
+                qsl, ulen, ccl, ccl, t2s, cks, cke, 0, 64, 0, 1, 1, num_reqs=1, COMPRESS_RATIO=1
+            )
+            _BUILD_PREFILL_CHUNK_METADATA_KERNEL(
+                qsl, ulen, ccl, ccl, t2s, cks, cke, 0, 17, 0, 1, 1, num_reqs=1, COMPRESS_RATIO=1
+            )
+            _BUILD_PREFILL_CHUNK_METADATA_KERNEL(
+                qsl, ulen, ccl, ccl, t2s, cks, cke, 16, 33, 0, 1, 1, num_reqs=1, COMPRESS_RATIO=1
+            )
+            qsl_u = torch.tensor([0, 0, 64], dtype=torch.int32, device=dev)[1:]
+            ulen_u = torch.tensor([0, 64], dtype=torch.int32, device=dev)[1:]
+            ccl_u = torch.tensor([0, 0, 64], dtype=torch.int32, device=dev)[1:]
+            _BUILD_PREFILL_CHUNK_METADATA_KERNEL(
+                qsl_u, ulen_u, ccl_u, ccl_u, t2s, cks, cke, 16, 64, 0, 1, 1, num_reqs=1, COMPRESS_RATIO=1
+            )
+        except Exception as exc:
+            logger.warning("ML5 warmup (BuildPrefillChunkMetadataKernel) skipped: %s", exc)
+
+        # 5. _topk_log_softmax_kernel via compute_token_logprobs
+        try:
+            from vllm.v1.worker.gpu.sample.logprob import compute_token_logprobs
+
+            for l_dt in (torch.float32, torch.bfloat16):
+                logits = torch.zeros((2, 4096), dtype=l_dt, device=dev)
+                for k in (1, 2, 4, 5, 16):
+                    tids = torch.zeros((2, k), dtype=torch.int64, device=dev)
+                    compute_token_logprobs(logits, tids)
+                    del tids
+                del logits
+        except Exception as exc:
+            logger.warning("ML5 warmup (compute_token_logprobs) skipped: %s", exc)
+
+        # 6. FLA gated_delta_net_prefill Triton kernels
+        try:
+            from vllm.models.mistral.mistral_large5.nvidia.gdp import (
+                gated_delta_net_prefill,
+            )
+
+            for t_tok in (64, 17):
+                q = torch.randn((t_tok, h_gdp, dk_gdp), dtype=torch.bfloat16, device=dev)
+                k = torch.randn(
+                    (t_tok, h_gdp, hh_gdp, dk_gdp), dtype=torch.bfloat16, device=dev
+                )
+                v = torch.randn(
+                    (t_tok, h_gdp, hh_gdp, dv_gdp), dtype=torch.bfloat16, device=dev
+                )
+                g = torch.zeros((t_tok, h_gdp), dtype=torch.float32, device=dev)
+                b = torch.full(
+                    (t_tok, h_gdp, hh_gdp), 0.5, dtype=torch.float32, device=dev
+                )
+                s0 = torch.zeros(
+                    (1, h_gdp, dv_gdp, dk_gdp), dtype=torch.float32, device=dev
+                )
+                cu = torch.tensor([0, t_tok], dtype=torch.int32, device=dev)
+                gated_delta_net_prefill(q, k, v, g, b, s0, cu)
+                del q, k, v, g, b, s0, cu
+        except Exception as exc:
+            logger.warning("ML5 warmup (gated_delta_net_prefill) skipped: %s", exc)
+
+    tmp.clear()
+    torch.accelerator.synchronize()
+    logger.info(
+        "Mistral Large 5 SM120 prefill warmup finished in %.2fs.",
+        time.perf_counter() - t0,
+    )
+
+
 def kernel_warmup(worker: "Worker", *, process_local_only: bool = False):
     from vllm.model_executor.warmup.step5_dsa_warmup import step5_dsa_warmup
 
@@ -309,6 +494,7 @@ def kernel_warmup(worker: "Worker", *, process_local_only: bool = False):
     qwen_triton_warmup(worker.model_runner, worker.vllm_config.model_config)
     qwen_vl_triton_warmup(worker.model_runner)
     replayssm_lifecycle_warmup(worker.model_runner)
+    _mistral_large5_sm120_prefill_warmup(worker)
 
     compilation_config = worker.vllm_config.compilation_config
     cudagraph_capture_sizes = list(compilation_config.cudagraph_capture_sizes or [])

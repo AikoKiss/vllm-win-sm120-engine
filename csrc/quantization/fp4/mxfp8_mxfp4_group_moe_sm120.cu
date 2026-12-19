@@ -36,6 +36,7 @@
 #include "cutlass/util/packed_stride.hpp"
 
 #include <cstdint>
+#include <cstdlib>
 #include <mutex>
 #include <unordered_map>
 
@@ -162,9 +163,11 @@ static CachedGroupGemmBuffers& get_cached_buffers(int device_idx,
   return buf;
 }
 
-void run_mxfp8_mxfp4_group_mm_sm120_impl(
-    torch::stable::Tensor& output, const torch::stable::Tensor& a_fp8,
-    const torch::stable::Tensor& b_fp4,
+template <typename TileShape, typename ScheduleTag,
+          cutlass::gemm::kernel::detail::RasterOrderOptions RasterOrder>
+void run_mxfp8_mxfp4_group_mm_sm120_typed(
+    int variant_id, torch::stable::Tensor& output,
+    const torch::stable::Tensor& a_fp8, const torch::stable::Tensor& b_fp4,
     const torch::stable::Tensor& a_blockscale,
     const torch::stable::Tensor& b_blockscales,
     const torch::stable::Tensor& problem_sizes,
@@ -199,7 +202,7 @@ void run_mxfp8_mxfp4_group_mm_sm120_impl(
   using ArchTag = cutlass::arch::Sm120;
   using OperatorClass = cutlass::arch::OpClassBlockScaledTensorOp;
   using ClusterShape = Shape<_1, _1, _1>;
-  using MmaTileShape = Shape<_128, _128, _128>;
+  using MmaTileShape = TileShape;
 
   using FusionOperation = cutlass::epilogue::fusion::LinearCombination<
       ElementD, ElementAccumulator, ElementC, ElementAccumulator>;
@@ -219,7 +222,7 @@ void run_mxfp8_mxfp4_group_mm_sm120_impl(
           LayoutB*, AlignmentB, ElementAccumulator, MmaTileShape, ClusterShape,
           cutlass::gemm::collective::StageCountAutoCarveout<static_cast<int>(
               sizeof(typename CollectiveEpilogue::SharedStorage))>,
-          cutlass::gemm::collective::KernelScheduleAuto>::CollectiveOp;
+          ScheduleTag>::CollectiveOp;
 
   using GemmKernel =
       cutlass::gemm::kernel::GemmUniversal<ProblemShape, CollectiveMainloop,
@@ -267,9 +270,8 @@ void run_mxfp8_mxfp4_group_mm_sm120_impl(
       static_cast<int64_t>((sizeof(LayoutSFB) + 7) / 8);
 
   cutlass::KernelHardwareInfo hw_info;
-  using RasterOrderOptions = cutlass::gemm::kernel::detail::RasterOrderOptions;
   typename Gemm::GemmKernel::TileSchedulerArguments scheduler;
-  scheduler.raster_order = RasterOrderOptions::AlongM;
+  scheduler.raster_order = RasterOrder;
   hw_info.device_id = dev_idx;
   static std::unordered_map<int, int> cached_sm_counts;
   auto it_sm = cached_sm_counts.find(dev_idx);
@@ -282,9 +284,8 @@ void run_mxfp8_mxfp4_group_mm_sm120_impl(
     hw_info.sm_count = it_sm->second;
   }
 
-  // Query workspace size using placeholder pointers (size depends only on
-  // num_groups & hardware info for SM120 ptr-array grouped GEMM).
-  auto& bufs = get_cached_buffers(dev_idx, num_groups, sfa_qwords, sfb_qwords,
+  const int cache_key = dev_idx * 16 + variant_id;
+  auto& bufs = get_cached_buffers(cache_key, num_groups, sfa_qwords, sfb_qwords,
                                   0, a_fp8.device());
 
   const cudaStream_t stream = get_current_cuda_stream(dev_idx);
@@ -358,7 +359,7 @@ void run_mxfp8_mxfp4_group_mm_sm120_impl(
 
   size_t ws_size = Gemm::get_workspace_size(args);
   if (ws_size > bufs.max_workspace_bytes) {
-    (void)get_cached_buffers(dev_idx, num_groups, sfa_qwords, sfb_qwords,
+    (void)get_cached_buffers(cache_key, num_groups, sfa_qwords, sfb_qwords,
                              ws_size, a_fp8.device());
   }
 
@@ -366,18 +367,69 @@ void run_mxfp8_mxfp4_group_mm_sm120_impl(
   auto can_impl = gemm_op.can_implement(args);
   STD_TORCH_CHECK(can_impl == cutlass::Status::kSuccess,
                   "cutlass_mxfp8_mxfp4_group_mm_sm120 can_implement failed: ",
-                  static_cast<int>(can_impl));
+                  static_cast<int>(can_impl), " variant=", variant_id);
 
   auto status = gemm_op.initialize(args, bufs.workspace.data_ptr(), stream);
   STD_TORCH_CHECK(status == cutlass::Status::kSuccess,
                   "cutlass_mxfp8_mxfp4_group_mm_sm120 initialize failed: ",
-                  static_cast<int>(status), " ws_size=", ws_size,
-                  " num_groups=", num_groups, " M=", M, " N=", N, " K=", K);
+                  static_cast<int>(status), " variant=", variant_id,
+                  " ws_size=", ws_size, " num_groups=", num_groups, " M=", M,
+                  " N=", N, " K=", K);
 
   status = gemm_op.run(args, bufs.workspace.data_ptr(), stream);
   STD_TORCH_CHECK(status == cutlass::Status::kSuccess,
                   "cutlass_mxfp8_mxfp4_group_mm_sm120 run failed: ",
-                  static_cast<int>(status));
+                  static_cast<int>(status), " variant=", variant_id);
+}
+
+void run_mxfp8_mxfp4_group_mm_sm120_impl(
+    torch::stable::Tensor& output, const torch::stable::Tensor& a_fp8,
+    const torch::stable::Tensor& b_fp4,
+    const torch::stable::Tensor& a_blockscale,
+    const torch::stable::Tensor& b_blockscales,
+    const torch::stable::Tensor& problem_sizes,
+    const torch::stable::Tensor& expert_offsets,
+    const torch::stable::Tensor& sf_offsets,
+    const torch::stable::Tensor& active_expert_ids) {
+  using RasterOrderOptions = cutlass::gemm::kernel::detail::RasterOrderOptions;
+  using SchedAuto = cutlass::gemm::collective::KernelScheduleAuto;
+  using SchedPingpong =
+      cutlass::gemm::KernelPtrArrayTmaWarpSpecializedPingpong;
+
+  const char* forced = std::getenv("VLLM_SM120_CUTLASS_MOE_VARIANT");
+  int variant = 0;
+  if (forced != nullptr && forced[0] != '\0') {
+    variant = std::atoi(forced);
+  } else {
+    static const bool tuned = []() {
+      const char* v = std::getenv("VLLM_SM120_CUTLASS_MOE_TUNED");
+      return (v == nullptr || v[0] != '0');
+    }();
+    // Default 0 until Step 3 benchmarks variants 0..4 on RTX 5080
+    variant = tuned ? 0 : 0;
+  }
+
+  if (variant == 1) {
+    run_mxfp8_mxfp4_group_mm_sm120_typed<Shape<_128, _128, _128>, SchedPingpong,
+                                         RasterOrderOptions::AlongM>(
+        1, output, a_fp8, b_fp4, a_blockscale, b_blockscales, problem_sizes,
+        expert_offsets, sf_offsets, active_expert_ids);
+  } else if (variant == 2) {
+    run_mxfp8_mxfp4_group_mm_sm120_typed<Shape<_128, _128, _128>, SchedPingpong,
+                                         RasterOrderOptions::AlongN>(
+        2, output, a_fp8, b_fp4, a_blockscale, b_blockscales, problem_sizes,
+        expert_offsets, sf_offsets, active_expert_ids);
+  } else if (variant == 3) {
+    run_mxfp8_mxfp4_group_mm_sm120_typed<Shape<_128, _128, _128>, SchedAuto,
+                                         RasterOrderOptions::AlongN>(
+        3, output, a_fp8, b_fp4, a_blockscale, b_blockscales, problem_sizes,
+        expert_offsets, sf_offsets, active_expert_ids);
+  } else {
+    run_mxfp8_mxfp4_group_mm_sm120_typed<Shape<_128, _128, _128>, SchedAuto,
+                                         RasterOrderOptions::AlongM>(
+        0, output, a_fp8, b_fp4, a_blockscale, b_blockscales, problem_sizes,
+        expert_offsets, sf_offsets, active_expert_ids);
+  }
 }
 
 }  // namespace mxfp8_mxfp4_sm120_detail

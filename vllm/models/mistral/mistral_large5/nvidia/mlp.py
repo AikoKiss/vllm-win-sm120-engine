@@ -2,12 +2,23 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Non-gated clamped squared-ReLU feed-forward network for Mistral Large 5."""
 
+import os
+
 import torch
 from torch import nn
 
-from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
+from vllm.model_executor.layers.fusion.quant_activation import (
+    QuantizedActivation,
+    get_input_quant_key,
+)
 from vllm.model_executor.layers.linear import ColumnParallelLinear, RowParallelLinear
 from vllm.model_executor.layers.quantization import QuantizationConfig
+from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
+    MXFP8_BLOCK_SIZE,
+    MXFP8_SCALE_DTYPE,
+    MXFP8_VALUE_DTYPE,
+)
+from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp8Dynamic
 from vllm.models.mistral.mistral_large5.nvidia.sp_residual import call_row_parallel
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, tldevice, triton
@@ -134,6 +145,38 @@ class ClampedReLU2FeedForward(nn.Module):
                 x, _ = call_row_parallel(self.w2, x)
                 return x
         x, _ = self.w1(hidden_states)
+        if (
+            x.is_cuda
+            and x.dtype in (torch.bfloat16, torch.float16)
+            and not torch.compiler.is_compiling()
+            and current_platform.is_device_capability_family(120)
+            and hasattr(torch.ops._C, "clamped_relu2_mxfp8_quantize_swizzled_sm120")
+            and os.getenv("VLLM_SM120_FUSED_MLP_ACT_QUANT", "1") != "0"
+            and get_input_quant_key(self.w2) == kMxfp8Dynamic
+            and x.shape[-1] % MXFP8_BLOCK_SIZE == 0
+        ):
+            x_2d = x.reshape(-1, x.shape[-1])
+            m, k = x_2d.shape
+            # Keep m <= 8 unquantized so pytorch.py takes mxfp8_w8a16_gemv_sm120.
+            if m > 8:
+                m_pad = ((m + 127) // 128) * 128
+                k_pad = ((k // MXFP8_BLOCK_SIZE + 3) // 4) * 4
+                x_q = torch.empty((m, k), dtype=MXFP8_VALUE_DTYPE, device=x.device)
+                x_scales = torch.empty(
+                    (m_pad * k_pad,), dtype=MXFP8_SCALE_DTYPE, device=x.device
+                )
+                torch.ops._C.clamped_relu2_mxfp8_quantize_swizzled_sm120(
+                    x_q, x_scales, x_2d.contiguous(), float(self.clamp_scale)
+                )
+                qa = QuantizedActivation(
+                    data=x_q,
+                    scale=x_scales,
+                    orig_dtype=x.dtype,
+                    orig_shape=x.shape,
+                    quant_key=kMxfp8Dynamic,
+                )
+                x, _ = call_row_parallel(self.w2, qa)
+                return x
         x = torch.ops.vllm.mistral_large5_clamped_relu2(x, self.clamp_scale)
         x, _ = call_row_parallel(self.w2, x)
         return x

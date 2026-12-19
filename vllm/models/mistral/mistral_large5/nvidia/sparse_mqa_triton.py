@@ -144,6 +144,7 @@ def _compute_fp8_tile(
     BLOCK_H: tl.constexpr,
     BLOCK_N: tl.constexpr,
     GROUP_SIZE: tl.constexpr,
+    COALESCED_K: tl.constexpr = False,
 ) -> tuple[tl.tensor, tl.tensor, tl.tensor, tl.tensor]:
     """Direct FP8 `fp8_ds_mla` sparse MQA loop.
 
@@ -186,16 +187,32 @@ def _compute_fp8_tile(
             (scale_base + 12).to(tl.pointer_type(tl.float32)), mask=mask_kv, other=0.0
         )
 
-        k0 = tl.load(
-            kv_fp8_ptr + row_offs[None, :] + offs_g[:, None],
-            mask=mask_kv[None, :],
-            other=0.0,
-        ).to(q0.dtype)
-        k1 = tl.load(
-            kv_fp8_ptr + row_offs[None, :] + (GROUP_SIZE + offs_g)[:, None],
-            mask=mask_kv[None, :],
-            other=0.0,
-        ).to(q0.dtype)
+        if COALESCED_K:
+            k0 = tl.trans(
+                tl.load(
+                    kv_fp8_ptr + row_offs[:, None] + offs_g[None, :],
+                    mask=mask_kv[:, None],
+                    other=0.0,
+                ).to(q0.dtype)
+            )
+            k1 = tl.trans(
+                tl.load(
+                    kv_fp8_ptr + row_offs[:, None] + (GROUP_SIZE + offs_g)[None, :],
+                    mask=mask_kv[:, None],
+                    other=0.0,
+                ).to(q0.dtype)
+            )
+        else:
+            k0 = tl.load(
+                kv_fp8_ptr + row_offs[None, :] + offs_g[:, None],
+                mask=mask_kv[None, :],
+                other=0.0,
+            ).to(q0.dtype)
+            k1 = tl.load(
+                kv_fp8_ptr + row_offs[None, :] + (GROUP_SIZE + offs_g)[:, None],
+                mask=mask_kv[None, :],
+                other=0.0,
+            ).to(q0.dtype)
         qk = (tl.dot(q0, k0) * sk0[None, :] + tl.dot(q1, k1) * sk1[None, :]) * (
             sm_scale_log2
         )
@@ -425,6 +442,7 @@ def _sparse_mqa_fp8_final_kernel(
     GROUP_SIZE: tl.constexpr,
     HAS_TOPK_LENGTH: tl.constexpr,
     LOGE2_VAL: tl.constexpr,
+    COALESCED_K: tl.constexpr = False,
 ) -> None:
     cur_q = tl.program_id(0).to(tl.int64)
     cur_head_group = tl.program_id(1)
@@ -454,6 +472,7 @@ def _sparse_mqa_fp8_final_kernel(
         BLOCK_H=BLOCK_H,
         BLOCK_N=BLOCK_N,
         GROUP_SIZE=GROUP_SIZE,
+        COALESCED_K=COALESCED_K,
     )
 
     has_valid = e_sum > 0.0
@@ -519,6 +538,7 @@ def _sparse_mqa_fp8_split_kernel(
     GROUP_SIZE: tl.constexpr,
     HAS_TOPK_LENGTH: tl.constexpr,
     LOGE2_VAL: tl.constexpr,
+    COALESCED_K: tl.constexpr = False,
 ) -> None:
     cur_q = tl.program_id(0).to(tl.int64)
     cur_head_group = tl.program_id(1)
@@ -554,6 +574,7 @@ def _sparse_mqa_fp8_split_kernel(
         BLOCK_H=BLOCK_H,
         BLOCK_N=BLOCK_N,
         GROUP_SIZE=GROUP_SIZE,
+        COALESCED_K=COALESCED_K,
     )
 
     has_valid = e_sum > 0.0
@@ -826,6 +847,12 @@ def _run_sparse_mqa(
     topk_len_arg = topk_length if topk_length is not None else q
     sm_scale_log2 = float(sm_scale) * LOG2E
     num_warps = 4 if block_h <= 32 else 8
+    tuned_fp8_sm120 = (
+        is_fp8
+        and current_platform.is_device_capability_family(120)
+        and os.getenv("VLLM_SM120_TUNED_SPARSE_MQA", "1") != "0"
+    )
+    fp8_block_n = 32 if tuned_fp8_sm120 else _BLOCK_N
 
     if num_splits == 1:
         grid = (s_q, num_head_groups)
@@ -852,10 +879,11 @@ def _run_sparse_mqa(
                 lse.stride(1),
                 sm_scale_log2,
                 BLOCK_H=block_h,
-                BLOCK_N=_BLOCK_N,
+                BLOCK_N=fp8_block_n,
                 GROUP_SIZE=_GROUP_SIZE,
                 HAS_TOPK_LENGTH=has_topk_length,
                 LOGE2_VAL=LOGE2,
+                COALESCED_K=tuned_fp8_sm120,
                 num_warps=num_warps,
                 num_stages=2,
             )
@@ -922,10 +950,11 @@ def _run_sparse_mqa(
             sm_scale_log2,
             NUM_KV_SPLITS=num_splits,
             BLOCK_H=block_h,
-            BLOCK_N=_BLOCK_N,
+            BLOCK_N=fp8_block_n,
             GROUP_SIZE=_GROUP_SIZE,
             HAS_TOPK_LENGTH=has_topk_length,
             LOGE2_VAL=LOGE2,
+            COALESCED_K=tuned_fp8_sm120,
             num_warps=num_warps,
             num_stages=2,
         )

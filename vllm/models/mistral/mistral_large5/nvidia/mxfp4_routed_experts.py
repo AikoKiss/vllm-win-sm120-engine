@@ -453,7 +453,7 @@ _SM120_CUTLASS_PREFILL_WS: dict[
 ] = {}
 _SM120_MOE_DECODE_MAX_M = int(os.getenv("VLLM_SM120_MOE_DECODE_MAX_M", "64"))
 _SM120_PREFILL_CHUNK_E = 32
-_SM120_CUTLASS_CHUNK_M = 4096
+_SM120_CUTLASS_CHUNK_M = int(os.getenv("VLLM_SM120_CUTLASS_CHUNK_M", "4096"))
 
 
 def _get_cutlass_prefill_ws(
@@ -493,6 +493,10 @@ def _get_cutlass_prefill_ws(
         "h_fp8": torch.empty((max_s, N), dtype=torch.uint8, device=dev),
         "h_sf": torch.empty((max_sf_rows, k_sf_pad2), dtype=torch.uint8, device=dev),
         "out_f32": torch.empty((alloc_m, K), dtype=torch.float32, device=dev),
+        "sorted_e": torch.empty(max_s, dtype=torch.int32, device=dev),
+        "sorted_tok": torch.empty(max_s, dtype=torch.int32, device=dev),
+        "sorted_wts": torch.empty(max_s, dtype=torch.float32, device=dev),
+        "block_hist": torch.empty((32, E), dtype=torch.int32, device=dev),
     }
     _SM120_CUTLASS_PREFILL_WS[key] = ws
     return ws
@@ -799,29 +803,61 @@ class MistralSm120Mxfp4MoEMethod(FusedMoEMethodBase):
             h_sf = cast("torch.Tensor", pws["h_sf"])
             out_f32_full = cast("torch.Tensor", pws["out_f32"])
 
+            use_count_sort = os.getenv("VLLM_SM120_MOE_COUNT_SORT", "1") != "0" and hasattr(
+                torch.ops._C, "moe_count_sort_meta_sm120"
+            )
+            sorted_e_full = cast("torch.Tensor", pws["sorted_e"])
+            sorted_tok_full = cast("torch.Tensor", pws["sorted_tok"])
+            sorted_wts_full = cast("torch.Tensor", pws["sorted_wts"])
+            block_hist = cast("torch.Tensor", pws["block_hist"])
+
             out = torch.empty((M, K), dtype=x_contig.dtype, device=x_contig.device)
             chunk_m = _SM120_CUTLASS_CHUNK_M
             for m0 in range(0, M, chunk_m):
                 m1 = min(m0 + chunk_m, M)
                 mc = m1 - m0
                 S = mc * topk
-                flat_ids = topk_i[m0:m1].reshape(-1)
-                flat_wts = topk_w[m0:m1].reshape(-1)
-                valid = (flat_ids >= 0) & (flat_ids < E)
-                safe_ids = torch.where(valid, flat_ids, 0).to(torch.int32)
-                safe_wts = torch.where(valid, flat_wts, 0.0)
 
-                order = torch.argsort(safe_ids)
-                sorted_e = safe_ids[order]
-                sorted_tok = torch.div(order, topk, rounding_mode="floor")
-                sorted_wts = safe_wts[order]
+                if use_count_sort:
+                    sorted_e = sorted_e_full[:S]
+                    sorted_tok = sorted_tok_full[:S]
+                    sorted_wts = sorted_wts_full[:S]
+                    torch.ops._C.moe_count_sort_meta_sm120(
+                        sorted_e,
+                        sorted_tok,
+                        sorted_wts,
+                        e_off1,
+                        sf_off1,
+                        ps1,
+                        ps2,
+                        act1,
+                        block_hist,
+                        topk_i[m0:m1].contiguous(),
+                        topk_w[m0:m1].contiguous(),
+                        E,
+                        N,
+                        K,
+                    )
+                    e_off_b, sf_off_b, act_b = e_off1, sf_off1, act1
+                else:
+                    flat_ids = topk_i[m0:m1].reshape(-1)
+                    flat_wts = topk_w[m0:m1].reshape(-1)
+                    valid = (flat_ids >= 0) & (flat_ids < E)
+                    safe_ids = torch.where(valid, flat_ids, 0).to(torch.int32)
+                    safe_wts = torch.where(valid, flat_wts, 0.0)
 
-                torch.ops._C.moe_build_grouped_meta_sm120(
-                    e_off1, sf_off1, ps1, act1, sorted_e, E, N, K
-                )
-                torch.ops._C.moe_build_grouped_meta_sm120(
-                    e_off2, sf_off2, ps2, act2, sorted_e, E, K, N
-                )
+                    order = torch.argsort(safe_ids)
+                    sorted_e = safe_ids[order]
+                    sorted_tok = torch.div(order, topk, rounding_mode="floor")
+                    sorted_wts = safe_wts[order]
+
+                    torch.ops._C.moe_build_grouped_meta_sm120(
+                        e_off1, sf_off1, ps1, act1, sorted_e, E, N, K
+                    )
+                    torch.ops._C.moe_build_grouped_meta_sm120(
+                        e_off2, sf_off2, ps2, act2, sorted_e, E, K, N
+                    )
+                    e_off_b, sf_off_b, act_b = e_off2, sf_off2, act2
 
                 a_fp8 = a_fp8_full[:S]
                 h_bf16 = h_bf16_full[:S]
@@ -838,11 +874,11 @@ class MistralSm120Mxfp4MoEMethod(FusedMoEMethodBase):
                     ps1, e_off1, sf_off1, act1,
                 )
                 torch.ops._C.clamped_relu2_mxfp8_moe_quant_swizzled_sm120(
-                    h_fp8, h_sf, h_bf16, e_off2, sf_off2, ps2, sorted_e, clamp_scale
+                    h_fp8, h_sf, h_bf16, e_off_b, sf_off_b, ps2, sorted_e, clamp_scale
                 )
                 torch.ops._C.cutlass_mxfp8_mxfp4_group_mm_sm120(
                     y_bf16, h_fp8, layer.w2_weight, h_sf, layer.w2_weight_scale,
-                    ps2, e_off2, sf_off2, act2,
+                    ps2, e_off_b, sf_off_b, act_b,
                 )
                 torch.ops._C.moe_weighted_scatter_add_sm120(
                     out_c, out_f32, y_bf16, sorted_tok, sorted_wts

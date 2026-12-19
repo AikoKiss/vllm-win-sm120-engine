@@ -716,6 +716,12 @@ STABLE_TORCH_LIBRARY_IMPL(_C, CUDA, m) {
          TORCH_BOX(&mxfp4_dequant_experts_sm120));
   m.impl("mxfp8_quantize_swizzled_sm120",
          TORCH_BOX(&mxfp8_quantize_swizzled_sm120));
+  m.impl("clamped_relu2_mxfp8_quantize_swizzled_sm120",
+         TORCH_BOX(&clamped_relu2_mxfp8_quantize_swizzled_sm120));
+  m.impl("moe_count_sort_meta_sm120",
+         TORCH_BOX(&moe_count_sort_meta_sm120));
+  m.impl("gdp_conv1d_prep_prefill_sm120",
+         TORCH_BOX(&gdp_conv1d_prep_prefill_sm120));
   m.impl("mxfp8_w8a16_gemv_sm120", TORCH_BOX(&mxfp8_w8a16_gemv_sm120));
   m.impl("gdp_decode_sm120", TORCH_BOX(&gdp_decode_sm120));
   m.impl("rmsnorm_gated_silu_sm120", TORCH_BOX(&rmsnorm_gated_silu_sm120));

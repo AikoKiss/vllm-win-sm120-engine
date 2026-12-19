@@ -158,6 +158,95 @@ def _householder_step_offsets(
     return cu_seqlens * num_householder
 
 
+def _gated_delta_net_prefill_prepared(
+    q_norm: torch.Tensor,
+    k_exp: torch.Tensor,
+    v_exp: torch.Tensor,
+    g_exp: torch.Tensor,
+    beta_exp: torch.Tensor,
+    initial_state: torch.Tensor,
+    cu_seqlens: torch.Tensor,
+    num_householder: int,
+    out_dtype: torch.dtype,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    from vllm.third_party.flash_linear_attention.ops.chunk_delta_h import (
+        chunk_gated_delta_rule_fwd_h,
+    )
+    from vllm.third_party.flash_linear_attention.ops.chunk_o import (
+        chunk_fwd_o_householder,
+    )
+    from vllm.third_party.flash_linear_attention.ops.chunk_scaled_dot_kkt import (
+        chunk_scaled_dot_kkt_fwd,
+    )
+    from vllm.third_party.flash_linear_attention.ops.cumsum import (
+        chunk_local_cumsum,
+    )
+    from vllm.third_party.flash_linear_attention.ops.index import (
+        prepare_chunk_indices,
+    )
+    from vllm.third_party.flash_linear_attention.ops.solve_tril import solve_tril
+    from vllm.third_party.flash_linear_attention.ops.wy_fast import (
+        recompute_w_u_fwd,
+    )
+
+    expanded_cu_seqlens = _householder_step_offsets(cu_seqlens, num_householder)
+    chunk_indices = prepare_chunk_indices(expanded_cu_seqlens, FLA_CHUNK_SIZE)
+    scale = q_norm.shape[-1] ** -0.5
+
+    g_cs = chunk_local_cumsum(
+        g_exp,
+        chunk_size=FLA_CHUNK_SIZE,
+        cu_seqlens=expanded_cu_seqlens,
+        chunk_indices=chunk_indices,
+    )
+    A = chunk_scaled_dot_kkt_fwd(
+        k=k_exp,
+        beta=beta_exp,
+        g=g_cs,
+        cu_seqlens=expanded_cu_seqlens,
+        chunk_indices=chunk_indices,
+        output_dtype=torch.float32,
+    )
+    A = solve_tril(
+        A=A,
+        cu_seqlens=expanded_cu_seqlens,
+        chunk_indices=chunk_indices,
+        output_dtype=k_exp.dtype,
+    )
+    w, u = recompute_w_u_fwd(
+        k=k_exp,
+        v=v_exp,
+        beta=beta_exp,
+        A=A,
+        g_cumsum=g_cs,
+        cu_seqlens=expanded_cu_seqlens,
+        chunk_indices=chunk_indices,
+    )
+    h, v_new, final_state = chunk_gated_delta_rule_fwd_h(
+        k=k_exp,
+        w=w,
+        u=u,
+        g=g_cs,
+        initial_state=initial_state,
+        output_final_state=True,
+        cu_seqlens=expanded_cu_seqlens,
+        chunk_indices=chunk_indices,
+    )
+    o_compact = chunk_fwd_o_householder(
+        q_compact=q_norm,
+        k=k_exp,
+        v=v_new,
+        h=h,
+        num_householder=num_householder,
+        g=g_cs,
+        scale=scale,
+        cu_seqlens_tok=cu_seqlens,
+        chunk_indices=chunk_indices,
+    )
+    assert final_state is not None, "GDN kernel did not return its final state"
+    return o_compact[0].to(out_dtype), final_state
+
+
 def gated_delta_net_prefill(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -194,30 +283,9 @@ def gated_delta_net_prefill(
         and q.dtype in (torch.bfloat16, torch.float16)
         and os.getenv("VLLM_SM120_COMPACT_GDP_PREFILL", "1") != "0"
     ):
-        from vllm.third_party.flash_linear_attention.ops.chunk_delta_h import (
-            chunk_gated_delta_rule_fwd_h,
-        )
-        from vllm.third_party.flash_linear_attention.ops.chunk_o import (
-            chunk_fwd_o_householder,
-        )
-        from vllm.third_party.flash_linear_attention.ops.chunk_scaled_dot_kkt import (
-            chunk_scaled_dot_kkt_fwd,
-        )
-        from vllm.third_party.flash_linear_attention.ops.cumsum import (
-            chunk_local_cumsum,
-        )
-        from vllm.third_party.flash_linear_attention.ops.index import (
-            prepare_chunk_indices,
-        )
         from vllm.third_party.flash_linear_attention.ops.l2norm import l2norm_fwd
-        from vllm.third_party.flash_linear_attention.ops.solve_tril import solve_tril
-        from vllm.third_party.flash_linear_attention.ops.wy_fast import (
-            recompute_w_u_fwd,
-        )
 
         num_tokens = q.shape[0]
-        expanded_cu_seqlens = _householder_step_offsets(cu_seqlens, num_householder)
-        chunk_indices = prepare_chunk_indices(expanded_cu_seqlens, FLA_CHUNK_SIZE)
         q_norm = l2norm_fwd(q.contiguous().unsqueeze(0))
         k_exp = l2norm_fwd(k.transpose(1, 2).contiguous().flatten(0, 1).unsqueeze(0))
         v_exp = v.transpose(1, 2).contiguous().flatten(0, 1).unsqueeze(0)
@@ -225,60 +293,17 @@ def gated_delta_net_prefill(
         expanded_g[:, 0] = g
         g_exp = expanded_g.flatten(0, 1).unsqueeze(0).contiguous()
         beta_exp = beta.transpose(1, 2).contiguous().flatten(0, 1).unsqueeze(0)
-        scale = q.shape[-1] ** -0.5
-
-        g_cs = chunk_local_cumsum(
+        return _gated_delta_net_prefill_prepared(
+            q_norm,
+            k_exp,
+            v_exp,
             g_exp,
-            chunk_size=FLA_CHUNK_SIZE,
-            cu_seqlens=expanded_cu_seqlens,
-            chunk_indices=chunk_indices,
+            beta_exp,
+            initial_state,
+            cu_seqlens,
+            num_householder,
+            q.dtype,
         )
-        A = chunk_scaled_dot_kkt_fwd(
-            k=k_exp,
-            beta=beta_exp,
-            g=g_cs,
-            cu_seqlens=expanded_cu_seqlens,
-            chunk_indices=chunk_indices,
-            output_dtype=torch.float32,
-        )
-        A = solve_tril(
-            A=A,
-            cu_seqlens=expanded_cu_seqlens,
-            chunk_indices=chunk_indices,
-            output_dtype=k_exp.dtype,
-        )
-        w, u = recompute_w_u_fwd(
-            k=k_exp,
-            v=v_exp,
-            beta=beta_exp,
-            A=A,
-            g_cumsum=g_cs,
-            cu_seqlens=expanded_cu_seqlens,
-            chunk_indices=chunk_indices,
-        )
-        h, v_new, final_state = chunk_gated_delta_rule_fwd_h(
-            k=k_exp,
-            w=w,
-            u=u,
-            g=g_cs,
-            initial_state=initial_state,
-            output_final_state=True,
-            cu_seqlens=expanded_cu_seqlens,
-            chunk_indices=chunk_indices,
-        )
-        o_compact = chunk_fwd_o_householder(
-            q_compact=q_norm,
-            k=k_exp,
-            v=v_new,
-            h=h,
-            num_householder=num_householder,
-            g=g_cs,
-            scale=scale,
-            cu_seqlens_tok=cu_seqlens,
-            chunk_indices=chunk_indices,
-        )
-        assert final_state is not None, "GDN kernel did not return its final state"
-        return o_compact[0].to(q.dtype), final_state
 
     q, k, v, g, beta = _expand_householder_updates(q, k, v, g, beta)
     output, final_state = chunk_gated_delta_rule(
@@ -1567,6 +1592,113 @@ class MistralGDPAttention(GatedDeltaNetAttention):
         query_start_loc = metadata.non_spec_query_start_loc
         assert state_indices is not None and query_start_loc is not None
 
+        if (
+            metadata.num_prefills
+            and metadata.num_decode_tokens == 0
+            and not self.prefills_in_cudnn
+            and conv_weight.shape[1] == 4
+            and self.head_k_dim == 128
+            and self.head_v_dim == 64
+            and self.local_k_heads == self.local_v_heads
+            and self.num_householder >= 2
+            and mixed_qkv.is_cuda
+            and mixed_qkv.dtype == torch.bfloat16
+            and conv_weight.dtype == torch.bfloat16
+            and conv_state.dtype == torch.bfloat16
+            and decay.dtype == torch.bfloat16
+            and beta.dtype == torch.bfloat16
+            and self.A_log.dtype == torch.float32
+            and self.dt_bias.dtype == torch.float32
+            and mixed_qkv.stride(1) == 1
+            and (mixed_qkv.stride(0) % 4 == 0)
+            and (mixed_qkv.data_ptr() & 7) == 0
+            and current_platform.is_device_capability_family(120)
+            and hasattr(torch.ops._C, "gdp_conv1d_prep_prefill_sm120")
+            and os.getenv("VLLM_SM120_FUSED_GDP_CONV_PREP", "1") != "0"
+            and os.getenv("VLLM_SM120_COMPACT_GDP_PREFILL", "1") != "0"
+        ):
+            prefill_indices = metadata.prefill_state_indices
+            prefill_has_state = metadata.prefill_has_initial_state
+            prefill_starts = metadata.prefill_query_start_loc
+            assert (
+                prefill_indices is not None
+                and prefill_has_state is not None
+                and prefill_starts is not None
+            )
+            T = num_tokens
+            H = self.local_v_heads
+            Hh = self.num_householder
+            q_norm = torch.empty(
+                (1, T, H, 128), dtype=torch.bfloat16, device=mixed_qkv.device
+            )
+            k_exp = torch.empty(
+                (1, T * Hh, H, 128), dtype=torch.bfloat16, device=mixed_qkv.device
+            )
+            v_exp = torch.empty(
+                (1, T * Hh, H, 64), dtype=torch.bfloat16, device=mixed_qkv.device
+            )
+            g_exp = torch.empty(
+                (1, T * Hh, H), dtype=torch.float32, device=mixed_qkv.device
+            )
+            beta_exp = torch.empty(
+                (1, T * Hh, H), dtype=torch.float32, device=mixed_qkv.device
+            )
+            prefill_indices_c = _contiguous_state_indices(prefill_indices)
+            prefill_starts_c = prefill_starts.contiguous()
+            prefill_has_state_c = prefill_has_state.contiguous()
+            a_log_c = (
+                self.A_log if self.A_log.is_contiguous() else self.A_log.contiguous()
+            )
+            dt_bias_c = (
+                self.dt_bias
+                if self.dt_bias.is_contiguous()
+                else self.dt_bias.contiguous()
+            )
+            torch.ops._C.gdp_conv1d_prep_prefill_sm120(
+                q_norm,
+                k_exp,
+                v_exp,
+                g_exp,
+                beta_exp,
+                conv_state,
+                mixed_qkv,
+                conv_weight,
+                decay,
+                self._beta_logits(beta),
+                a_log_c,
+                dt_bias_c,
+                prefill_starts_c,
+                prefill_indices_c,
+                prefill_has_state_c,
+                0.0 if self.decay_lower_bound is None else float(self.decay_lower_bound),
+                self.decay_lower_bound is not None,
+                self.local_k_heads,
+                H,
+                self.head_k_dim,
+                self.head_v_dim,
+                Hh,
+                NULL_BLOCK_ID,
+            )
+            initial_state = torch.where(
+                prefill_has_state_c.view(-1, 1, 1, 1),
+                ssm_state[prefill_indices_c],
+                0,
+            )
+            prefill_output, final_state = _gated_delta_net_prefill_prepared(
+                q_norm,
+                k_exp,
+                v_exp,
+                g_exp,
+                beta_exp,
+                initial_state,
+                prefill_starts_c,
+                Hh,
+                mixed_qkv.dtype,
+            )
+            output.copy_(prefill_output)
+            ssm_state[prefill_indices_c] = final_state.to(ssm_state.dtype)
+            return
+
         if metadata.num_prefills:
             mixed_qkv = causal_conv1d_fn(
                 mixed_qkv.transpose(0, 1),
@@ -1660,8 +1792,11 @@ class MistralGDPAttention(GatedDeltaNetAttention):
                         ),
                     )
                 return
-            initial_state = ssm_state[prefill_indices]
-            initial_state[~prefill_has_state] = 0
+            initial_state = torch.where(
+                prefill_has_state.view(-1, 1, 1, 1),
+                ssm_state[prefill_indices],
+                0,
+            )
             g, beta = self._gates(
                 decay[num_decode_tokens:], beta_logits[num_decode_tokens:]
             )

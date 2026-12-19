@@ -77,6 +77,77 @@ __device__ __forceinline__ uint2 ld_global_cs_u2(const uint2* ptr) {
 #endif
 }
 
+// Fast PTX tanh approximation (~5e-7 error, exact after BF16 7-bit mantissa rounding).
+__device__ __forceinline__ float tanh_approx_f32(float x) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
+  float y;
+  asm("tanh.approx.f32 %0, %1;" : "=f"(y) : "f"(x));
+  return y;
+#else
+  return tanhf(x);
+#endif
+}
+
+// Fast exact-after-BF16/FP16-rounding ML5 clamped squared-ReLU.
+// Preserves NaN propagation while skipping tanh for val <= 0 and saturated positives.
+template <typename ActT>
+__device__ __forceinline__ float apply_clamped_relu2_act_fast(
+    float val, float clamp_scale, float inv_clamp_scale) {
+  if (val <= 0.0f) return 0.0f;
+  float c;
+  if (clamp_scale > 0.0f) {
+    c = (val >= 10.0f * clamp_scale)
+            ? clamp_scale
+            : (clamp_scale * tanh_approx_f32(val * inv_clamp_scale));
+  } else {
+    c = val;
+  }
+  float c_rnd = act_to_float<ActT>(float_to_act<ActT>(c));
+  return act_to_float<ActT>(float_to_act<ActT>(c_rnd * c_rnd));
+}
+
+// Quantize 8 float values per thread across a 4-lane sub-warp (4x8 = 32-elem MX block)
+// to packed MXFP8 E4M3FN (uint2 = 8 bytes) and a shared UE8M0 scale byte.
+__device__ __forceinline__ uint2 quant8_4lane_mxfp8(const float vals[8],
+                                                    uint8_t& out_e8m0,
+                                                    uint32_t sub_mask) {
+  float a01 = fmaxf(fabsf(vals[0]), fabsf(vals[1]));
+  float a23 = fmaxf(fabsf(vals[2]), fabsf(vals[3]));
+  float a45 = fmaxf(fabsf(vals[4]), fabsf(vals[5]));
+  float a67 = fmaxf(fabsf(vals[6]), fabsf(vals[7]));
+  float amax = fmaxf(fmaxf(a01, a23), fmaxf(a45, a67));
+  amax = fmaxf(amax, __shfl_xor_sync(sub_mask, amax, 1));
+  amax = fmaxf(amax, __shfl_xor_sync(sub_mask, amax, 2));
+
+  uint32_t bits = __float_as_uint(amax * (1.0f / 448.0f));
+  uint32_t exponent = (bits >> 23) & 0xFFu;
+  uint32_t mantissa = bits & 0x7FFFFFu;
+  uint32_t round_up =
+      (mantissa != 0u) && ((exponent != 0u) || (mantissa > 0x400000u));
+  uint32_t e8m0 = min(exponent + round_up, 254u);
+  float inv_scale =
+      (e8m0 == 0u) ? 0.0f : __uint_as_float((254u - e8m0) << 23);
+
+  __nv_fp8x2_storage_t p0 = __nv_cvt_float2_to_fp8x2(
+      make_float2(vals[0] * inv_scale, vals[1] * inv_scale), __NV_SATFINITE,
+      __NV_E4M3);
+  __nv_fp8x2_storage_t p1 = __nv_cvt_float2_to_fp8x2(
+      make_float2(vals[2] * inv_scale, vals[3] * inv_scale), __NV_SATFINITE,
+      __NV_E4M3);
+  __nv_fp8x2_storage_t p2 = __nv_cvt_float2_to_fp8x2(
+      make_float2(vals[4] * inv_scale, vals[5] * inv_scale), __NV_SATFINITE,
+      __NV_E4M3);
+  __nv_fp8x2_storage_t p3 = __nv_cvt_float2_to_fp8x2(
+      make_float2(vals[6] * inv_scale, vals[7] * inv_scale), __NV_SATFINITE,
+      __NV_E4M3);
+
+  out_e8m0 = static_cast<uint8_t>(e8m0);
+  uint2 packed;
+  packed.x = static_cast<uint32_t>(p0) | (static_cast<uint32_t>(p1) << 16);
+  packed.y = static_cast<uint32_t>(p2) | (static_cast<uint32_t>(p3) << 16);
+  return packed;
+}
+
 // Exact ML5 tanh-clamped squared-ReLU with BF16/FP16 rounding point.
 template <typename ActT>
 __device__ __forceinline__ ActT apply_clamped_relu2_act(float acc,
@@ -807,17 +878,21 @@ __global__ void __launch_bounds__(256)
 }
 
 // ============================================================================
-// 3. SM120a Single-Kernel MXFP8 Activation Quantizer (F8_128x4 Swizzled)
+// 3. SM120a Vectorized MXFP8 Activation Quantizer (F8_128x4 Swizzled)
+//    4 lanes/MX-block, uint4 (8 elem) loads, uint2 (8 FP8) stores, optional
+//    fused ML5 clamped_relu2 activation.
 // ============================================================================
-template <typename ActT>
+template <typename ActT, bool FUSE_CLAMPED_RELU2>
 __global__ void __launch_bounds__(128)
     mxfp8_quantize_swizzled_sm120_kernel(
         uint8_t* __restrict__ out_fp8, uint8_t* __restrict__ out_sf_swizzled,
         const ActT* __restrict__ x, int M, int K, int num_k_blocks,
-        int num_k_tiles) {
+        int num_k_tiles, float clamp_scale, float inv_clamp_scale) {
   const int warp = threadIdx.x >> 5;
   const int lane = threadIdx.x & 31;
-  const int blk = blockIdx.x * 4 + warp;
+  const int sub_lane = lane & 3;
+  const uint32_t sub_mask = 0xfu << (lane & ~3);
+  const int blk = blockIdx.x * 32 + warp * 8 + (lane >> 2);
   const int row = blockIdx.y;
 
   const int k_sf_padded = num_k_tiles * 4;
@@ -826,37 +901,36 @@ __global__ void __launch_bounds__(128)
   const int64_t sf_off = swizzled_sf1_byte_offset(row, blk, num_k_tiles);
 
   if (row >= M || blk >= num_k_blocks) {
-    if (lane == 0) {
+    if (sub_lane == 0) {
       out_sf_swizzled[sf_off] = 0u;
     }
     return;
   }
 
-  const int col = blk * 32 + lane;
-  float val = act_to_float<ActT>(x[static_cast<int64_t>(row) * K + col]);
-  float amax = fabsf(val);
-
+  const int64_t row_off = static_cast<int64_t>(row) * static_cast<int64_t>(K);
+  const uint4 raw = reinterpret_cast<const uint4*>(x + row_off + blk * 32)[sub_lane];
+  const uint32_t words[4] = {raw.x, raw.y, raw.z, raw.w};
+  float vals[8];
 #pragma unroll
-  for (int off = 16; off > 0; off >>= 1) {
-    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+  for (int j = 0; j < 4; ++j) {
+    float2 f2 = act2_to_float2<ActT>(words[j]);
+    if constexpr (FUSE_CLAMPED_RELU2) {
+      vals[2 * j] =
+          apply_clamped_relu2_act_fast<ActT>(f2.x, clamp_scale, inv_clamp_scale);
+      vals[2 * j + 1] =
+          apply_clamped_relu2_act_fast<ActT>(f2.y, clamp_scale, inv_clamp_scale);
+    } else {
+      vals[2 * j] = f2.x;
+      vals[2 * j + 1] = f2.y;
+    }
   }
 
-  uint32_t bits = __float_as_uint(amax * (1.0f / 448.0f));
-  uint32_t exponent = (bits >> 23) & 0xFFu;
-  uint32_t mantissa = bits & 0x7FFFFFu;
-  uint32_t round_up =
-      (mantissa != 0u) && ((exponent != 0u) || (mantissa > 0x400000u));
-  uint32_t e8m0 = min(exponent + round_up, 254u);
+  uint8_t e8m0;
+  uint2 packed = quant8_4lane_mxfp8(vals, e8m0, sub_mask);
+  reinterpret_cast<uint2*>(out_fp8 + row_off + blk * 32)[sub_lane] = packed;
 
-  float inv_scale =
-      (e8m0 == 0u) ? 0.0f : __uint_as_float((254u - e8m0) << 23);
-  float q_f = val * inv_scale;
-  __nv_fp8_storage_t q_u8 =
-      __nv_cvt_float_to_fp8(q_f, __NV_SATFINITE, __NV_E4M3);
-  out_fp8[static_cast<int64_t>(row) * K + col] = static_cast<uint8_t>(q_u8);
-
-  if (lane == 0) {
-    out_sf_swizzled[sf_off] = static_cast<uint8_t>(e8m0);
+  if (sub_lane == 0) {
+    out_sf_swizzled[sf_off] = e8m0;
   }
 }
 
@@ -1820,10 +1894,13 @@ __global__ void __launch_bounds__(128)
         const int32_t* __restrict__ sf_offsets,
         const int32_t* __restrict__ problem_sizes,
         const int32_t* __restrict__ row_to_expert, int S, int K,
-        int num_k_blocks, int num_k_tiles, float clamp_scale) {
+        int num_k_blocks, int num_k_tiles, float clamp_scale,
+        float inv_clamp_scale) {
   const int warp = threadIdx.x >> 5;
   const int lane = threadIdx.x & 31;
-  const int blk = blockIdx.x * 4 + warp;
+  const int sub_lane = lane & 3;
+  const uint32_t sub_mask = 0xfu << (lane & ~3);
+  const int blk = blockIdx.x * 32 + warp * 8 + (lane >> 2);
   const int k_sf_padded = num_k_tiles * 4;
   if (blk >= k_sf_padded) return;
 
@@ -1836,7 +1913,7 @@ __global__ void __launch_bounds__(128)
         static_cast<int64_t>(sf_offsets[e]) * static_cast<int64_t>(k_sf_padded);
 
     if (blk >= num_k_blocks) {
-      if (lane == 0) {
+      if (sub_lane == 0) {
         out_sf[sf_base + swizzled_sf1_byte_offset(r, blk, num_k_tiles)] = 0u;
         if (r == m_e - 1) {
           const int r_pad = (m_e + 127) & ~127;
@@ -1849,22 +1926,34 @@ __global__ void __launch_bounds__(128)
       continue;
     }
 
-    const int col = blk * 32 + lane;
     const int64_t src_row =
         GATHER_X ? static_cast<int64_t>(sorted_tok[idx])
                  : static_cast<int64_t>(idx);
-    float val = act_to_float<__nv_bfloat16>(
-        x[src_row * static_cast<int64_t>(K) + col]);
-    if constexpr (FUSE_CLAMPED_RELU2) {
-      val = act_to_float<__nv_bfloat16>(
-          apply_clamped_relu2_act<__nv_bfloat16>(val, clamp_scale));
+    const uint4 raw = reinterpret_cast<const uint4*>(
+        x + src_row * static_cast<int64_t>(K) + blk * 32)[sub_lane];
+    const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&raw);
+    float vals[8];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      float2 f2 = __bfloat1622float2(b2[j]);
+      if constexpr (FUSE_CLAMPED_RELU2) {
+        vals[2 * j] = apply_clamped_relu2_act_fast<__nv_bfloat16>(
+            f2.x, clamp_scale, inv_clamp_scale);
+        vals[2 * j + 1] = apply_clamped_relu2_act_fast<__nv_bfloat16>(
+            f2.y, clamp_scale, inv_clamp_scale);
+      } else {
+        vals[2 * j] = f2.x;
+        vals[2 * j + 1] = f2.y;
+      }
     }
 
-    uint8_t q_u8, e8m0;
-    quant32_warp_mxfp8(val, q_u8, e8m0);
-    out_fp8[static_cast<int64_t>(idx) * static_cast<int64_t>(K) + col] = q_u8;
+    uint8_t e8m0;
+    uint2 packed = quant8_4lane_mxfp8(vals, e8m0, sub_mask);
+    reinterpret_cast<uint2*>(
+        out_fp8 + static_cast<int64_t>(idx) * static_cast<int64_t>(K) +
+        blk * 32)[sub_lane] = packed;
 
-    if (lane == 0) {
+    if (sub_lane == 0) {
       out_sf[sf_base + swizzled_sf1_byte_offset(r, blk, num_k_tiles)] = e8m0;
       if (r == m_e - 1) {
         const int r_pad = (m_e + 127) & ~127;
@@ -1891,6 +1980,403 @@ __global__ void __launch_bounds__(256)
     const float yv = act_to_float<__nv_bfloat16>(
         y_bf16[static_cast<int64_t>(idx) * K + col]);
     atomicAdd(&out_f32[tok * K + col], yv * w);
+  }
+}
+
+// Deterministic 3-kernel MoE counting sort + dual metadata build (zero global atomics, zero sync)
+static constexpr int kMoeSortBlocks = 32;
+
+template <typename IdT>
+__global__ void __launch_bounds__(256)
+    moe_count_hist_sm120_kernel(int32_t* __restrict__ block_hist,
+                                const IdT* __restrict__ topk_ids, int S, int E,
+                                int chunk_size) {
+  __shared__ int32_t s_cnt[2048];
+  const int tid = threadIdx.x;
+  const int b = blockIdx.x;
+  for (int e = tid; e < E; e += blockDim.x) s_cnt[e] = 0;
+  __syncthreads();
+
+  const int start = b * chunk_size;
+  const int end = min(start + chunk_size, S);
+  for (int i = start + tid; i < end; i += blockDim.x) {
+    IdT raw_e = topk_ids[i];
+    int32_t e = (raw_e >= 0 && raw_e < static_cast<IdT>(E))
+                    ? static_cast<int32_t>(raw_e)
+                    : 0;
+    atomicAdd(&s_cnt[e], 1);
+  }
+  __syncthreads();
+
+  int32_t* dst = block_hist + static_cast<int64_t>(b) * E;
+  for (int e = tid; e < E; e += blockDim.x) dst[e] = s_cnt[e];
+}
+
+__global__ void __launch_bounds__(512)
+    moe_count_prefix_meta_sm120_kernel(int32_t* __restrict__ block_hist,
+                                       int32_t* __restrict__ expert_offsets,
+                                       int32_t* __restrict__ sf_offsets,
+                                       int32_t* __restrict__ problem_sizes1,
+                                       int32_t* __restrict__ problem_sizes2,
+                                       int32_t* __restrict__ active_expert_ids,
+                                       int E, int N, int K) {
+  __shared__ int32_t s_tot[2048];
+  __shared__ int32_t s_base[2048];
+  const int tid = threadIdx.x;
+  for (int e = tid; e < E; e += blockDim.x) {
+    int32_t sum = 0;
+#pragma unroll
+    for (int b = 0; b < kMoeSortBlocks; ++b) {
+      int32_t* p = block_hist + static_cast<int64_t>(b) * E + e;
+      int32_t h = *p;
+      *p = sum;
+      sum += h;
+    }
+    s_tot[e] = sum;
+  }
+  __syncthreads();
+
+  if (tid == 0) {
+    int32_t tok_off = 0;
+    int32_t sf_off = 0;
+    for (int e = 0; e < E; ++e) {
+      int32_t c = s_tot[e];
+      s_base[e] = tok_off;
+      expert_offsets[e] = tok_off;
+      sf_offsets[e] = sf_off;
+      problem_sizes1[e * 3 + 0] = c;
+      problem_sizes1[e * 3 + 1] = N;
+      problem_sizes1[e * 3 + 2] = K;
+      problem_sizes2[e * 3 + 0] = c;
+      problem_sizes2[e * 3 + 1] = K;
+      problem_sizes2[e * 3 + 2] = N;
+      active_expert_ids[e] = e;
+      tok_off += c;
+      sf_off += (c + 127) & ~127;
+    }
+  }
+  __syncthreads();
+
+  for (int e = tid; e < E; e += blockDim.x) {
+    int32_t base = s_base[e];
+#pragma unroll
+    for (int b = 0; b < kMoeSortBlocks; ++b) {
+      block_hist[static_cast<int64_t>(b) * E + e] += base;
+    }
+  }
+}
+
+template <typename IdT>
+__global__ void __launch_bounds__(256)
+    moe_count_scatter_sm120_kernel(int32_t* __restrict__ sorted_e,
+                                   int32_t* __restrict__ sorted_tok,
+                                   float* __restrict__ sorted_wts,
+                                   const int32_t* __restrict__ block_hist,
+                                   const IdT* __restrict__ topk_ids,
+                                   const float* __restrict__ topk_weights,
+                                   int S, int E, int topk, int chunk_size) {
+  __shared__ int32_t s_off[2048];
+  const int tid = threadIdx.x;
+  const int b = blockIdx.x;
+  const int32_t* src = block_hist + static_cast<int64_t>(b) * E;
+  for (int e = tid; e < E; e += blockDim.x) s_off[e] = src[e];
+  __syncthreads();
+
+  const int start = b * chunk_size;
+  const int end = min(start + chunk_size, S);
+  for (int i = start + tid; i < end; i += blockDim.x) {
+    IdT raw_e = topk_ids[i];
+    bool valid = (raw_e >= 0 && raw_e < static_cast<IdT>(E));
+    int32_t e = valid ? static_cast<int32_t>(raw_e) : 0;
+    int32_t pos = atomicAdd(&s_off[e], 1);
+    sorted_e[pos] = e;
+    sorted_tok[pos] = i / topk;
+    sorted_wts[pos] = valid ? topk_weights[i] : 0.0f;
+  }
+}
+
+// ============================================================================
+// 8B. SM120a Fused GDP Prefill Conv1d (W=4, SiLU) + Split + Transpose +
+//     L2Norm(Q, K) + ConvState Update + Gates Expansion
+// ============================================================================
+__global__ void __launch_bounds__(128)
+    gdp_conv1d_qkv_prep_sm120_kernel(
+        __nv_bfloat16* __restrict__ q_norm,
+        __nv_bfloat16* __restrict__ k_exp,
+        __nv_bfloat16* __restrict__ v_exp,
+        const __nv_bfloat16* __restrict__ conv_state,
+        const __nv_bfloat16* __restrict__ mixed_qkv,
+        const __nv_bfloat16* __restrict__ conv_weight,
+        const int32_t* __restrict__ query_start_loc,
+        const int32_t* __restrict__ state_indices,
+        const bool* __restrict__ has_initial_state,
+        int64_t stride_qkv_tok, int64_t stride_cw_dim, int64_t stride_cw_w,
+        int64_t stride_cs_seq, int64_t stride_cs_dim, int64_t stride_cs_tok,
+        int T, int num_seqs, int H, int Hh, int null_block_id) {
+  constexpr int T_TILE = 32;
+  const int warp = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  const int total_k_groups = H * Hh;
+  const int total_groups = H + total_k_groups + total_k_groups;
+  const int g = blockIdx.y * 4 + warp;
+  if (g >= total_groups) return;
+
+  const int t0 = blockIdx.x * T_TILE;
+  if (t0 >= T) return;
+  const int t1 = min(t0 + T_TILE, T);
+
+  const int q_dim = H * 128;
+  const int k_dim = total_k_groups * 128;
+
+  const bool is_q = (g < H);
+  const bool is_k = (!is_q && g < H + total_k_groups);
+  const int n_elems = (is_q || is_k) ? 4 : 2;
+  int h, hh, col_base;
+  if (is_q) {
+    h = g;
+    hh = 0;
+    col_base = h * 128;
+  } else if (is_k) {
+    int idx = g - H;
+    h = idx / Hh;
+    hh = idx - h * Hh;
+    col_base = q_dim + idx * 128;
+  } else {
+    int idx = g - H - total_k_groups;
+    h = idx / Hh;
+    hh = idx - h * Hh;
+    col_base = q_dim + k_dim + idx * 64;
+  }
+  const int c0 = col_base + lane * n_elems;
+
+  // Load conv filter weights once per thread into registers
+  float w0[4], w1[4], w2[4], w3[4];
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    if (j < n_elems) {
+      const __nv_bfloat16* cw =
+          conv_weight + static_cast<int64_t>(c0 + j) * stride_cw_dim;
+      w0[j] = __bfloat162float(cw[0 * stride_cw_w]);
+      w1[j] = __bfloat162float(cw[1 * stride_cw_w]);
+      w2[j] = __bfloat162float(cw[2 * stride_cw_w]);
+      w3[j] = __bfloat162float(cw[3 * stride_cw_w]);
+    } else {
+      w0[j] = w1[j] = w2[j] = w3[j] = 0.0f;
+    }
+  }
+
+  // Locate sequence covering t0 (skip empty sequences)
+  int seq_idx = 0;
+  while (seq_idx < num_seqs && query_start_loc[seq_idx + 1] <= t0) {
+    ++seq_idx;
+  }
+  if (seq_idx >= num_seqs) return;
+
+  int bos = query_start_loc[seq_idx];
+  int eos = query_start_loc[seq_idx + 1];
+  int slot = state_indices[seq_idx];
+  bool has_is = has_initial_state[seq_idx] && (slot != null_block_id);
+
+  // Initialize shift registers x_m3, x_m2, x_m1 at t == t0
+  float x_m3[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+  float x_m2[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+  float x_m1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+  auto load_hist = [&](int cur_t) {
+    const int rel = cur_t - bos;
+    const __nv_bfloat16* cs_base =
+        conv_state + static_cast<int64_t>(slot) * stride_cs_seq;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      if (j < n_elems) {
+        const int c = c0 + j;
+        const int64_t cs_c = static_cast<int64_t>(c) * stride_cs_dim;
+        if (rel >= 3) {
+          x_m3[j] = __bfloat162float(
+              mixed_qkv[static_cast<int64_t>(cur_t - 3) * stride_qkv_tok + c]);
+        } else if (has_is) {
+          x_m3[j] = __bfloat162float(
+              cs_base[cs_c + static_cast<int64_t>(rel) * stride_cs_tok]);
+        } else {
+          x_m3[j] = 0.0f;
+        }
+        if (rel >= 2) {
+          x_m2[j] = __bfloat162float(
+              mixed_qkv[static_cast<int64_t>(cur_t - 2) * stride_qkv_tok + c]);
+        } else if (has_is) {
+          x_m2[j] = __bfloat162float(
+              cs_base[cs_c + static_cast<int64_t>(rel + 1) * stride_cs_tok]);
+        } else {
+          x_m2[j] = 0.0f;
+        }
+        if (rel >= 1) {
+          x_m1[j] = __bfloat162float(
+              mixed_qkv[static_cast<int64_t>(cur_t - 1) * stride_qkv_tok + c]);
+        } else if (has_is) {
+          x_m1[j] = __bfloat162float(
+              cs_base[cs_c + static_cast<int64_t>(rel + 2) * stride_cs_tok]);
+        } else {
+          x_m1[j] = 0.0f;
+        }
+      }
+    }
+  };
+  load_hist(t0);
+
+  for (int t = t0; t < t1; ++t) {
+    if (t >= eos) {
+      ++seq_idx;
+      while (seq_idx < num_seqs && query_start_loc[seq_idx + 1] <= t) {
+        ++seq_idx;
+      }
+      if (seq_idx >= num_seqs) break;
+      bos = query_start_loc[seq_idx];
+      eos = query_start_loc[seq_idx + 1];
+      slot = state_indices[seq_idx];
+      has_is = has_initial_state[seq_idx] && (slot != null_block_id);
+      load_hist(t);
+    }
+
+    float x_cur[4];
+    float y_val[4];
+    float sq_sum = 0.0f;
+    const __nv_bfloat16* x_row =
+        mixed_qkv + static_cast<int64_t>(t) * stride_qkv_tok + c0;
+    if (is_q || is_k) {
+      const uint2 raw_u2 = *reinterpret_cast<const uint2*>(x_row);
+      const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&raw_u2);
+      float2 f0 = __bfloat1622float2(b2[0]);
+      float2 f1 = __bfloat1622float2(b2[1]);
+      x_cur[0] = f0.x;
+      x_cur[1] = f0.y;
+      x_cur[2] = f1.x;
+      x_cur[3] = f1.y;
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        float acc = fmaf(w3[j], x_cur[j],
+                         fmaf(w2[j], x_m1[j],
+                              fmaf(w1[j], x_m2[j], w0[j] * x_m3[j])));
+        float s = acc / (1.0f + expf(-acc));
+        // Round to BF16 to match causal_conv1d_fn -> l2norm_fwd boundary
+        float v = __bfloat162float(__float2bfloat16(s));
+        y_val[j] = v;
+        sq_sum = fmaf(v, v, sq_sum);
+      }
+#pragma unroll
+      for (int off = 16; off > 0; off >>= 1) {
+        sq_sum += __shfl_xor_sync(0xffffffffu, sq_sum, off);
+      }
+      const float rstd = rsqrtf(sq_sum + 1e-6f);
+      __nv_bfloat162 out_b2[2];
+      out_b2[0] = __floats2bfloat162_rn(y_val[0] * rstd, y_val[1] * rstd);
+      out_b2[1] = __floats2bfloat162_rn(y_val[2] * rstd, y_val[3] * rstd);
+      const uint2 out_u2 = *reinterpret_cast<const uint2*>(out_b2);
+      if (is_q) {
+        const int64_t o_off =
+            (static_cast<int64_t>(t) * H + h) * 128 + lane * 4;
+        *reinterpret_cast<uint2*>(q_norm + o_off) = out_u2;
+      } else {
+        const int64_t o_off =
+            (static_cast<int64_t>(t * Hh + hh) * H + h) * 128 + lane * 4;
+        *reinterpret_cast<uint2*>(k_exp + o_off) = out_u2;
+      }
+    } else {
+      const __nv_bfloat162 raw_b2 = *reinterpret_cast<const __nv_bfloat162*>(x_row);
+      float2 f0 = __bfloat1622float2(raw_b2);
+      x_cur[0] = f0.x;
+      x_cur[1] = f0.y;
+#pragma unroll
+      for (int j = 0; j < 2; ++j) {
+        float acc = fmaf(w3[j], x_cur[j],
+                         fmaf(w2[j], x_m1[j],
+                              fmaf(w1[j], x_m2[j], w0[j] * x_m3[j])));
+        y_val[j] = acc / (1.0f + expf(-acc));
+      }
+      const __nv_bfloat162 out_b2 = __floats2bfloat162_rn(y_val[0], y_val[1]);
+      const int64_t o_off =
+          (static_cast<int64_t>(t * Hh + hh) * H + h) * 64 + lane * 2;
+      *reinterpret_cast<__nv_bfloat162*>(v_exp + o_off) = out_b2;
+    }
+
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      x_m3[j] = x_m2[j];
+      x_m2[j] = x_m1[j];
+      x_m1[j] = x_cur[j];
+    }
+  }
+}
+
+// Separate race-free conv_state update (runs after gdp_conv1d_qkv_prep_sm120_kernel)
+__global__ void __launch_bounds__(256)
+    gdp_conv1d_state_write_sm120_kernel(
+        __nv_bfloat16* __restrict__ conv_state,
+        const __nv_bfloat16* __restrict__ mixed_qkv,
+        const int32_t* __restrict__ query_start_loc,
+        const int32_t* __restrict__ state_indices,
+        const bool* __restrict__ has_initial_state,
+        int64_t stride_qkv_tok, int64_t stride_cs_seq, int64_t stride_cs_dim,
+        int64_t stride_cs_tok, int DIM, int num_seqs, int null_block_id) {
+  const int seq = blockIdx.y;
+  if (seq >= num_seqs) return;
+  const int slot = state_indices[seq];
+  if (slot == null_block_id) return;
+  const int bos = query_start_loc[seq];
+  const int eos = query_start_loc[seq + 1];
+  if (eos <= bos) return;
+  const int c = blockIdx.x * blockDim.x + threadIdx.x;
+  if (c >= DIM) return;
+  const bool has_is = has_initial_state[seq];
+  __nv_bfloat16* cs = conv_state + static_cast<int64_t>(slot) * stride_cs_seq +
+                      static_cast<int64_t>(c) * stride_cs_dim;
+  __nv_bfloat16 out_s[3];
+#pragma unroll
+  for (int k = 0; k < 3; ++k) {
+    const int pos = eos - 3 + k;
+    if (pos >= bos) {
+      out_s[k] = mixed_qkv[static_cast<int64_t>(pos) * stride_qkv_tok + c];
+    } else if (has_is) {
+      out_s[k] = cs[static_cast<int64_t>(3 + (pos - bos)) * stride_cs_tok];
+    } else {
+      out_s[k] = __float2bfloat16(0.0f);
+    }
+  }
+  cs[0 * stride_cs_tok] = out_s[0];
+  cs[1 * stride_cs_tok] = out_s[1];
+  cs[2 * stride_cs_tok] = out_s[2];
+}
+
+__global__ void __launch_bounds__(256)
+    gdp_gates_expand_sm120_kernel(
+        float* __restrict__ g_exp, float* __restrict__ beta_exp,
+        const __nv_bfloat16* __restrict__ decay,
+        const __nv_bfloat16* __restrict__ beta_logits,
+        const float* __restrict__ a_log, const float* __restrict__ dt_bias,
+        int64_t dec_s0, int64_t dec_s1, int64_t beta_s0, int64_t beta_s1,
+        int64_t beta_s2, float lower_bound, bool has_lower_bound, int T, int H,
+        int Hh) {
+  const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const int64_t total = static_cast<int64_t>(T) * H;
+  if (idx >= total) return;
+  const int t = static_cast<int>(idx / H);
+  const int h = static_cast<int>(idx - static_cast<int64_t>(t) * H);
+
+  const float x =
+      __bfloat162float(decay[static_cast<int64_t>(t) * dec_s0 + h * dec_s1]) +
+      dt_bias[h];
+  const float sp = (x > 20.0f) ? x : log1pf(expf(x));
+  float g = -expf(a_log[h]) * sp;
+  if (has_lower_bound) g = fmaxf(g, lower_bound);
+
+  const int64_t base_t = static_cast<int64_t>(t) * Hh;
+  const int64_t b_src_base =
+      static_cast<int64_t>(t) * beta_s0 + static_cast<int64_t>(h) * beta_s1;
+  for (int hh = 0; hh < Hh; ++hh) {
+    const int64_t dst = (base_t + hh) * H + h;
+    g_exp[dst] = (hh == 0) ? g : 0.0f;
+    const float bl =
+        __bfloat162float(beta_logits[b_src_base + hh * beta_s2]);
+    beta_exp[dst] = 1.0f / (1.0f + expf(-bl));
   }
 }
 
@@ -2456,34 +2942,91 @@ void mxfp8_quantize_swizzled_sm120(torch::stable::Tensor& out_fp8,
   if (M == 0) return;
   STD_TORCH_CHECK(K % 32 == 0,
                   "mxfp8_quantize_swizzled_sm120: K must be divisible by 32");
+  STD_TORCH_CHECK((reinterpret_cast<uintptr_t>(x.data_ptr()) & 15) == 0 &&
+                      (reinterpret_cast<uintptr_t>(out_fp8.data_ptr()) & 7) == 0,
+                  "mxfp8_quantize_swizzled_sm120: misaligned pointer");
   const int num_k_blocks = K >> 5;
   const int num_k_tiles = (num_k_blocks + 3) >> 2;
+  const int k_sf_padded = num_k_tiles * 4;
   const int num_m_tiles = (M + 127) >> 7;
   const int m_padded = num_m_tiles * 128;
 
-  dim3 grid(num_k_tiles, m_padded);
+  dim3 grid((k_sf_padded + 31) >> 5, m_padded);
   dim3 block(128);
 
   torch::stable::accelerator::DeviceGuard device_guard(x.get_device_index());
   cudaStream_t stream = get_current_cuda_stream(x.get_device_index());
 
   if (x.scalar_type() == ScalarType::BFloat16) {
-    vllm::basalt_sm120::mxfp8_quantize_swizzled_sm120_kernel<__nv_bfloat16>
+    vllm::basalt_sm120::mxfp8_quantize_swizzled_sm120_kernel<__nv_bfloat16,
+                                                             false>
         <<<grid, block, 0, stream>>>(
             static_cast<uint8_t*>(out_fp8.data_ptr()),
             static_cast<uint8_t*>(out_sf_swizzled.data_ptr()),
             static_cast<const __nv_bfloat16*>(x.data_ptr()), M, K, num_k_blocks,
-            num_k_tiles);
+            num_k_tiles, 0.0f, 0.0f);
   } else if (x.scalar_type() == ScalarType::Half) {
-    vllm::basalt_sm120::mxfp8_quantize_swizzled_sm120_kernel<__half>
+    vllm::basalt_sm120::mxfp8_quantize_swizzled_sm120_kernel<__half, false>
         <<<grid, block, 0, stream>>>(
             static_cast<uint8_t*>(out_fp8.data_ptr()),
             static_cast<uint8_t*>(out_sf_swizzled.data_ptr()),
             static_cast<const __half*>(x.data_ptr()), M, K, num_k_blocks,
-            num_k_tiles);
+            num_k_tiles, 0.0f, 0.0f);
   } else {
     STD_TORCH_CHECK(false,
                     "mxfp8_quantize_swizzled_sm120 only supports bf16/fp16");
+  }
+}
+
+void clamped_relu2_mxfp8_quantize_swizzled_sm120(
+    torch::stable::Tensor& out_fp8, torch::stable::Tensor& out_sf_swizzled,
+    torch::stable::Tensor const& x, double clamp_scale) {
+  using torch::headeronly::ScalarType;
+  STD_TORCH_CHECK(x.is_cuda() && out_fp8.is_cuda() && out_sf_swizzled.is_cuda(),
+                  "clamped_relu2_mxfp8_quantize_swizzled_sm120: need CUDA");
+  STD_TORCH_CHECK(x.dim() == 2 && x.is_contiguous(),
+                  "clamped_relu2_mxfp8_quantize_swizzled_sm120: need 2D contig");
+  const int M = static_cast<int>(x.size(0));
+  const int K = static_cast<int>(x.size(1));
+  if (M == 0) return;
+  STD_TORCH_CHECK(K % 32 == 0,
+                  "clamped_relu2_mxfp8_quantize_swizzled_sm120: K % 32 != 0");
+  STD_TORCH_CHECK((reinterpret_cast<uintptr_t>(x.data_ptr()) & 15) == 0 &&
+                      (reinterpret_cast<uintptr_t>(out_fp8.data_ptr()) & 7) == 0,
+                  "clamped_relu2_mxfp8_quantize_swizzled_sm120: misaligned");
+  const int num_k_blocks = K >> 5;
+  const int num_k_tiles = (num_k_blocks + 3) >> 2;
+  const int k_sf_padded = num_k_tiles * 4;
+  const int num_m_tiles = (M + 127) >> 7;
+  const int m_padded = num_m_tiles * 128;
+  const float cs = static_cast<float>(clamp_scale);
+  const float inv_cs = (cs > 0.0f) ? (1.0f / cs) : 0.0f;
+
+  dim3 grid((k_sf_padded + 31) >> 5, m_padded);
+  dim3 block(128);
+
+  torch::stable::accelerator::DeviceGuard device_guard(x.get_device_index());
+  cudaStream_t stream = get_current_cuda_stream(x.get_device_index());
+
+  if (x.scalar_type() == ScalarType::BFloat16) {
+    vllm::basalt_sm120::mxfp8_quantize_swizzled_sm120_kernel<__nv_bfloat16,
+                                                             true>
+        <<<grid, block, 0, stream>>>(
+            static_cast<uint8_t*>(out_fp8.data_ptr()),
+            static_cast<uint8_t*>(out_sf_swizzled.data_ptr()),
+            static_cast<const __nv_bfloat16*>(x.data_ptr()), M, K, num_k_blocks,
+            num_k_tiles, cs, inv_cs);
+  } else if (x.scalar_type() == ScalarType::Half) {
+    vllm::basalt_sm120::mxfp8_quantize_swizzled_sm120_kernel<__half, true>
+        <<<grid, block, 0, stream>>>(
+            static_cast<uint8_t*>(out_fp8.data_ptr()),
+            static_cast<uint8_t*>(out_sf_swizzled.data_ptr()),
+            static_cast<const __half*>(x.data_ptr()), M, K, num_k_blocks,
+            num_k_tiles, cs, inv_cs);
+  } else {
+    STD_TORCH_CHECK(
+        false,
+        "clamped_relu2_mxfp8_quantize_swizzled_sm120 only supports bf16/fp16");
   }
 }
 
@@ -3110,9 +3653,13 @@ void mxfp8_moe_gather_quant_swizzled_sm120(
                   "mxfp8_moe_gather_quant_swizzled_sm120: bad shapes/contiguity");
   const int num_k_blocks = K >> 5;
   const int num_k_tiles = (num_k_blocks + 3) >> 2;
+  const int k_sf_padded = num_k_tiles * 4;
+  STD_TORCH_CHECK((reinterpret_cast<uintptr_t>(x.data_ptr()) & 15) == 0 &&
+                      (reinterpret_cast<uintptr_t>(out_fp8.data_ptr()) & 7) == 0,
+                  "mxfp8_moe_gather_quant_swizzled_sm120: misaligned pointer");
   torch::stable::accelerator::DeviceGuard dg(x.get_device_index());
   cudaStream_t stream = get_current_cuda_stream(x.get_device_index());
-  dim3 grid(num_k_tiles, min(S, 2048));
+  dim3 grid((k_sf_padded + 31) >> 5, min(S, 2048));
   if (sorted_tok.scalar_type() == ScalarType::Int) {
     vllm::basalt_sm120::mxfp8_moe_quant_swizzled_sm120_kernel<int32_t, false,
                                                               true>
@@ -3125,7 +3672,7 @@ void mxfp8_moe_gather_quant_swizzled_sm120(
             static_cast<const int32_t*>(sf_offsets.data_ptr()),
             static_cast<const int32_t*>(problem_sizes.data_ptr()),
             static_cast<const int32_t*>(row_to_expert.data_ptr()), S, K,
-            num_k_blocks, num_k_tiles, 0.0f);
+            num_k_blocks, num_k_tiles, 0.0f, 0.0f);
   } else {
     vllm::basalt_sm120::mxfp8_moe_quant_swizzled_sm120_kernel<int64_t, false,
                                                               true>
@@ -3138,7 +3685,7 @@ void mxfp8_moe_gather_quant_swizzled_sm120(
             static_cast<const int32_t*>(sf_offsets.data_ptr()),
             static_cast<const int32_t*>(problem_sizes.data_ptr()),
             static_cast<const int32_t*>(row_to_expert.data_ptr()), S, K,
-            num_k_blocks, num_k_tiles, 0.0f);
+            num_k_blocks, num_k_tiles, 0.0f, 0.0f);
   }
   STD_TORCH_CHECK(cudaGetLastError() == cudaSuccess,
                   "mxfp8_moe_gather_quant_swizzled_sm120 launch failed");
@@ -3157,11 +3704,17 @@ void clamped_relu2_mxfp8_moe_quant_swizzled_sm120(
   STD_TORCH_CHECK(K % 32 == 0 && h_bf16.is_contiguous() &&
                       out_fp8.is_contiguous() && out_sf.is_contiguous(),
                   "clamped_relu2_mxfp8_moe_quant_swizzled_sm120: bad shape");
+  STD_TORCH_CHECK((reinterpret_cast<uintptr_t>(h_bf16.data_ptr()) & 15) == 0 &&
+                      (reinterpret_cast<uintptr_t>(out_fp8.data_ptr()) & 7) == 0,
+                  "clamped_relu2_mxfp8_moe_quant_swizzled_sm120: misaligned");
   const int num_k_blocks = K >> 5;
   const int num_k_tiles = (num_k_blocks + 3) >> 2;
+  const int k_sf_padded = num_k_tiles * 4;
+  const float cs = static_cast<float>(clamp_scale);
+  const float inv_cs = (cs > 0.0f) ? (1.0f / cs) : 0.0f;
   torch::stable::accelerator::DeviceGuard dg(h_bf16.get_device_index());
   cudaStream_t stream = get_current_cuda_stream(h_bf16.get_device_index());
-  dim3 grid(num_k_tiles, min(S, 2048));
+  dim3 grid((k_sf_padded + 31) >> 5, min(S, 2048));
   vllm::basalt_sm120::mxfp8_moe_quant_swizzled_sm120_kernel<int32_t, true,
                                                             false>
       <<<grid, 128, 0, stream>>>(
@@ -3172,7 +3725,7 @@ void clamped_relu2_mxfp8_moe_quant_swizzled_sm120(
           static_cast<const int32_t*>(sf_offsets.data_ptr()),
           static_cast<const int32_t*>(problem_sizes.data_ptr()),
           static_cast<const int32_t*>(row_to_expert.data_ptr()), S, K,
-          num_k_blocks, num_k_tiles, static_cast<float>(clamp_scale));
+          num_k_blocks, num_k_tiles, cs, inv_cs);
   STD_TORCH_CHECK(cudaGetLastError() == cudaSuccess,
                   "clamped_relu2_mxfp8_moe_quant_swizzled_sm120 launch failed");
 }
@@ -3215,6 +3768,195 @@ void moe_weighted_scatter_add_sm120(torch::stable::Tensor& out_bf16,
           static_cast<const float*>(out_f32.data_ptr()), M * K);
   STD_TORCH_CHECK(cudaGetLastError() == cudaSuccess,
                   "moe_weighted_scatter_add_sm120 launch failed");
+}
+
+void moe_count_sort_meta_sm120(
+    torch::stable::Tensor& sorted_e, torch::stable::Tensor& sorted_tok,
+    torch::stable::Tensor& sorted_wts, torch::stable::Tensor& expert_offsets,
+    torch::stable::Tensor& sf_offsets, torch::stable::Tensor& problem_sizes1,
+    torch::stable::Tensor& problem_sizes2,
+    torch::stable::Tensor& active_expert_ids, torch::stable::Tensor& block_hist,
+    torch::stable::Tensor const& topk_ids,
+    torch::stable::Tensor const& topk_weights, int64_t num_experts, int64_t N,
+    int64_t K) {
+  using torch::headeronly::ScalarType;
+  const int E = static_cast<int>(num_experts);
+  const int S = static_cast<int>(topk_ids.numel());
+  const int topk = (topk_ids.dim() == 2) ? static_cast<int>(topk_ids.size(1)) : 1;
+  STD_TORCH_CHECK(E > 0 && E <= 2048,
+                  "moe_count_sort_meta_sm120: E must be in [1, 2048]");
+  STD_TORCH_CHECK(topk_ids.is_contiguous() && topk_weights.is_contiguous() &&
+                      block_hist.is_contiguous(),
+                  "moe_count_sort_meta_sm120: inputs must be contiguous");
+  STD_TORCH_CHECK(
+      block_hist.numel() >=
+          static_cast<int64_t>(vllm::basalt_sm120::kMoeSortBlocks) * E,
+      "moe_count_sort_meta_sm120: block_hist too small");
+  STD_TORCH_CHECK(topk_weights.scalar_type() == ScalarType::Float,
+                  "moe_count_sort_meta_sm120: topk_weights must be float32");
+  STD_TORCH_CHECK(sorted_e.scalar_type() == ScalarType::Int &&
+                      sorted_tok.scalar_type() == ScalarType::Int &&
+                      sorted_wts.scalar_type() == ScalarType::Float,
+                  "moe_count_sort_meta_sm120: bad output dtypes");
+
+  torch::stable::accelerator::DeviceGuard dg(topk_ids.get_device_index());
+  cudaStream_t stream = get_current_cuda_stream(topk_ids.get_device_index());
+  const int B = vllm::basalt_sm120::kMoeSortBlocks;
+  const int chunk_size = (S + B - 1) / B;
+
+  if (S == 0) {
+    cudaMemsetAsync(block_hist.data_ptr(), 0,
+                    static_cast<size_t>(B) * E * sizeof(int32_t), stream);
+  } else if (topk_ids.scalar_type() == ScalarType::Int) {
+    vllm::basalt_sm120::moe_count_hist_sm120_kernel<int32_t>
+        <<<B, 256, 0, stream>>>(static_cast<int32_t*>(block_hist.data_ptr()),
+                                static_cast<const int32_t*>(topk_ids.data_ptr()),
+                                S, E, chunk_size);
+  } else if (topk_ids.scalar_type() == ScalarType::Long) {
+    vllm::basalt_sm120::moe_count_hist_sm120_kernel<int64_t>
+        <<<B, 256, 0, stream>>>(static_cast<int32_t*>(block_hist.data_ptr()),
+                                static_cast<const int64_t*>(topk_ids.data_ptr()),
+                                S, E, chunk_size);
+  } else {
+    STD_TORCH_CHECK(false, "moe_count_sort_meta_sm120: topk_ids must be i32/i64");
+  }
+
+  vllm::basalt_sm120::moe_count_prefix_meta_sm120_kernel<<<1, 512, 0, stream>>>(
+      static_cast<int32_t*>(block_hist.data_ptr()),
+      static_cast<int32_t*>(expert_offsets.data_ptr()),
+      static_cast<int32_t*>(sf_offsets.data_ptr()),
+      static_cast<int32_t*>(problem_sizes1.data_ptr()),
+      static_cast<int32_t*>(problem_sizes2.data_ptr()),
+      static_cast<int32_t*>(active_expert_ids.data_ptr()), E,
+      static_cast<int>(N), static_cast<int>(K));
+
+  if (S > 0) {
+    if (topk_ids.scalar_type() == ScalarType::Int) {
+      vllm::basalt_sm120::moe_count_scatter_sm120_kernel<int32_t>
+          <<<B, 256, 0, stream>>>(
+              static_cast<int32_t*>(sorted_e.data_ptr()),
+              static_cast<int32_t*>(sorted_tok.data_ptr()),
+              static_cast<float*>(sorted_wts.data_ptr()),
+              static_cast<const int32_t*>(block_hist.data_ptr()),
+              static_cast<const int32_t*>(topk_ids.data_ptr()),
+              static_cast<const float*>(topk_weights.data_ptr()), S, E, topk,
+              chunk_size);
+    } else {
+      vllm::basalt_sm120::moe_count_scatter_sm120_kernel<int64_t>
+          <<<B, 256, 0, stream>>>(
+              static_cast<int32_t*>(sorted_e.data_ptr()),
+              static_cast<int32_t*>(sorted_tok.data_ptr()),
+              static_cast<float*>(sorted_wts.data_ptr()),
+              static_cast<const int32_t*>(block_hist.data_ptr()),
+              static_cast<const int64_t*>(topk_ids.data_ptr()),
+              static_cast<const float*>(topk_weights.data_ptr()), S, E, topk,
+              chunk_size);
+    }
+  }
+  STD_TORCH_CHECK(cudaGetLastError() == cudaSuccess,
+                  "moe_count_sort_meta_sm120 launch failed");
+}
+
+void gdp_conv1d_prep_prefill_sm120(
+    torch::stable::Tensor& q_norm, torch::stable::Tensor& k_exp,
+    torch::stable::Tensor& v_exp, torch::stable::Tensor& g_exp,
+    torch::stable::Tensor& beta_exp, torch::stable::Tensor& conv_state,
+    torch::stable::Tensor const& mixed_qkv,
+    torch::stable::Tensor const& conv_weight,
+    torch::stable::Tensor const& decay,
+    torch::stable::Tensor const& beta_logits,
+    torch::stable::Tensor const& a_log, torch::stable::Tensor const& dt_bias,
+    torch::stable::Tensor const& query_start_loc,
+    torch::stable::Tensor const& state_indices,
+    torch::stable::Tensor const& has_initial_state, double lower_bound,
+    bool has_lower_bound, int64_t num_k_heads, int64_t num_v_heads,
+    int64_t head_k_dim, int64_t head_v_dim, int64_t num_householder,
+    int64_t null_block_id) {
+  using torch::headeronly::ScalarType;
+  const int T = static_cast<int>(mixed_qkv.size(0));
+  if (T == 0) return;
+  const int H = static_cast<int>(num_v_heads);
+  const int Hh = static_cast<int>(num_householder);
+  const int num_seqs = static_cast<int>(query_start_loc.size(0)) - 1;
+  STD_TORCH_CHECK(
+      num_k_heads == num_v_heads && head_k_dim == 128 && head_v_dim == 64 &&
+          Hh >= 1 && conv_weight.size(1) == 4 && mixed_qkv.stride(1) == 1 &&
+          mixed_qkv.scalar_type() == ScalarType::BFloat16 &&
+          conv_weight.scalar_type() == ScalarType::BFloat16 &&
+          conv_state.scalar_type() == ScalarType::BFloat16 &&
+          decay.scalar_type() == ScalarType::BFloat16 &&
+          beta_logits.scalar_type() == ScalarType::BFloat16 &&
+          q_norm.is_contiguous() && k_exp.is_contiguous() &&
+          v_exp.is_contiguous() && g_exp.is_contiguous() &&
+          beta_exp.is_contiguous() && a_log.is_contiguous() &&
+          dt_bias.is_contiguous() && query_start_loc.is_contiguous() &&
+          state_indices.is_contiguous() && has_initial_state.is_contiguous(),
+      "gdp_conv1d_prep_prefill_sm120: unsupported shapes/dtypes/strides");
+  STD_TORCH_CHECK(
+      a_log.scalar_type() == ScalarType::Float &&
+          dt_bias.scalar_type() == ScalarType::Float &&
+          g_exp.scalar_type() == ScalarType::Float &&
+          beta_exp.scalar_type() == ScalarType::Float &&
+          query_start_loc.scalar_type() == ScalarType::Int &&
+          state_indices.scalar_type() == ScalarType::Int &&
+          has_initial_state.scalar_type() == ScalarType::Bool,
+      "gdp_conv1d_prep_prefill_sm120: bad gate/meta dtypes");
+  STD_TORCH_CHECK(
+      (reinterpret_cast<uintptr_t>(mixed_qkv.data_ptr()) & 7) == 0 &&
+          (mixed_qkv.stride(0) & 3) == 0 &&
+          (reinterpret_cast<uintptr_t>(q_norm.data_ptr()) & 7) == 0 &&
+          (reinterpret_cast<uintptr_t>(k_exp.data_ptr()) & 7) == 0 &&
+          (reinterpret_cast<uintptr_t>(v_exp.data_ptr()) & 3) == 0,
+      "gdp_conv1d_prep_prefill_sm120: misaligned buffers");
+
+  torch::stable::accelerator::DeviceGuard dg(mixed_qkv.get_device_index());
+  cudaStream_t stream = get_current_cuda_stream(mixed_qkv.get_device_index());
+
+  const int total_groups = H + 2 * H * Hh;
+  dim3 grid_qkv((T + 31) >> 5, (total_groups + 3) >> 2);
+  vllm::basalt_sm120::gdp_conv1d_qkv_prep_sm120_kernel<<<grid_qkv, 128, 0,
+                                                         stream>>>(
+      static_cast<__nv_bfloat16*>(q_norm.data_ptr()),
+      static_cast<__nv_bfloat16*>(k_exp.data_ptr()),
+      static_cast<__nv_bfloat16*>(v_exp.data_ptr()),
+      static_cast<const __nv_bfloat16*>(conv_state.data_ptr()),
+      static_cast<const __nv_bfloat16*>(mixed_qkv.data_ptr()),
+      static_cast<const __nv_bfloat16*>(conv_weight.data_ptr()),
+      static_cast<const int32_t*>(query_start_loc.data_ptr()),
+      static_cast<const int32_t*>(state_indices.data_ptr()),
+      static_cast<const bool*>(has_initial_state.data_ptr()),
+      mixed_qkv.stride(0), conv_weight.stride(0), conv_weight.stride(1),
+      conv_state.stride(0), conv_state.stride(1), conv_state.stride(2), T,
+      num_seqs, H, Hh, static_cast<int>(null_block_id));
+
+  const int DIM = static_cast<int>(mixed_qkv.size(1));
+  if (num_seqs > 0) {
+    dim3 grid_cs((DIM + 255) >> 8, num_seqs);
+    vllm::basalt_sm120::gdp_conv1d_state_write_sm120_kernel<<<grid_cs, 256, 0,
+                                                              stream>>>(
+        static_cast<__nv_bfloat16*>(conv_state.data_ptr()),
+        static_cast<const __nv_bfloat16*>(mixed_qkv.data_ptr()),
+        static_cast<const int32_t*>(query_start_loc.data_ptr()),
+        static_cast<const int32_t*>(state_indices.data_ptr()),
+        static_cast<const bool*>(has_initial_state.data_ptr()),
+        mixed_qkv.stride(0), conv_state.stride(0), conv_state.stride(1),
+        conv_state.stride(2), DIM, num_seqs, static_cast<int>(null_block_id));
+  }
+
+  const int64_t total_gates = static_cast<int64_t>(T) * H;
+  vllm::basalt_sm120::gdp_gates_expand_sm120_kernel<<<
+      static_cast<int>((total_gates + 255) >> 8), 256, 0, stream>>>(
+      static_cast<float*>(g_exp.data_ptr()),
+      static_cast<float*>(beta_exp.data_ptr()),
+      static_cast<const __nv_bfloat16*>(decay.data_ptr()),
+      static_cast<const __nv_bfloat16*>(beta_logits.data_ptr()),
+      static_cast<const float*>(a_log.data_ptr()),
+      static_cast<const float*>(dt_bias.data_ptr()), decay.stride(0),
+      decay.stride(1), beta_logits.stride(0), beta_logits.stride(1),
+      beta_logits.stride(2), static_cast<float>(lower_bound), has_lower_bound,
+      T, H, Hh);
+  STD_TORCH_CHECK(cudaGetLastError() == cudaSuccess,
+                  "gdp_conv1d_prep_prefill_sm120 launch failed");
 }
 
 template <typename ActT, int TILE_M, bool IS_SPEC>

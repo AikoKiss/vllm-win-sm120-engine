@@ -253,6 +253,27 @@ STABLE_TORCH_LIBRARY_FRAGMENT(_C, ops) {
       "mxfp8_quantize_swizzled_sm120(Tensor! out_fp8, Tensor! out_sf_swizzled,"
       "                              Tensor x) -> ()");
   ops.def(
+      "clamped_relu2_mxfp8_quantize_swizzled_sm120("
+      "    Tensor! out_fp8, Tensor! out_sf_swizzled, Tensor x,"
+      "    float clamp_scale) -> ()");
+  ops.def(
+      "moe_count_sort_meta_sm120("
+      "    Tensor! sorted_e, Tensor! sorted_tok, Tensor! sorted_wts,"
+      "    Tensor! expert_offsets, Tensor! sf_offsets, Tensor! problem_sizes1,"
+      "    Tensor! problem_sizes2, Tensor! active_expert_ids, Tensor! block_hist,"
+      "    Tensor topk_ids, Tensor topk_weights,"
+      "    int num_experts, int N, int K) -> ()");
+  ops.def(
+      "gdp_conv1d_prep_prefill_sm120("
+      "    Tensor! q_norm, Tensor! k_exp, Tensor! v_exp, Tensor! g_exp,"
+      "    Tensor! beta_exp, Tensor! conv_state, Tensor mixed_qkv,"
+      "    Tensor conv_weight, Tensor decay, Tensor beta_logits,"
+      "    Tensor a_log, Tensor dt_bias, Tensor query_start_loc,"
+      "    Tensor state_indices, Tensor has_initial_state,"
+      "    float lower_bound, bool has_lower_bound,"
+      "    int num_k_heads, int num_v_heads, int head_k_dim, int head_v_dim,"
+      "    int num_householder, int null_block_id) -> ()");
+  ops.def(
       "mxfp8_w8a16_gemv_sm120(Tensor! out, Tensor x, Tensor w_fp8,"
       "                       Tensor w_sf_swizzled, Tensor? bias=None,"
       "                       float clamp_scale=0.0) -> ()");
