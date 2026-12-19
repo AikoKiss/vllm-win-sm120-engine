@@ -39,6 +39,8 @@ class ScreenedBF16LMHead:
         self._ws_lb: torch.Tensor | None = None
         self._ws_meta: torch.Tensor | None = None
         self._ws_cand: torch.Tensor | None = None
+        # Pre-allocate decode workspace so CUDA graph capture never mallocs.
+        self._ensure_ws(32, need_lb=False)
 
     def _ensure_ws(self, m: int, need_lb: bool = False) -> None:
         if m > self._ws_m:

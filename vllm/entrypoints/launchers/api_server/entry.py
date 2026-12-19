@@ -7,10 +7,19 @@ import os
 import signal
 import socket
 import tempfile
+import warnings
 from argparse import Namespace
 from collections.abc import AsyncIterator, MutableSequence
 from contextlib import asynccontextmanager
 from typing import Any
+
+# Silence noisy Pydantic v2 serializer warnings emitted on multi-turn tool
+# messages (avoids multi-hundred-MB log growth and per-request CPU stalls).
+warnings.filterwarnings(
+    "ignore",
+    category=UserWarning,
+    message=r".*Pydantic serializer warnings.*",
+)
 
 import vllm.envs as envs
 from vllm.engine.arg_utils import AsyncEngineArgs

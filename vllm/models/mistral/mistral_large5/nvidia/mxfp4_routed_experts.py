@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Load ML5 routed experts from BF16 or packed MXFP4; serve them as MXFP4 x MXFP8."""
 
+import os
 from typing import Any, cast
 
 import torch
@@ -443,6 +444,7 @@ class MistralHopperOnlineMxfp4MoEMethod(Mxfp4OnlineMoEMethod):
 
 
 _SM120_DECODE_WS: dict[tuple[torch.device, int, int, torch.dtype], torch.Tensor] = {}
+_SM120_META_WS: dict[torch.device, torch.Tensor] = {}
 _SM120_PREFILL_BUFS: dict[
     tuple[torch.device, int, int, torch.dtype], tuple[torch.Tensor, torch.Tensor]
 ] = {}
@@ -605,6 +607,14 @@ class MistralSm120Mxfp4MoEMethod(FusedMoEMethodBase):
             replace_parameter(layer, "w2_weight", w2_q.contiguous())
             replace_parameter(layer, "w2_weight_scale", w2_s.contiguous())
         cast("Any", layer)._already_called_process_weights_after_loading = True
+        # Pre-allocate decode & expert-grouping scratch so CUDA graph capture
+        # never triggers dynamic allocation on first replay.
+        dev = layer.w13_weight.device
+        if dev not in _SM120_META_WS:
+            # ((3 * 512 + 4) rounded to 4) + 32 * 4096 floats (~530 KB)
+            _SM120_META_WS[dev] = torch.empty(
+                (3 * 512 + 8) + 32 * 4096, dtype=torch.int32, device=dev
+            )
 
     def get_fused_moe_quant_config(
         self, layer: RoutedExperts
@@ -650,6 +660,22 @@ class MistralSm120Mxfp4MoEMethod(FusedMoEMethodBase):
                 ws = torch.empty(
                     (M * topk, N), dtype=x_contig.dtype, device=x_contig.device
                 )
+            meta_ws: torch.Tensor | None = None
+            if (
+                2 <= M <= 32
+                and M * topk <= 512
+                and K <= 4096
+                and os.getenv("VLLM_SM120_MOE_GROUPED", "1") != "0"
+            ):
+                meta_ws = _SM120_META_WS.get(x_contig.device)
+                needed = ((3 * M * topk + 4 + 3) & ~3) + M * K
+                if meta_ws is None or meta_ws.numel() < needed:
+                    meta_ws = torch.empty(
+                        max(needed, (3 * 512 + 8) + 32 * 4096),
+                        dtype=torch.int32,
+                        device=x_contig.device,
+                    )
+                    _SM120_META_WS[x_contig.device] = meta_ws
             torch.ops._C.mxfp4_w4a16_moe_clamped_relu2_sm120(
                 out,
                 ws,
@@ -661,6 +687,7 @@ class MistralSm120Mxfp4MoEMethod(FusedMoEMethodBase):
                 topk_w,
                 topk_i,
                 clamp_scale,
+                meta_ws,
             )
             return out
 

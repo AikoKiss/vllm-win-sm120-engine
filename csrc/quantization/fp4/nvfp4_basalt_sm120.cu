@@ -706,4 +706,9 @@ STABLE_TORCH_LIBRARY_IMPL(_C, CUDA, m) {
          TORCH_BOX(&mxfp8_quantize_swizzled_sm120));
   m.impl("mxfp8_w8a16_gemv_sm120", TORCH_BOX(&mxfp8_w8a16_gemv_sm120));
   m.impl("gdp_decode_sm120", TORCH_BOX(&gdp_decode_sm120));
+  m.impl("rmsnorm_gated_silu_sm120", TORCH_BOX(&rmsnorm_gated_silu_sm120));
+  m.impl("fp8_paged_mqa_logits_sm120",
+         TORCH_BOX(&fp8_paged_mqa_logits_sm120));
+  m.impl("sparse_mqa_fp8_decode_sm120",
+         TORCH_BOX(&sparse_mqa_fp8_decode_sm120));
 }

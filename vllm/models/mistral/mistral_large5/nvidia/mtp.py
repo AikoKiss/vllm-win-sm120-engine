@@ -399,6 +399,9 @@ class MistralLarge5MTP(nn.Module, SupportsMultiModalEmbeddings):
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
         return self.logits_processor(self.lm_head, hidden_states)
 
+    def get_top_tokens(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        return self.logits_processor.get_top_tokens(self.lm_head, hidden_states)
+
     def is_checkpoint_tensor_used(self, name: str) -> bool:
         return name.startswith("mtp_")
 

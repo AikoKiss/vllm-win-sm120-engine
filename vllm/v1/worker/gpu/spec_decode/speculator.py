@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import copy
+import os
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
 from dataclasses import replace
@@ -18,6 +19,7 @@ from vllm.distributed.eplb.eplb_state import EplbState
 from vllm.logger import init_logger
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.model_executor.models import supports_multimodal_embeddings
+from vllm.platforms import current_platform
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.watermarking import create_watermarker
 from vllm.v1.watermarking.gpu_sampler import GPUWatermarkSampler
@@ -293,6 +295,26 @@ class DraftModelSpeculator(BaseSpeculator):
 
         self.model = self.load_draft_model(target_model, target_attn_layer_names)
         self._validate_local_argmax_reduction()
+        self._use_screened_draft_argmax = False
+        if (
+            not self.use_draft_logits
+            and not self.use_acceptance_estimator
+            and hasattr(self.model, "get_top_tokens")
+            and hasattr(self.model, "lm_head")
+            and self.vllm_config.parallel_config.tensor_parallel_size == 1
+            and os.getenv("VLLM_WIN_MTP_SCREENED_LM_HEAD", "1") != "0"
+            and current_platform.is_cuda()
+            and current_platform.is_device_capability_family(120)
+        ):
+            from vllm.model_executor.layers.logits_processor import (
+                preinit_screened_bf16_head,
+            )
+
+            if preinit_screened_bf16_head(self.model.lm_head):
+                self._use_screened_draft_argmax = True
+                logger.info(
+                    "Enabled bit-exact screened BF16 LM head for greedy MTP drafting."
+                )
         if self.use_draft_logits:
             self._init_draft_logits(target_model)
 
@@ -591,7 +613,14 @@ class DraftModelSpeculator(BaseSpeculator):
         spec_step_idx: int = 0,
         num_steps: int = 1,
     ) -> torch.Tensor:
-        if draft_logits is None and self.use_local_argmax_reduction:
+        if draft_logits is None and (
+            self.use_local_argmax_reduction
+            or (
+                getattr(self, "_use_screened_draft_argmax", False)
+                and self.acceptance_estimator is None
+                and hidden_states.shape[0] <= 32
+            )
+        ):
             return self.get_draft_top_tokens(hidden_states, spec_step_idx)
 
         logits = self.compute_draft_logits(hidden_states, spec_step_idx)

@@ -103,6 +103,36 @@ class ClampedReLU2FeedForward(nn.Module):
     def forward(
         self, hidden_states: torch.Tensor | QuantizedActivation
     ) -> torch.Tensor:
+        if (
+            isinstance(hidden_states, torch.Tensor)
+            and hidden_states.is_cuda
+            and hidden_states.dtype in (torch.bfloat16, torch.float16)
+            and current_platform.is_device_capability_family(120)
+            and hasattr(torch.ops._C, "mxfp8_w8a16_gemv_sm120")
+            and hasattr(self.w1, "weight")
+            and hasattr(self.w1, "weight_scale")
+            and self.w1.weight.dtype == torch.float8_e4m3fn
+            and self.w1.weight_scale.dtype == torch.float8_e8m0fnu
+        ):
+            k_dim = self.w1.weight.shape[1]
+            x_2d = hidden_states.reshape(-1, k_dim)
+            m = x_2d.shape[0]
+            if 1 <= m <= 8 and k_dim % 32 == 0:
+                n_dim = self.w1.weight.shape[0]
+                out = torch.empty(
+                    (m, n_dim), dtype=x_2d.dtype, device=x_2d.device
+                )
+                torch.ops._C.mxfp8_w8a16_gemv_sm120(
+                    out,
+                    x_2d.contiguous(),
+                    self.w1.weight,
+                    self.w1.weight_scale.view(torch.uint8),
+                    self.w1.bias,
+                    float(self.clamp_scale),
+                )
+                x = out.reshape(*hidden_states.shape[:-1], n_dim)
+                x, _ = call_row_parallel(self.w2, x)
+                return x
         x, _ = self.w1(hidden_states)
         x = torch.ops.vllm.mistral_large5_clamped_relu2(x, self.clamp_scale)
         x, _ = call_row_parallel(self.w2, x)

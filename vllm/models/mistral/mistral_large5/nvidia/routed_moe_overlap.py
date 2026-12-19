@@ -424,7 +424,17 @@ class RoutedMoEOverlap:
         to the block."""
         experts_cls = getattr(runner._quant_method, "experts_cls", None)
         experts_name = getattr(experts_cls, "__name__", experts_cls)
-        policy = _policy_for(experts_cls, runner.moe_config)
+        if type(runner._quant_method).__name__ == "MistralSm120Mxfp4MoEMethod":
+            if os.getenv("VLLM_MISTRAL_ROUTED_MOE_OVERLAP", "1") == "0":
+                return None
+            experts_name = "MistralSm120Mxfp4MoEMethod"
+            policy: _OverlapPolicy | None = _OverlapPolicy(
+                side_all_reduce_max_tokens=0,
+                green_min_tokens=10**9,
+                clc_min_tokens=10**9,
+            )
+        else:
+            policy = _policy_for(experts_cls, runner.moe_config)
         if policy is None:
             if experts_cls not in _SUPPORTED_EXPERTS:
                 logger.info_once(
@@ -607,6 +617,9 @@ class RoutedMoEOverlap:
         """Checked at the first fork, once the kernel is built: the policy's
         experts are the ones that run."""
         quant_method = self.runner._quant_method
+        if type(quant_method).__name__ == "MistralSm120Mxfp4MoEMethod":
+            self.checked_experts = True
+            return
         kernel = quant_method.moe_kernel
         experts = None if kernel is None else kernel.fused_experts
         experts_cls = getattr(quant_method, "experts_cls", None)

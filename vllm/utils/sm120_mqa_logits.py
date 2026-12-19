@@ -10,6 +10,8 @@ Windows SM120 Blackwell). Uses hardware FP8 Tensor Cores via `tl.dot`.
 
 from __future__ import annotations
 
+import os
+
 import torch
 
 from vllm.triton_utils import tl, triton
@@ -286,6 +288,32 @@ def triton_fp8_paged_mqa_logits(
 
     has_indices = indices is not None
     idx_tensor = indices if indices is not None else cl
+
+    if (
+        num_heads == 4
+        and head_size == 128
+        and block_size == 64
+        and logits_dtype in (torch.float32, torch.bfloat16)
+        and q_fp8.stride(-1) == 1
+        and hasattr(torch.ops._C, "fp8_paged_mqa_logits_sm120")
+        and os.getenv("VLLM_SM120_CUDA_INDEXER", "0") == "1"
+    ):
+        torch.ops._C.fp8_paged_mqa_logits_sm120(
+            out_logits,
+            q_fp8.view(torch.uint8),
+            kv_3d.view(torch.uint8),
+            kv_scale,
+            weights,
+            cl,
+            block_tables,
+            indices if has_indices else None,
+            (block_size * head_size) // 4,
+            max_model_len,
+            N_SPLITS,
+            next_n,
+            ctx_per_row,
+        )
+        return out_logits
 
     _fp8_paged_mqa_logits_decode_kernel[(rows, N_SPLITS)](
         q_fp8,

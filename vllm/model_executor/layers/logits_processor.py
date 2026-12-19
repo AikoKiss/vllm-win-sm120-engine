@@ -106,16 +106,18 @@ def _has_fast_topk_sm120() -> bool:
 
 def _get_or_init_screened_bf16_head(
     lm_head: VocabParallelEmbedding,
+    *,
+    force: bool = False,
 ) -> object | None:
     """Lazily cache a bit-exact INT8-screened BF16 LM head when opted in
-    (`VLLM_WIN_SCREENED_LM_HEAD=1`; beneficial at M=1 small-H shapes)."""
-    if os.getenv("VLLM_WIN_SCREENED_LM_HEAD", "0") != "1":
-        return None
+    (`VLLM_WIN_SCREENED_LM_HEAD=1` or `force=True` for greedy MTP drafting)."""
     cached = getattr(lm_head, "_screened_bf16_head", False)
     if cached is not False:
         return cached
+    if not force and os.getenv("VLLM_WIN_SCREENED_LM_HEAD", "0") != "1":
+        return None
     if (
-        not hasattr(torch.ops._C, "bf16_screened_lm_head_topk")
+        not hasattr(torch.ops._C, "bf16_screened_lm_head_argmax")
         or not hasattr(lm_head, "weight")
         or not lm_head.weight.is_cuda
         or lm_head.weight.dtype != torch.bfloat16
@@ -141,6 +143,11 @@ def _get_or_init_screened_bf16_head(
         lm_head.weight.shape[1],
     )
     return head
+
+
+def preinit_screened_bf16_head(lm_head: VocabParallelEmbedding) -> bool:
+    """Eagerly build the INT8 shadow before KV sizing & CUDA graph capture."""
+    return _get_or_init_screened_bf16_head(lm_head, force=True) is not None
 
 
 def _topk(scores: torch.Tensor, k: int) -> tuple[torch.Tensor, torch.Tensor]:
@@ -350,7 +357,7 @@ class LogitsProcessor(PluggableLayer):
         if (
             embedding_bias is None
             and tp_size == 1
-            and self.head_dtype is None
+            and self.head_dtype in (None, torch.float32)
             and isinstance(
                 lm_head.quant_method,
                 (UnquantizedEmbeddingMethod, UnquantizedLinearMethod),
@@ -364,8 +371,8 @@ class LogitsProcessor(PluggableLayer):
         ):
             screened = _get_or_init_screened_bf16_head(lm_head)
             if screened is not None:
-                ids, _ = screened.exact_topk(hidden_states, 1)
-                return ids.squeeze(-1).view(*hidden_states.shape[:-1])
+                ids, _ = screened.greedy_argmax(hidden_states)
+                return ids.view(*hidden_states.shape[:-1])
 
         logits = self._apply_head(lm_head, hidden_states, embedding_bias)
         if self.soft_cap is not None:

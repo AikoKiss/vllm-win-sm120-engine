@@ -1594,7 +1594,26 @@ class MistralGDPAttention(GatedDeltaNetAttention):
         )
         # In the compiled graph: the norm's custom op still picks its launch
         # configuration from the batch size at run time.
-        output, _ = call_row_parallel(self.o_proj, self.o_norm(output, gate))
+        if (
+            output.is_cuda
+            and output.dtype in (torch.bfloat16, torch.float16)
+            and self.head_v_dim == 64
+            and output.shape[0] <= 32
+            and current_platform.is_device_capability_family(120)
+            and hasattr(torch.ops._C, "rmsnorm_gated_silu_sm120")
+        ):
+            normed_out = torch.empty_like(output)
+            torch.ops._C.rmsnorm_gated_silu_sm120(
+                normed_out,
+                output,
+                gate.contiguous(),
+                self.o_norm.weight,
+                float(self.o_norm.eps),
+                self.head_v_dim,
+            )
+            output, _ = call_row_parallel(self.o_proj, normed_out)
+        else:
+            output, _ = call_row_parallel(self.o_proj, self.o_norm(output, gate))
         return output
 
 

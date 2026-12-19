@@ -53,6 +53,11 @@ uv pip install --python .\.venv\Scripts\python.exe --reinstall --no-deps .\dist\
 |---|---|---|
 | `VLLM_WIN_NATIVE_SM120` | `1` (build) | Enable native SM120a CUTLASS & custom CUDA kernels on Windows. |
 | `VLLM_WIN_BASALT_NVFP4` | `1` | `0` falls back to stock W4A4 CUTLASS NVFP4 paths for A/B checks. |
+| `VLLM_WIN_MTP_SCREENED_LM_HEAD` | `1` | Bit-exact INT8-screened BF16 `greedy_argmax` for MTP drafting (`0` to disable). |
+| `VLLM_MISTRAL_ROUTED_MOE_OVERLAP` | `1` (SM120) | Overlap routed MXFP4 MoE on a side CUDA stream with mixer + shared expert. |
+| `VLLM_SM120_MOE_GROUPED` | `1` | Expert-deduplicated grouped MXFP4 MoE for `2 <= M <= 32` (`0` for ungrouped). |
+| `VLLM_SM120_CUDA_SPARSE_MQA` | `1` | Native SM120a CUDA `fp8_ds_mla` SparseMQA decode kernel (`0` for Triton). |
+| `VLLM_SM120_CUDA_INDEXER` | `0` | Optional scalar CUDA `H=4` indexer (Triton FP8 Tensor Core `tl.dot` is faster). |
 | `VLLM_PLE_IO_BACKEND` | — | `direct_gpu` (`dstorage_gpu` on WDDM, zero-copy `ioring_mt` on MCDM) or `auto`. |
 | `VLLM_PLE_DIRECT_SLAB_DIR(S)` | — | Slab dir or `;`-separated list for `striped` / `mirrored`. |
 | `VLLM_PLE_IO_THREADS_PER_DRIVE` | — | IoRing workers per NVMe drive (up to 8). |

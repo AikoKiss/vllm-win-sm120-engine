@@ -272,6 +272,9 @@ class SparseMQAMetadata(AttentionMetadata):
 class SparseMQAMetadataBuilder(AttentionMetadataBuilder[SparseMQAMetadata]):
     _cudagraph_support: ClassVar[AttentionCGSupport] = AttentionCGSupport.UNIFORM_BATCH
     supports_update_block_table = True
+    # Uniform draft decode steps only read persistent block_table, slot_mapping,
+    # and token_to_req buffers updated in place by the speculator (prefill=None).
+    supports_draft_decode_metadata_update: bool = True
 
     def __init__(
         self,
@@ -422,6 +425,9 @@ class SparseMQAMetadataBuilder(AttentionMetadataBuilder[SparseMQAMetadata]):
         return replace(
             metadata, block_table=blk_table, slot_mapping=slot_mapping, prefill=prefill
         )
+
+    def update_draft_decode_metadata(self, _metadata: SparseMQAMetadata) -> None:
+        pass
 
 
 class SparseMQAImpl(AttentionImpl[SparseMQAMetadata]):

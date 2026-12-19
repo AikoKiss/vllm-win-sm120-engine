@@ -207,7 +207,8 @@ STABLE_TORCH_LIBRARY_FRAGMENT(_C, ops) {
       "mxfp4_w4a16_moe_clamped_relu2_sm120("
       "    Tensor! out, Tensor! workspace_inter, Tensor a,"
       "    Tensor w1_fp4, Tensor w1_sf, Tensor w2_fp4, Tensor w2_sf,"
-      "    Tensor topk_weights_f32, Tensor topk_ids, float clamp_scale) -> ()");
+      "    Tensor topk_weights_f32, Tensor topk_ids, float clamp_scale,"
+      "    Tensor? meta_ws=None) -> ()");
   ops.def(
       "mxfp4_dequant_experts_sm120(Tensor! out, Tensor w_fp4, Tensor w_sf,"
       "                            Tensor expert_ids) -> ()");
@@ -216,7 +217,8 @@ STABLE_TORCH_LIBRARY_FRAGMENT(_C, ops) {
       "                              Tensor x) -> ()");
   ops.def(
       "mxfp8_w8a16_gemv_sm120(Tensor! out, Tensor x, Tensor w_fp8,"
-      "                       Tensor w_sf_swizzled, Tensor? bias=None) -> ()");
+      "                       Tensor w_sf_swizzled, Tensor? bias=None,"
+      "                       float clamp_scale=0.0) -> ()");
   ops.def(
       "gdp_decode_sm120(Tensor! out, Tensor q, Tensor k, Tensor v,"
       "                 Tensor decay, Tensor beta_logits, Tensor a_log,"
@@ -226,6 +228,23 @@ STABLE_TORCH_LIBRARY_FRAGMENT(_C, ops) {
       "                 float decay_lower_bound=0.0,"
       "                 bool has_lower_bound=False,"
       "                 int null_block_id=0) -> ()");
+  ops.def(
+      "rmsnorm_gated_silu_sm120(Tensor! out, Tensor x, Tensor gate,"
+      "                         Tensor weight, float eps,"
+      "                         int group_size) -> ()");
+  ops.def(
+      "fp8_paged_mqa_logits_sm120("
+      "    Tensor! out_logits, Tensor q_fp8_u8, Tensor kv_val_u8,"
+      "    Tensor kv_scale_f32, Tensor weights, Tensor ctx_lens,"
+      "    Tensor block_tables, Tensor? indices=None,"
+      "    int scale_region_off=0, int max_model_len=0,"
+      "    int n_splits=1, int next_n=1, bool ctx_per_row=True) -> ()");
+  ops.def(
+      "sparse_mqa_fp8_decode_sm120("
+      "    Tensor! out, Tensor! lse, Tensor! partial_out,"
+      "    Tensor! partial_lse, Tensor q, Tensor kv_u8, Tensor indices,"
+      "    Tensor? topk_length=None, float sm_scale=1.0,"
+      "    int n_splits=16) -> ()");
   ops.def(
       "bf16_lm_head_prepare_screen(Tensor w_bf16, Tensor! w_q8,"
       "                            Tensor! w_scale, Tensor! w_res_norm) -> ()");

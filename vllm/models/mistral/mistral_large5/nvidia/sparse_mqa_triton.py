@@ -16,14 +16,18 @@ decode parallelism, and natural-log LSE output with `+inf` on empty rows
 """
 
 import functools
+import os
 
 import torch
 
 from vllm.models.mistral.mistral_large5.nvidia.sparse_mqa_fp8_cache import (
     FP8_ROW_BYTES,
 )
+from vllm.platforms import current_platform
 from vllm.triton_utils import LOG2E, LOGE2, tl, triton
 from vllm.utils.platform_utils import num_compute_units
+
+_SM120_SPARSE_MQA_WS: dict[tuple[torch.device, int, int, int], tuple[torch.Tensor, torch.Tensor]] = {}
 
 _HEAD_DIM = 256
 _GROUP_SIZE = 128
@@ -1019,7 +1023,59 @@ def triton_sparse_mqa_fp8_fwd(
     out: torch.Tensor | None = None,
     num_splits: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Triton FP8 (`fp8_ds_mla`) sparse MQA attention (528-byte rows)."""
+    """Triton / SM120a CUDA FP8 (`fp8_ds_mla`) sparse MQA attention (528-byte rows)."""
+    if (
+        attn_sink is None
+        and q.is_cuda
+        and q.dtype in (torch.bfloat16, torch.float16)
+        and q.ndim == 3
+        and 1 <= q.shape[0] <= 32
+        and q.shape[2] == _HEAD_DIM
+        and q.stride(2) == 1
+        and kv.ndim == 3
+        and kv.shape[1] == 1
+        and kv.shape[2] == FP8_ROW_BYTES
+        and kv.dtype == torch.uint8
+        and kv.stride(2) == 1
+        and indices.ndim == 3
+        and indices.shape[1] == 1
+        and indices.dtype == torch.int32
+        and indices.stride(2) == 1
+        and current_platform.is_device_capability_family(120)
+        and hasattr(torch.ops._C, "sparse_mqa_fp8_decode_sm120")
+        and os.getenv("VLLM_SM120_CUDA_SPARSE_MQA", "1") != "0"
+    ):
+        s_q, h_q, _ = q.shape
+        if out is None:
+            out = torch.empty((s_q, h_q, _HEAD_DIM), dtype=q.dtype, device=q.device)
+        lse = torch.empty((s_q, h_q), dtype=torch.float32, device=q.device)
+        max_logits = torch.empty((s_q, h_q), dtype=torch.float32, device=q.device)
+        n_splits = num_splits if num_splits is not None else (32 if s_q <= 4 else 16)
+        ws_key = (q.device, h_q, n_splits, _HEAD_DIM)
+        ws = _SM120_SPARSE_MQA_WS.get(ws_key)
+        if ws is None:
+            ws = (
+                torch.empty(
+                    (32, h_q, n_splits, _HEAD_DIM), dtype=torch.float32, device=q.device
+                ),
+                torch.empty((32, h_q, n_splits), dtype=torch.float32, device=q.device),
+            )
+            _SM120_SPARSE_MQA_WS[ws_key] = ws
+        partial_out = ws[0][:s_q]
+        partial_lse = ws[1][:s_q]
+        torch.ops._C.sparse_mqa_fp8_decode_sm120(
+            out,
+            lse,
+            partial_out,
+            partial_lse,
+            q,
+            kv.squeeze(1),
+            indices.squeeze(1),
+            topk_length,
+            float(sm_scale),
+            int(n_splits),
+        )
+        return out, max_logits, lse
     return _run_sparse_mqa(
         q,
         kv,
