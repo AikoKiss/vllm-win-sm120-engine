@@ -26,6 +26,7 @@ partial outputs (see `SparseMQAImpl._forward_dcp`).
 """
 
 import functools
+import os
 from dataclasses import dataclass, field, replace
 from typing import Any, ClassVar, cast
 
@@ -104,6 +105,12 @@ _HOPPER_ROWS_PER_64HEAD_TILE = 560
 
 
 def _rows_per_prefill_query(num_heads: int) -> int:
+    if (
+        current_platform.is_cuda()
+        and current_platform.is_device_capability_family(120)
+        and os.getenv("VLLM_SM120_DIRECT_FP8_SPARSE_MQA", "1") != "0"
+    ):
+        return 0
     if current_platform.is_cuda() and current_platform.is_device_capability_family(100):
         return _ROWS_PER_PREFILL_QUERY
     if num_heads <= 32:

@@ -1252,6 +1252,7 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
       "csrc/quantization/fp4/nvfp4_experts_quant.cu"
       "csrc/quantization/fp4/nvfp4_scaled_mm_sm120_kernels.cu"
       "csrc/quantization/fp4/nvfp4_blockwise_moe_kernel.cu"
+      "csrc/quantization/fp4/mxfp8_mxfp4_group_moe_sm120.cu"
       "csrc/quantization/fp4/nvfp4_basalt_sm120.cu"
       "csrc/quantization/bf16_screened_lm_head.cu"
       "csrc/qwen4_exp/hc_up_gate_mix_sm120.cu"

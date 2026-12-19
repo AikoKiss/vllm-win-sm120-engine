@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Latent shortcut MoE with clamped squared-ReLU activation for Mistral Large 5."""
 
+import os
 from collections.abc import Callable
 from functools import partial
 from typing import Literal, assert_never
@@ -31,7 +32,8 @@ from vllm.model_executor.layers.fused_moe.unquantized_fused_moe_method import (
 )
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.layernorm import RMSNorm
-from vllm.model_executor.layers.linear import ReplicatedLinear
+from vllm.lora.layers import BaseLayerWithLoRA
+from vllm.model_executor.layers.linear import ReplicatedLinear, UnquantizedLinearMethod
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp8Dynamic
 from vllm.models.mistral.mistral_large5.nvidia.mlp import ClampedReLU2FeedForward
@@ -43,6 +45,47 @@ from vllm.triton_utils import tl, triton
 RouterBiasSpace = Literal["logit", "score"]
 
 _INT64_MIN = tl.constexpr(-(2**63))
+
+
+def _maybe_sm120_bf16_gemv(
+    linear: nn.Module,
+    x: torch.Tensor | QuantizedActivation,
+    max_m: int,
+    *,
+    out_fp32: bool = False,
+) -> torch.Tensor | None:
+    if (
+        os.getenv("VLLM_SM120_BF16_GEMV", "1") == "0"
+        or not isinstance(x, torch.Tensor)
+        or not x.is_cuda
+        or x.ndim != 2
+        or not (1 <= x.shape[0] <= max_m)
+        or x.dtype != torch.bfloat16
+        or x.shape[1] % 8 != 0
+        or not current_platform.is_device_capability_family(120)
+        or not hasattr(torch.ops._C, "bf16_w16a16_gemv_sm120")
+        or isinstance(linear, BaseLayerWithLoRA)
+        or getattr(linear, "bias", None) is not None
+        or not isinstance(getattr(linear, "quant_method", None), UnquantizedLinearMethod)
+    ):
+        return None
+    w = getattr(linear, "weight", None)
+    if (
+        not isinstance(w, torch.Tensor)
+        or w.dtype != torch.bfloat16
+        or not w.is_contiguous()
+        or w.ndim != 2
+        or w.shape[1] != x.shape[1]
+    ):
+        return None
+    x_c = x.contiguous()
+    out = torch.empty(
+        (x_c.shape[0], w.shape[0]),
+        dtype=torch.float32 if out_fp32 else torch.bfloat16,
+        device=x_c.device,
+    )
+    torch.ops._C.bf16_w16a16_gemv_sm120(out, x_c, w, out_fp32)
+    return out
 
 
 @triton.jit(do_not_specialize=["logits_stride", "routed_scale"])
@@ -383,20 +426,27 @@ class MistralLatentMoE(nn.Module):
         quantized: tuple[torch.Tensor, torch.Tensor] | None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Compute `(routed_input, router_logits)` from the normed shortcut."""
-        router_logits, _ = self.gate(shortcut)
-        down_in: torch.Tensor | QuantizedActivation
+        router_logits = _maybe_sm120_bf16_gemv(
+            self.gate, shortcut, 16, out_fp32=True
+        )
+        if router_logits is None:
+            router_logits, _ = self.gate(shortcut)
         if quantized is not None:
             data, scale = quantized
-            down_in = QuantizedActivation(
+            down_in: torch.Tensor | QuantizedActivation = QuantizedActivation(
                 data=data,
                 scale=scale,
                 orig_dtype=shortcut.dtype,
                 orig_shape=shortcut.shape,
                 quant_key=kMxfp8Dynamic,
             )
+            routed_input, _ = self.routed_expert_down_proj(down_in)
         else:
-            down_in = shortcut
-        routed_input, _ = self.routed_expert_down_proj(down_in)
+            routed_input = _maybe_sm120_bf16_gemv(
+                self.routed_expert_down_proj, shortcut, 16, out_fp32=False
+            )
+            if routed_input is None:
+                routed_input, _ = self.routed_expert_down_proj(shortcut)
         return routed_input, router_logits
 
     def sp_routed_prologue(
@@ -422,6 +472,11 @@ class MistralLatentMoE(nn.Module):
         if not reduced:
             routed_output = tensor_model_parallel_all_reduce(routed_output)
         routed_output = self.routed_expert_norm(routed_output)
+        up_out = _maybe_sm120_bf16_gemv(
+            self.routed_expert_up_proj, routed_output, 4, out_fp32=False
+        )
+        if up_out is not None:
+            return up_out
         routed_output, _ = self.routed_expert_up_proj(routed_output)
         return routed_output
 
@@ -439,12 +494,23 @@ class MistralLatentMoE(nn.Module):
             routed_input, _ = self.routed_expert_down_proj(down_proj_input)
             routed_input = gather_routed(routed_input)
         else:
-            router_logits, _ = self.gate(router_input)
-            routed_input, _ = self.routed_expert_down_proj(down_proj_input)
+            rl = _maybe_sm120_bf16_gemv(self.gate, router_input, 16, out_fp32=True)
+            router_logits = rl if rl is not None else self.gate(router_input)[0]
+            ri = _maybe_sm120_bf16_gemv(
+                self.routed_expert_down_proj, down_proj_input, 16, out_fp32=False
+            )
+            routed_input = (
+                ri if ri is not None else self.routed_expert_down_proj(down_proj_input)[0]
+            )
         routed_output = self.experts(routed_input, router_logits)
         if scatter is not None:
             routed_output = scatter(routed_output)
         routed_output = self.routed_expert_norm(routed_output)
-        routed_output, _ = self.routed_expert_up_proj(routed_output)
+        uo = _maybe_sm120_bf16_gemv(
+            self.routed_expert_up_proj, routed_output, 4, out_fp32=False
+        )
+        routed_output = (
+            uo if uo is not None else self.routed_expert_up_proj(routed_output)[0]
+        )
         shared_output = self.shared_experts(ffn_input)
         return routed_output, shared_output

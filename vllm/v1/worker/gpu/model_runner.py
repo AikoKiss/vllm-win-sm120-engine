@@ -18,6 +18,7 @@ instead of embedding feature-specific logic directly.
 
 import functools
 import gc
+import os
 import time
 from collections.abc import Iterable
 from contextlib import AbstractContextManager
@@ -132,6 +133,7 @@ from vllm.v1.worker.gpu.input_batch import (
     InputBuffers,
     combine_sampled_and_draft_tokens,
     expand_idx_mapping,
+    get_num_sampled_and_rejected,
     post_update,
     post_update_num_computed_tokens,
     prepare_pos_seq_lens,
@@ -1784,12 +1786,116 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         )
         return block_tables, slot_mappings
 
+    def _try_screened_greedy_sample(
+        self,
+        hidden_states: torch.Tensor,
+        input_batch: InputBatch,
+        grammar_output: GrammarOutput | None,
+    ) -> SamplerOutput | None:
+        if (
+            os.getenv("VLLM_WIN_GREEDY_SCREENED_VERIFY", "1") == "0"
+            or self.batch_sharder is not None
+            or grammar_output is not None
+            or input_batch.num_reqs == 0
+            or self.sampler is None
+            or self.sampler.compute_nans
+            or self.sampler.return_sampling_mask
+            or self.sampler.trace_replay_state is not None
+            or hidden_states.dtype != torch.bfloat16
+        ):
+            return None
+        num_logits = int(input_batch.logits_indices.shape[0])
+        if not (1 <= num_logits <= 4):
+            return None
+        idx_mapping_np = input_batch.idx_mapping_np
+        if (
+            self.sampler.get_logprobs_dims(idx_mapping_np) is not None
+            or bool(np.any(self.sampler.needs_logits_processing[idx_mapping_np]))
+            or not bool(
+                np.all(self.sampler.sampling_states.temperature.np[idx_mapping_np] == 0.0)
+            )
+        ):
+            return None
+        is_spec = input_batch.num_draft_tokens > 0 and self.rejection_sampler is not None
+        if is_spec:
+            rs = self.rejection_sampler
+            assert rs is not None
+            if (
+                rs.watermark_key is not None
+                or rs.synthetic_conditional_rates is not None
+                or rs.use_block_verification
+                or rs.fly_window_size != 0
+            ):
+                return None
+
+        target = getattr(self.model, "language_model", self.model)
+        lm_head = getattr(target, "lm_head", None) or getattr(self.model, "lm_head", None)
+        lp = getattr(target, "logits_processor", None) or getattr(
+            self.model, "logits_processor", None
+        )
+        if (
+            lm_head is None
+            or lp is None
+            or getattr(lm_head, "bias", None) is not None
+            or getattr(lm_head, "weight", None) is None
+            or getattr(lp, "scale", 1.0) != 1.0
+            or getattr(lp, "soft_cap", None) is not None
+            or getattr(lp, "logits_as_input", False)
+        ):
+            return None
+
+        screened = getattr(lm_head, "_screened_bf16_head", None)
+        if screened is None and self.speculator is not None:
+            spec_model = getattr(self.speculator, "model", None)
+            spec_head = getattr(spec_model, "lm_head", None)
+            spec_screened = (
+                getattr(spec_head, "_screened_bf16_head", None)
+                if spec_head is not None
+                else None
+            )
+            if (
+                spec_screened is not None
+                and spec_head.weight.data_ptr() == lm_head.weight.data_ptr()
+                and spec_head.weight.shape == lm_head.weight.shape
+            ):
+                screened = spec_screened
+        if screened is None:
+            return None
+
+        sample_hidden_states = hidden_states[input_batch.logits_indices]
+        target_argmax, _ = screened.greedy_argmax(sample_hidden_states)
+        if is_spec:
+            assert self.rejection_sampler is not None
+            return self.rejection_sampler.verify_greedy_token_ids(
+                target_argmax, input_batch
+            )
+        num_sampled, num_rejected = get_num_sampled_and_rejected(
+            input_batch.seq_lens.new_ones(input_batch.num_reqs),
+            input_batch.seq_lens,
+            input_batch.cu_num_logits,
+            input_batch.idx_mapping,
+            self.sampler.req_states.prefill_len.gpu,
+        )
+        return SamplerOutput(
+            sampled_token_ids=target_argmax.view(-1, 1),
+            logprobs_tensors=None,
+            num_nans=None,
+            num_sampled=num_sampled,
+            num_rejected=num_rejected,
+            sampling_mask_tensors=None,
+        )
+
     def sample(
         self,
         hidden_states: torch.Tensor,
         input_batch: InputBatch,
         grammar_output: GrammarOutput | None,
     ) -> tuple[SamplerOutput, torch.Tensor, torch.Tensor]:
+        fast_out = self._try_screened_greedy_sample(
+            hidden_states, input_batch, grammar_output
+        )
+        if fast_out is not None:
+            return fast_out, fast_out.num_sampled, fast_out.num_rejected
         shard_metadata = None
         global_input_batch = input_batch
         if self.batch_sharder is not None:

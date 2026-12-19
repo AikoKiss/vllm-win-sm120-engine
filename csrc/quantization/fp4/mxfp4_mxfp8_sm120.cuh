@@ -136,14 +136,14 @@ __device__ __forceinline__ int64_t swizzled_sf1_byte_offset(int row,
 // ============================================================================
 // 1A. SM120a MXFP4 W4A16 Non-Gated MoE Decode (M == 1 Zero-Atomic Path)
 // ============================================================================
-template <typename ActT, typename IdT, bool USE_SMEM_A>
+template <typename ActT, typename IdT, bool USE_SMEM_A, bool SWIZZLED_SF>
 __global__ void __launch_bounds__(128)
     mxfp4_w4a16_moe_w1_clamped_relu2_kernel(
         ActT* __restrict__ inter, const ActT* __restrict__ a,
         const uint8_t* __restrict__ w1_fp4, const uint8_t* __restrict__ w1_sf,
         const IdT* __restrict__ topk_ids, int M, int N, int K, int E, int topk,
         int64_t w1_expert_bytes, int64_t w1_sf_expert_bytes,
-        float clamp_scale) {
+        int num_k_tiles, float clamp_scale) {
   constexpr int ROWS_PER_CTA = 16;  // 128 / 8
   const int tid = threadIdx.x;
   const int row_in_cta = tid >> 3;  // 0..15
@@ -182,14 +182,21 @@ __global__ void __launch_bounds__(128)
   const int w_k_bytes = K >> 1;
   const uint8_t* w_row = w1_fp4 + static_cast<int64_t>(e) * w1_expert_bytes +
                          static_cast<int64_t>(n) * w_k_bytes;
-  const uint8_t* sf_row = w1_sf + static_cast<int64_t>(e) * w1_sf_expert_bytes +
-                          static_cast<int64_t>(n) * num_k_blocks;
+  const uint8_t* sf_expert =
+      w1_sf + static_cast<int64_t>(e) * w1_sf_expert_bytes;
+  const uint8_t* sf_row = sf_expert + static_cast<int64_t>(n) * num_k_blocks;
 
   float acc = 0.0f;
   for (int blk = sublane; blk < num_k_blocks; blk += 8) {
     uint4 w_vec = vllm::pdl::ld_global_cs_u4(
         reinterpret_cast<const uint4*>(w_row + static_cast<int64_t>(blk) * 16));
-    uint8_t sf_byte = ld_global_cs_u8(sf_row + blk);
+    uint8_t sf_byte;
+    if constexpr (SWIZZLED_SF) {
+      sf_byte = ld_global_cs_u8(
+          sf_expert + swizzled_sf1_byte_offset(n, blk, num_k_tiles));
+    } else {
+      sf_byte = ld_global_cs_u8(sf_row + blk);
+    }
     float scale = ue8m0_to_f32(sf_byte);
 
     uint4 a0, a1, a2, a3;
@@ -223,14 +230,15 @@ __global__ void __launch_bounds__(128)
   }
 }
 
-template <typename ActT, typename IdT>
+template <typename ActT, typename IdT, bool SWIZZLED_SF>
 __global__ void __launch_bounds__(128)
     mxfp4_w4a16_moe_w2_reduce_kernel(
         ActT* __restrict__ out, const ActT* __restrict__ inter,
         const uint8_t* __restrict__ w2_fp4, const uint8_t* __restrict__ w2_sf,
         const IdT* __restrict__ topk_ids,
         const float* __restrict__ topk_weights_f32, int M, int N, int K, int E,
-        int topk, int64_t w2_expert_bytes, int64_t w2_sf_expert_bytes) {
+        int topk, int64_t w2_expert_bytes, int64_t w2_sf_expert_bytes,
+        int num_n_tiles) {
   const int tid = threadIdx.x;
   const int warp = tid >> 5;
   const int lane = tid & 31;
@@ -254,16 +262,23 @@ __global__ void __launch_bounds__(128)
     const float rw = topk_weights_f32[tok_slot];
     const uint8_t* w_row = w2_fp4 + static_cast<int64_t>(e) * w2_expert_bytes +
                            static_cast<int64_t>(k_out) * w_n_bytes;
-    const uint8_t* sf_row = w2_sf +
-                            static_cast<int64_t>(e) * w2_sf_expert_bytes +
-                            static_cast<int64_t>(k_out) * num_n_blocks;
+    const uint8_t* sf_expert =
+        w2_sf + static_cast<int64_t>(e) * w2_sf_expert_bytes;
+    const uint8_t* sf_row =
+        sf_expert + static_cast<int64_t>(k_out) * num_n_blocks;
     const ActT* inter_row = inter + static_cast<int64_t>(tok_slot) * N;
 
     float slot_acc = 0.0f;
     for (int blk = tid; blk < num_n_blocks; blk += 128) {
       uint4 w_vec = vllm::pdl::ld_global_cs_u4(
           reinterpret_cast<const uint4*>(w_row + static_cast<int64_t>(blk) * 16));
-      uint8_t sf_byte = ld_global_cs_u8(sf_row + blk);
+      uint8_t sf_byte;
+      if constexpr (SWIZZLED_SF) {
+        sf_byte = ld_global_cs_u8(
+            sf_expert + swizzled_sf1_byte_offset(k_out, blk, num_n_tiles));
+      } else {
+        sf_byte = ld_global_cs_u8(sf_row + blk);
+      }
       float scale = ue8m0_to_f32(sf_byte);
 
       const uint4* x_ptr = reinterpret_cast<const uint4*>(
@@ -371,14 +386,14 @@ __global__ void __launch_bounds__(128)
 
 // Grouped W1 + Clamped ReLU2: loads each unique expert's W1 ONCE for up to 4
 // tokens per micro-batch (single pass for M <= 4!).
-template <typename ActT>
+template <typename ActT, bool SWIZZLED_SF>
 __global__ void __launch_bounds__(128)
     mxfp4_w4a16_moe_w1_grouped_kernel(
         ActT* __restrict__ inter, const ActT* __restrict__ a,
         const uint8_t* __restrict__ w1_fp4, const uint8_t* __restrict__ w1_sf,
         const int32_t* __restrict__ meta_i32, int S, int N, int K, int topk,
         int64_t w1_expert_bytes, int64_t w1_sf_expert_bytes,
-        float clamp_scale) {
+        int num_k_tiles, float clamp_scale) {
   constexpr int ROWS_PER_CTA = 16;  // 128 / 8
   const int tid = threadIdx.x;
   const int row_in_cta = tid >> 3;
@@ -405,8 +420,9 @@ __global__ void __launch_bounds__(128)
 
   const uint8_t* w_row = w1_fp4 + static_cast<int64_t>(e) * w1_expert_bytes +
                          static_cast<int64_t>(n) * w_k_bytes;
-  const uint8_t* sf_row = w1_sf + static_cast<int64_t>(e) * w1_sf_expert_bytes +
-                          static_cast<int64_t>(n) * num_k_blocks;
+  const uint8_t* sf_expert =
+      w1_sf + static_cast<int64_t>(e) * w1_sf_expert_bytes;
+  const uint8_t* sf_row = sf_expert + static_cast<int64_t>(n) * num_k_blocks;
 
   extern __shared__ uint4 smem_a_grp[];  // 4 * k_u4 uint4s
 
@@ -448,7 +464,14 @@ __global__ void __launch_bounds__(128)
       for (int blk = sublane; blk < num_k_blocks; blk += 8) {
         uint4 w_vec = vllm::pdl::ld_global_cs_u4(reinterpret_cast<const uint4*>(
             w_row + static_cast<int64_t>(blk) * 16));
-        float scale = ue8m0_to_f32(ld_global_cs_u8(sf_row + blk));
+        uint8_t sf_byte;
+        if constexpr (SWIZZLED_SF) {
+          sf_byte = ld_global_cs_u8(
+              sf_expert + swizzled_sf1_byte_offset(n, blk, num_k_tiles));
+        } else {
+          sf_byte = ld_global_cs_u8(sf_row + blk);
+        }
+        float scale = ue8m0_to_f32(sf_byte);
         const uint32_t w_words[4] = {w_vec.x, w_vec.y, w_vec.z, w_vec.w};
         const int off = blk * 4;
 
@@ -553,14 +576,15 @@ __global__ void __launch_bounds__(128)
 
 // Grouped W2 + Weighted Atomic Reduce into out_f32[M, K]: loads each unique
 // expert's W2 ONCE across all tokens that hit it!
-template <typename ActT>
+template <typename ActT, bool SWIZZLED_SF>
 __global__ void __launch_bounds__(128)
     mxfp4_w4a16_moe_w2_grouped_kernel(
         float* __restrict__ out_f32, const ActT* __restrict__ inter,
         const uint8_t* __restrict__ w2_fp4, const uint8_t* __restrict__ w2_sf,
         const float* __restrict__ topk_weights_f32,
         const int32_t* __restrict__ meta_i32, int S, int N, int K, int topk,
-        int64_t w2_expert_bytes, int64_t w2_sf_expert_bytes) {
+        int64_t w2_expert_bytes, int64_t w2_sf_expert_bytes,
+        int num_n_tiles) {
   const int tid = threadIdx.x;
   const int warp = tid >> 5;
   const int lane = tid & 31;
@@ -586,9 +610,10 @@ __global__ void __launch_bounds__(128)
   const int w_n_bytes = N >> 1;
   const uint8_t* w_row = w2_fp4 + static_cast<int64_t>(e) * w2_expert_bytes +
                          static_cast<int64_t>(k_out) * w_n_bytes;
-  const uint8_t* sf_row = w2_sf +
-                          static_cast<int64_t>(e) * w2_sf_expert_bytes +
-                          static_cast<int64_t>(k_out) * num_n_blocks;
+  const uint8_t* sf_expert =
+      w2_sf + static_cast<int64_t>(e) * w2_sf_expert_bytes;
+  const uint8_t* sf_row =
+      sf_expert + static_cast<int64_t>(k_out) * num_n_blocks;
 
   __shared__ float warp_sums[4][4];
 
@@ -607,7 +632,14 @@ __global__ void __launch_bounds__(128)
     for (int blk = tid; blk < num_n_blocks; blk += 128) {
       uint4 w_vec = vllm::pdl::ld_global_cs_u4(reinterpret_cast<const uint4*>(
           w_row + static_cast<int64_t>(blk) * 16));
-      float scale = ue8m0_to_f32(ld_global_cs_u8(sf_row + blk));
+      uint8_t sf_byte;
+      if constexpr (SWIZZLED_SF) {
+        sf_byte = ld_global_cs_u8(
+            sf_expert + swizzled_sf1_byte_offset(k_out, blk, num_n_tiles));
+      } else {
+        sf_byte = ld_global_cs_u8(sf_row + blk);
+      }
+      float scale = ue8m0_to_f32(sf_byte);
       const uint32_t w_words[4] = {w_vec.x, w_vec.y, w_vec.z, w_vec.w};
       const int64_t n_off = static_cast<int64_t>(blk) * 32;
 
@@ -1307,6 +1339,146 @@ __global__ void __launch_bounds__(256)
   vllm::pdl::pdl_launch_dependents();
 }
 
+// 4-token-shared (MTP-3 next_n == 4) variant: loads each 64-token FP8 KV page
+// ONCE per CTA and scores all 4 tokens of sequence b simultaneously (4x less
+// KV cache traffic at long context!).
+template <typename OutT>
+__global__ void __launch_bounds__(256)
+    fp8_paged_mqa_logits_h4_d128_shared_n4_sm120_kernel(
+        OutT* __restrict__ logits_ptr,
+        const uint8_t* __restrict__ q_fp8_ptr,
+        const uint8_t* __restrict__ kv_val_ptr,
+        const float* __restrict__ kv_scale_ptr,
+        const float* __restrict__ weights_ptr,
+        const int32_t* __restrict__ ctx_lens_ptr,
+        const int32_t* __restrict__ block_tables_ptr,
+        int64_t stride_q_b, int64_t stride_q_n, int64_t stride_q_h,
+        int64_t stride_w_row, int64_t stride_kvblk_fp8,
+        int64_t stride_kvblk_f32, int64_t scale_region_off,
+        int64_t stride_bt_b, int64_t stride_logits_row, int max_blocks,
+        int max_model_len, int n_splits) {
+  const int b = blockIdx.x;
+  const int split = blockIdx.y;
+  const int tid = threadIdx.x;  // 0..255
+
+  vllm::pdl::pdl_wait();
+
+  const int ctx_len = ctx_lens_ptr[b];
+  int max_seq_len = ctx_len;
+  if (max_seq_len < 0) max_seq_len = 0;
+  if (max_seq_len > max_model_len) max_seq_len = max_model_len;
+  if (max_seq_len == 0) return;
+
+  __shared__ float smem_q[4][4][128];  // 8 KB: [n][h][d]
+  __shared__ float smem_w[4][4];       // 64 B: [n][h]
+  {
+    // 256 threads x 2 iterations = 512 uint32 loads = all 4*4*128 FP8 bytes!
+    for (int idx = tid; idx < 512; idx += 256) {
+      int n = idx >> 7;          // 0..3
+      int rem = idx & 127;
+      int h = rem >> 5;          // 0..3
+      int g = rem & 31;          // 0..31 (4 bytes each)
+      const uint8_t* q_src = q_fp8_ptr + b * stride_q_b + n * stride_q_n +
+                             h * stride_q_h + g * 4;
+      uint32_t q4 = *reinterpret_cast<const uint32_t*>(q_src);
+      float qf[4];
+      e4m3x4_to_f32(q4, qf);
+      smem_q[n][h][g * 4 + 0] = qf[0];
+      smem_q[n][h][g * 4 + 1] = qf[1];
+      smem_q[n][h][g * 4 + 2] = qf[2];
+      smem_q[n][h][g * 4 + 3] = qf[3];
+    }
+    if (tid < 16) {
+      int n = tid >> 2;
+      int h = tid & 3;
+      smem_w[n][h] = weights_ptr[(b * 4 + n) * stride_w_row + h];
+    }
+  }
+  __syncthreads();
+
+  const int tok_in_page = tid >> 2;  // 0..63
+  const int sub = tid & 3;           // 0..3 -> 32 dims at d0 = sub * 32
+  const int d0 = sub * 32;
+
+  const int32_t* bt_ptr =
+      block_tables_ptr + static_cast<int64_t>(b) * stride_bt_b;
+  const int sl0 = min(max(ctx_len - 3, 0), max_model_len);
+  const int sl1 = min(max(ctx_len - 2, 0), max_model_len);
+  const int sl2 = min(max(ctx_len - 1, 0), max_model_len);
+  const int sl3 = max_seq_len;
+
+  for (int kv_start = split * 64; kv_start < max_seq_len;
+       kv_start += n_splits * 64) {
+    const int logical_blk = kv_start >> 6;
+    if (logical_blk >= max_blocks) break;
+    const int64_t page = static_cast<int64_t>(bt_ptr[logical_blk]);
+    const int pos = kv_start + tok_in_page;
+    const bool valid = (pos < max_seq_len);
+
+    float acc[4][4] = {{0}};
+    if (valid) {
+      const uint8_t* k_src =
+          kv_val_ptr + page * stride_kvblk_fp8 + tok_in_page * 128 + d0;
+      const uint4* k_u4 = reinterpret_cast<const uint4*>(k_src);
+      uint4 k0 = vllm::pdl::ld_global_cs_u4(k_u4);
+      uint4 k1 = vllm::pdl::ld_global_cs_u4(k_u4 + 1);
+      const uint32_t kw[8] = {k0.x, k0.y, k0.z, k0.w, k1.x, k1.y, k1.z, k1.w};
+
+#pragma unroll
+      for (int g = 0; g < 8; ++g) {
+        float kf[4];
+        e4m3x4_to_f32(kw[g], kf);
+        const int col = d0 + g * 4;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+          const float kv = kf[i];
+#pragma unroll
+          for (int n = 0; n < 4; ++n) {
+            acc[n][0] = fmaf(kv, smem_q[n][0][col + i], acc[n][0]);
+            acc[n][1] = fmaf(kv, smem_q[n][1][col + i], acc[n][1]);
+            acc[n][2] = fmaf(kv, smem_q[n][2][col + i], acc[n][2]);
+            acc[n][3] = fmaf(kv, smem_q[n][3][col + i], acc[n][3]);
+          }
+        }
+      }
+    }
+
+#pragma unroll
+    for (int n = 0; n < 4; ++n) {
+#pragma unroll
+      for (int h = 0; h < 4; ++h) {
+        acc[n][h] += __shfl_xor_sync(0xFFFFFFFFu, acc[n][h], 2);
+        acc[n][h] += __shfl_xor_sync(0xFFFFFFFFu, acc[n][h], 1);
+      }
+    }
+
+    if (sub == 0 && valid) {
+      const float k_sc =
+          kv_scale_ptr[page * stride_kvblk_f32 + scale_region_off + tok_in_page];
+      const int sl[4] = {sl0, sl1, sl2, sl3};
+#pragma unroll
+      for (int n = 0; n < 4; ++n) {
+        if (pos < sl[n]) {
+          float s = (fmaxf(acc[n][0], 0.0f) * smem_w[n][0] +
+                     fmaxf(acc[n][1], 0.0f) * smem_w[n][1] +
+                     fmaxf(acc[n][2], 0.0f) * smem_w[n][2] +
+                     fmaxf(acc[n][3], 0.0f) * smem_w[n][3]) *
+                    k_sc;
+          OutT* out_row =
+              logits_ptr + static_cast<int64_t>(b * 4 + n) * stride_logits_row;
+          if constexpr (std::is_same_v<OutT, float>) {
+            out_row[pos] = s;
+          } else {
+            out_row[pos] = float_to_act<OutT>(s);
+          }
+        }
+      }
+    }
+  }
+
+  vllm::pdl::pdl_launch_dependents();
+}
+
 // ============================================================================
 // 7. Native SM120a CUDA fp8_ds_mla (528B/row, D=256) SparseMQA Decode Kernel
 //    1 CTA = up to 16 query heads (8 warps x 2 heads/warp) sharing each 528B
@@ -1549,14 +1721,444 @@ __global__ void __launch_bounds__(256)
   }
 }
 
+// ============================================================================
+// 8. SM120a Prefill MoE Support Kernels (Swizzle, Zero-Sync Meta, Fused
+//    Gather+Quant, Fused ClampedReLU2+Quant, Weighted Scatter-Add)
+// ============================================================================
+__global__ void __launch_bounds__(256)
+    mxfp4_swizzle_scales_sm120_kernel(uint8_t* __restrict__ out_sf,
+                                      const uint8_t* __restrict__ in_sf,
+                                      int64_t out_expert_bytes,
+                                      int64_t in_expert_bytes,
+                                      int64_t in_row_stride, int N, int K_blk,
+                                      int N_pad, int K_blk_pad,
+                                      int num_k_tiles) {
+  const int e = blockIdx.y;
+  const int64_t total = static_cast<int64_t>(N_pad) * K_blk_pad;
+  const uint8_t* src_e = in_sf + static_cast<int64_t>(e) * in_expert_bytes;
+  uint8_t* dst_e = out_sf + static_cast<int64_t>(e) * out_expert_bytes;
+  const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+  for (int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+       idx < total; idx += stride) {
+    const int row = static_cast<int>(idx / K_blk_pad);
+    const int blk = static_cast<int>(idx - static_cast<int64_t>(row) * K_blk_pad);
+    const uint8_t val = (row < N && blk < K_blk)
+                            ? src_e[static_cast<int64_t>(row) * in_row_stride + blk]
+                            : 0u;
+    dst_e[swizzled_sf1_byte_offset(row, blk, num_k_tiles)] = val;
+  }
+}
+
+__global__ void __launch_bounds__(512)
+    moe_build_grouped_meta_sm120_kernel(int32_t* __restrict__ expert_offsets,
+                                        int32_t* __restrict__ sf_offsets,
+                                        int32_t* __restrict__ problem_sizes,
+                                        int32_t* __restrict__ active_expert_ids,
+                                        const int32_t* __restrict__ sorted_e,
+                                        int S, int E, int N, int K) {
+  __shared__ int32_t s_counts[2048];
+  const int tid = threadIdx.x;
+  for (int e = tid; e < E; e += blockDim.x) {
+    s_counts[e] = 0;
+  }
+  __syncthreads();
+
+  for (int i = tid; i < S; i += blockDim.x) {
+    int e = sorted_e[i];
+    if (static_cast<uint32_t>(e) < static_cast<uint32_t>(E)) {
+      atomicAdd(&s_counts[e], 1);
+    }
+  }
+  __syncthreads();
+
+  if (tid == 0) {
+    int32_t tok_off = 0;
+    int32_t sf_off = 0;
+    for (int e = 0; e < E; ++e) {
+      int32_t c = s_counts[e];
+      expert_offsets[e] = tok_off;
+      sf_offsets[e] = sf_off;
+      problem_sizes[e * 3 + 0] = c;
+      problem_sizes[e * 3 + 1] = N;
+      problem_sizes[e * 3 + 2] = K;
+      active_expert_ids[e] = e;
+      tok_off += c;
+      sf_off += (c + 127) & ~127;
+    }
+  }
+}
+
+// Helper: quantize one warp (32 lanes) of float values to MXFP8 E4M3 + UE8M0
+__device__ __forceinline__ void quant32_warp_mxfp8(float val, uint8_t& out_q,
+                                                   uint8_t& out_e8m0) {
+  float amax = fabsf(val);
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+  }
+  uint32_t bits = __float_as_uint(amax * (1.0f / 448.0f));
+  uint32_t exponent = (bits >> 23) & 0xFFu;
+  uint32_t mantissa = bits & 0x7FFFFFu;
+  uint32_t round_up =
+      (mantissa != 0u) && ((exponent != 0u) || (mantissa > 0x400000u));
+  uint32_t e8m0 = min(exponent + round_up, 254u);
+  float inv_scale =
+      (e8m0 == 0u) ? 0.0f : __uint_as_float((254u - e8m0) << 23);
+  __nv_fp8_storage_t q_u8 =
+      __nv_cvt_float_to_fp8(val * inv_scale, __NV_SATFINITE, __NV_E4M3);
+  out_q = static_cast<uint8_t>(q_u8);
+  out_e8m0 = static_cast<uint8_t>(e8m0);
+}
+
+template <typename IdT, bool FUSE_CLAMPED_RELU2, bool GATHER_X>
+__global__ void __launch_bounds__(128)
+    mxfp8_moe_quant_swizzled_sm120_kernel(
+        uint8_t* __restrict__ out_fp8, uint8_t* __restrict__ out_sf,
+        const __nv_bfloat16* __restrict__ x,
+        const IdT* __restrict__ sorted_tok,
+        const int32_t* __restrict__ expert_offsets,
+        const int32_t* __restrict__ sf_offsets,
+        const int32_t* __restrict__ problem_sizes,
+        const int32_t* __restrict__ row_to_expert, int S, int K,
+        int num_k_blocks, int num_k_tiles, float clamp_scale) {
+  const int warp = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  const int blk = blockIdx.x * 4 + warp;
+  const int k_sf_padded = num_k_tiles * 4;
+  if (blk >= k_sf_padded) return;
+
+  for (int idx = blockIdx.y; idx < S; idx += gridDim.y) {
+    const int e = row_to_expert[idx];
+    const int e_off = expert_offsets[e];
+    const int m_e = problem_sizes[e * 3 + 0];
+    const int r = idx - e_off;
+    const int64_t sf_base =
+        static_cast<int64_t>(sf_offsets[e]) * static_cast<int64_t>(k_sf_padded);
+
+    if (blk >= num_k_blocks) {
+      if (lane == 0) {
+        out_sf[sf_base + swizzled_sf1_byte_offset(r, blk, num_k_tiles)] = 0u;
+        if (r == m_e - 1) {
+          const int r_pad = (m_e + 127) & ~127;
+          for (int pr = r + 1; pr < r_pad; ++pr) {
+            out_sf[sf_base + swizzled_sf1_byte_offset(pr, blk, num_k_tiles)] =
+                0u;
+          }
+        }
+      }
+      continue;
+    }
+
+    const int col = blk * 32 + lane;
+    const int64_t src_row =
+        GATHER_X ? static_cast<int64_t>(sorted_tok[idx])
+                 : static_cast<int64_t>(idx);
+    float val = act_to_float<__nv_bfloat16>(
+        x[src_row * static_cast<int64_t>(K) + col]);
+    if constexpr (FUSE_CLAMPED_RELU2) {
+      val = act_to_float<__nv_bfloat16>(
+          apply_clamped_relu2_act<__nv_bfloat16>(val, clamp_scale));
+    }
+
+    uint8_t q_u8, e8m0;
+    quant32_warp_mxfp8(val, q_u8, e8m0);
+    out_fp8[static_cast<int64_t>(idx) * static_cast<int64_t>(K) + col] = q_u8;
+
+    if (lane == 0) {
+      out_sf[sf_base + swizzled_sf1_byte_offset(r, blk, num_k_tiles)] = e8m0;
+      if (r == m_e - 1) {
+        const int r_pad = (m_e + 127) & ~127;
+        for (int pr = r + 1; pr < r_pad; ++pr) {
+          out_sf[sf_base + swizzled_sf1_byte_offset(pr, blk, num_k_tiles)] = 0u;
+        }
+      }
+    }
+  }
+}
+
+template <typename IdT>
+__global__ void __launch_bounds__(256)
+    moe_weighted_scatter_add_sm120_kernel(
+        float* __restrict__ out_f32, const __nv_bfloat16* __restrict__ y_bf16,
+        const IdT* __restrict__ sorted_tok,
+        const float* __restrict__ sorted_wts, int S, int K) {
+  const int col = blockIdx.y * blockDim.x + threadIdx.x;
+  if (col >= K) return;
+  for (int idx = blockIdx.x; idx < S; idx += gridDim.x) {
+    const float w = sorted_wts[idx];
+    if (w == 0.0f) continue;
+    const int64_t tok = static_cast<int64_t>(sorted_tok[idx]);
+    const float yv = act_to_float<__nv_bfloat16>(
+        y_bf16[static_cast<int64_t>(idx) * K + col]);
+    atomicAdd(&out_f32[tok * K + col], yv * w);
+  }
+}
+
+// ============================================================================
+// 9. SM120a Fused Gated DeltaProduct Decode Prep (width-4 causal conv1d
+//    update + decay/beta BF16 GEMV in ONE PDL-chained kernel!)
+// ============================================================================
+template <typename ActT, int TILE_M, bool IS_SPEC, bool USE_SMEM_X>
+__global__ void __launch_bounds__(128)
+    gdn_decode_prep_sm120_kernel(
+        ActT* __restrict__ mixed_qkv, ActT* __restrict__ conv_state,
+        const ActT* __restrict__ conv_weight,
+        const int32_t* __restrict__ state_indices,
+        const ActT* __restrict__ hidden_states,
+        const ActT* __restrict__ decay_beta_weight,
+        ActT* __restrict__ decay_beta_out,
+        const int32_t* __restrict__ query_start_loc,
+        const int32_t* __restrict__ num_accepted_tokens,
+        int64_t stride_qkv_tok, int64_t stride_cs_seq, int64_t stride_cs_dim,
+        int64_t stride_cs_tok, int64_t stride_cw_dim, int64_t stride_cw_w,
+        int64_t stride_h_tok, int64_t stride_dbw_row, int64_t stride_dbo_tok,
+        int num_seqs, int num_tokens, int num_conv_ctas, int conv_blocks,
+        int DIM, int K, int num_rows, int null_block_id) {
+  const int bid = blockIdx.x;
+  const int tid = threadIdx.x;
+
+  if (bid < num_conv_ctas) {
+    const int seq = bid / conv_blocks;
+    const int c_blk = bid - seq * conv_blocks;
+    const int c = c_blk * 128 + tid;
+    if (c >= DIM) {
+      vllm::pdl::pdl_launch_dependents();
+      return;
+    }
+
+    // Prefetch conv filter weights before pdl_wait (independent of wqkv_gate!)
+    const ActT* cw = conv_weight + static_cast<int64_t>(c) * stride_cw_dim;
+    const float w0 = act_to_float<ActT>(cw[0 * stride_cw_w]);
+    const float w1 = act_to_float<ActT>(cw[1 * stride_cw_w]);
+    const float w2 = act_to_float<ActT>(cw[2 * stride_cw_w]);
+    const float w3 = act_to_float<ActT>(cw[3 * stride_cw_w]);
+
+    vllm::pdl::pdl_wait();
+
+    const int64_t slot = static_cast<int64_t>(state_indices[seq]);
+    if (slot == static_cast<int64_t>(null_block_id)) {
+      vllm::pdl::pdl_launch_dependents();
+      return;
+    }
+
+    int64_t q_start, seqlen, offset;
+    if constexpr (IS_SPEC) {
+      q_start = static_cast<int64_t>(query_start_loc[seq]);
+      seqlen = static_cast<int64_t>(query_start_loc[seq + 1]) - q_start;
+      offset = static_cast<int64_t>(num_accepted_tokens[seq]) - 1;
+    } else {
+      q_start = static_cast<int64_t>(seq);
+      seqlen = 1;
+      offset = 0;
+    }
+    if (seqlen <= 0 || offset < 0) {
+      vllm::pdl::pdl_launch_dependents();
+      return;
+    }
+
+    ActT* cs_base = conv_state + slot * stride_cs_seq +
+                    static_cast<int64_t>(c) * stride_cs_dim;
+    ActT* cs_prior = cs_base + offset * stride_cs_tok;
+    ActT s0 = cs_prior[0];
+    ActT s1 = cs_prior[stride_cs_tok];
+    ActT s2 = cs_prior[2 * stride_cs_tok];
+    cs_base[0] = s1;
+    cs_base[stride_cs_tok] = s2;
+
+    for (int64_t t = 0; t < seqlen; ++t) {
+      ActT* xp = mixed_qkv + (q_start + t) * stride_qkv_tok + c;
+      ActT xv = *xp;
+      cs_base[(2 + t) * stride_cs_tok] = xv;
+      float acc = act_to_float<ActT>(s0) * w0;
+      acc = fmaf(act_to_float<ActT>(s1), w1, acc);
+      acc = fmaf(act_to_float<ActT>(s2), w2, acc);
+      acc = fmaf(act_to_float<ActT>(xv), w3, acc);
+      acc = acc / (1.0f + expf(-acc));
+      *xp = float_to_act<ActT>(acc);
+      s0 = s1;
+      s1 = s2;
+      s2 = xv;
+    }
+    vllm::pdl::pdl_launch_dependents();
+    return;
+  }
+
+  // Decay/beta BF16 GEMV CTAs: 4 warps/CTA = 4 output rows
+  const int gemv_bid = bid - num_conv_ctas;
+  const int n_ctas = (num_rows + 3) >> 2;
+  const int n_blk = gemv_bid % n_ctas;
+  const int m0 = (gemv_bid / n_ctas) * TILE_M;
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int row = n_blk * 4 + warp;
+
+  extern __shared__ uint4 smem_h[];
+  const int k_u4 = (K * static_cast<int>(sizeof(ActT))) >> 4;
+  if constexpr (USE_SMEM_X) {
+#pragma unroll
+    for (int m = 0; m < TILE_M; ++m) {
+      if (m0 + m < num_tokens) {
+        const uint4* src = reinterpret_cast<const uint4*>(
+            hidden_states + static_cast<int64_t>(m0 + m) * stride_h_tok);
+        uint4* dst = smem_h + m * k_u4;
+        for (int idx = tid; idx < k_u4; idx += 128) {
+          dst[idx] = src[idx];
+        }
+      }
+    }
+    __syncthreads();
+  }
+
+  if (row >= num_rows) {
+    vllm::pdl::pdl_launch_dependents();
+    return;
+  }
+
+  const uint4* w_u4 = reinterpret_cast<const uint4*>(
+      decay_beta_weight + static_cast<int64_t>(row) * stride_dbw_row);
+  float acc[TILE_M];
+#pragma unroll
+  for (int m = 0; m < TILE_M; ++m) acc[m] = 0.0f;
+
+  for (int i = lane; i < k_u4; i += 32) {
+    uint4 wv = vllm::pdl::ld_global_cs_u4(w_u4 + i);
+    float2 wf0 = act2_to_float2<ActT>(wv.x);
+    float2 wf1 = act2_to_float2<ActT>(wv.y);
+    float2 wf2 = act2_to_float2<ActT>(wv.z);
+    float2 wf3 = act2_to_float2<ActT>(wv.w);
+#pragma unroll
+    for (int m = 0; m < TILE_M; ++m) {
+      if (m0 + m < num_tokens) {
+        uint4 hv;
+        if constexpr (USE_SMEM_X) {
+          hv = smem_h[m * k_u4 + i];
+        } else {
+          const uint4* h_u4 = reinterpret_cast<const uint4*>(
+              hidden_states + static_cast<int64_t>(m0 + m) * stride_h_tok);
+          hv = h_u4[i];
+        }
+        float2 hf0 = act2_to_float2<ActT>(hv.x);
+        float2 hf1 = act2_to_float2<ActT>(hv.y);
+        float2 hf2 = act2_to_float2<ActT>(hv.z);
+        float2 hf3 = act2_to_float2<ActT>(hv.w);
+        acc[m] = fmaf(wf0.x, hf0.x, fmaf(wf0.y, hf0.y, acc[m]));
+        acc[m] = fmaf(wf1.x, hf1.x, fmaf(wf1.y, hf1.y, acc[m]));
+        acc[m] = fmaf(wf2.x, hf2.x, fmaf(wf2.y, hf2.y, acc[m]));
+        acc[m] = fmaf(wf3.x, hf3.x, fmaf(wf3.y, hf3.y, acc[m]));
+      }
+    }
+  }
+
+#pragma unroll
+  for (int m = 0; m < TILE_M; ++m) {
+    float s = warp_reduce_sum(acc[m]);
+    if (lane == 0 && (m0 + m < num_tokens)) {
+      decay_beta_out[static_cast<int64_t>(m0 + m) * stride_dbo_tok + row] =
+          float_to_act<ActT>(s);
+    }
+  }
+  vllm::pdl::pdl_launch_dependents();
+}
+
+// ============================================================================
+// 10. SM120a BF16 W16A16 Small-M Decode GEMV (SMEM-staged x, evict_first w,
+//     exact FP32 accumulation, optional FP32 output for router gate!)
+// ============================================================================
+template <int TILE_M, bool USE_SMEM_X, bool OUT_FP32>
+__global__ void __launch_bounds__(128)
+    bf16_w16a16_gemv_sm120_kernel(
+        void* __restrict__ out_ptr, const __nv_bfloat16* __restrict__ x,
+        const __nv_bfloat16* __restrict__ weight, int64_t stride_x,
+        int64_t stride_w, int64_t stride_o, int M, int N, int K) {
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int row = blockIdx.x * 4 + warp;
+  const int m0 = blockIdx.y * TILE_M;
+
+  extern __shared__ uint4 smem_bf16_x[];
+  const int k_u4 = K >> 3;  // K / 8 BF16 elements per uint4
+
+  vllm::pdl::pdl_wait();
+
+  if constexpr (USE_SMEM_X) {
+#pragma unroll
+    for (int m = 0; m < TILE_M; ++m) {
+      if (m0 + m < M) {
+        const uint4* src = reinterpret_cast<const uint4*>(
+            x + static_cast<int64_t>(m0 + m) * stride_x);
+        uint4* dst = smem_bf16_x + m * k_u4;
+        for (int idx = tid; idx < k_u4; idx += 128) {
+          dst[idx] = src[idx];
+        }
+      }
+    }
+    __syncthreads();
+  }
+
+  if (row >= N) {
+    vllm::pdl::pdl_launch_dependents();
+    return;
+  }
+
+  const uint4* w_u4 = reinterpret_cast<const uint4*>(
+      weight + static_cast<int64_t>(row) * stride_w);
+  float acc[TILE_M];
+#pragma unroll
+  for (int m = 0; m < TILE_M; ++m) acc[m] = 0.0f;
+
+  for (int i = lane; i < k_u4; i += 32) {
+    uint4 wv = vllm::pdl::ld_global_cs_u4(w_u4 + i);
+    float2 wf0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wv.x));
+    float2 wf1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wv.y));
+    float2 wf2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wv.z));
+    float2 wf3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wv.w));
+#pragma unroll
+    for (int m = 0; m < TILE_M; ++m) {
+      if (m0 + m < M) {
+        uint4 xv;
+        if constexpr (USE_SMEM_X) {
+          xv = smem_bf16_x[m * k_u4 + i];
+        } else {
+          const uint4* x_u4 = reinterpret_cast<const uint4*>(
+              x + static_cast<int64_t>(m0 + m) * stride_x);
+          xv = x_u4[i];
+        }
+        float2 xf0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xv.x));
+        float2 xf1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xv.y));
+        float2 xf2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xv.z));
+        float2 xf3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xv.w));
+        acc[m] = fmaf(wf0.x, xf0.x, fmaf(wf0.y, xf0.y, acc[m]));
+        acc[m] = fmaf(wf1.x, xf1.x, fmaf(wf1.y, xf1.y, acc[m]));
+        acc[m] = fmaf(wf2.x, xf2.x, fmaf(wf2.y, xf2.y, acc[m]));
+        acc[m] = fmaf(wf3.x, xf3.x, fmaf(wf3.y, xf3.y, acc[m]));
+      }
+    }
+  }
+
+#pragma unroll
+  for (int m = 0; m < TILE_M; ++m) {
+    float s = warp_reduce_sum(acc[m]);
+    if (lane == 0 && (m0 + m < M)) {
+      const int64_t o_idx = static_cast<int64_t>(m0 + m) * stride_o + row;
+      if constexpr (OUT_FP32) {
+        static_cast<float*>(out_ptr)[o_idx] = s;
+      } else {
+        static_cast<__nv_bfloat16*>(out_ptr)[o_idx] = __float2bfloat16(s);
+      }
+    }
+  }
+  vllm::pdl::pdl_launch_dependents();
+}
+
 }  // namespace vllm::basalt_sm120
 
 // ============================================================================
 // C++ Entry Points (torch::stable::Tensor)
 // ============================================================================
 
-template <typename ActT, typename IdT>
-static void launch_mxfp4_moe_clamped_relu2_impl(
+template <typename ActT, typename IdT, bool SWIZZLED_SF>
+static void launch_mxfp4_moe_clamped_relu2_swiz(
     torch::stable::Tensor& out, torch::stable::Tensor& workspace_inter,
     torch::stable::Tensor const& a, torch::stable::Tensor const& w1_fp4,
     torch::stable::Tensor const& w1_sf, torch::stable::Tensor const& w2_fp4,
@@ -1567,6 +2169,8 @@ static void launch_mxfp4_moe_clamped_relu2_impl(
     int64_t w2_sf_expert_bytes, float clamp_scale,
     std::optional<torch::stable::Tensor> const& meta_ws, cudaStream_t stream) {
   const int S = M * topk;
+  const int num_k_tiles = ((K >> 5) + 3) >> 2;
+  const int num_n_tiles = ((N >> 5) + 3) >> 2;
   if (M >= 2 && meta_ws.has_value() && S <= 512 && K <= 4096) {
     const int meta_header_ints = ((3 * S + 4) + 3) & ~3;
     const int64_t needed_ints =
@@ -1590,26 +2194,28 @@ static void launch_mxfp4_moe_clamped_relu2_impl(
     dim3 grid1((N + 15) / 16, S);
     size_t smem_bytes = static_cast<size_t>(4 * K) * sizeof(ActT);
     cudaError_t err1 = vllm::pdl::launch_pdl(
-        vllm::basalt_sm120::mxfp4_w4a16_moe_w1_grouped_kernel<ActT>, grid1,
-        dim3(128), smem_bytes, stream,
+        vllm::basalt_sm120::mxfp4_w4a16_moe_w1_grouped_kernel<ActT,
+                                                              SWIZZLED_SF>,
+        grid1, dim3(128), smem_bytes, stream,
         static_cast<ActT*>(workspace_inter.data_ptr()),
         static_cast<const ActT*>(a.data_ptr()),
         static_cast<const uint8_t*>(w1_fp4.data_ptr()),
         static_cast<const uint8_t*>(w1_sf.data_ptr()), meta_i32, S, N, K, topk,
-        w1_expert_bytes, w1_sf_expert_bytes, clamp_scale);
+        w1_expert_bytes, w1_sf_expert_bytes, num_k_tiles, clamp_scale);
     STD_TORCH_CHECK(err1 == cudaSuccess,
                     "mxfp4_w4a16_moe_w1_grouped launch failed: ",
                     cudaGetErrorString(err1));
 
     dim3 grid2(K, S);
     cudaError_t err2 = vllm::pdl::launch_pdl(
-        vllm::basalt_sm120::mxfp4_w4a16_moe_w2_grouped_kernel<ActT>, grid2,
-        dim3(128), 0, stream, out_f32,
+        vllm::basalt_sm120::mxfp4_w4a16_moe_w2_grouped_kernel<ActT,
+                                                              SWIZZLED_SF>,
+        grid2, dim3(128), 0, stream, out_f32,
         static_cast<const ActT*>(workspace_inter.data_ptr()),
         static_cast<const uint8_t*>(w2_fp4.data_ptr()),
         static_cast<const uint8_t*>(w2_sf.data_ptr()),
         static_cast<const float*>(topk_weights_f32.data_ptr()), meta_i32, S, N,
-        K, topk, w2_expert_bytes, w2_sf_expert_bytes);
+        K, topk, w2_expert_bytes, w2_sf_expert_bytes, num_n_tiles);
     STD_TORCH_CHECK(err2 == cudaSuccess,
                     "mxfp4_w4a16_moe_w2_grouped launch failed: ",
                     cudaGetErrorString(err2));
@@ -1630,26 +2236,26 @@ static void launch_mxfp4_moe_clamped_relu2_impl(
   if (K <= 4096) {
     size_t smem_bytes = static_cast<size_t>(K) * sizeof(ActT);
     err1 = vllm::pdl::launch_pdl(
-        vllm::basalt_sm120::mxfp4_w4a16_moe_w1_clamped_relu2_kernel<ActT, IdT,
-                                                                    true>,
+        vllm::basalt_sm120::mxfp4_w4a16_moe_w1_clamped_relu2_kernel<
+            ActT, IdT, true, SWIZZLED_SF>,
         grid1, block1, smem_bytes, stream,
         static_cast<ActT*>(workspace_inter.data_ptr()),
         static_cast<const ActT*>(a.data_ptr()),
         static_cast<const uint8_t*>(w1_fp4.data_ptr()),
         static_cast<const uint8_t*>(w1_sf.data_ptr()),
         static_cast<const IdT*>(topk_ids.data_ptr()), M, N, K, E, topk,
-        w1_expert_bytes, w1_sf_expert_bytes, clamp_scale);
+        w1_expert_bytes, w1_sf_expert_bytes, num_k_tiles, clamp_scale);
   } else {
     err1 = vllm::pdl::launch_pdl(
-        vllm::basalt_sm120::mxfp4_w4a16_moe_w1_clamped_relu2_kernel<ActT, IdT,
-                                                                    false>,
+        vllm::basalt_sm120::mxfp4_w4a16_moe_w1_clamped_relu2_kernel<
+            ActT, IdT, false, SWIZZLED_SF>,
         grid1, block1, 0, stream,
         static_cast<ActT*>(workspace_inter.data_ptr()),
         static_cast<const ActT*>(a.data_ptr()),
         static_cast<const uint8_t*>(w1_fp4.data_ptr()),
         static_cast<const uint8_t*>(w1_sf.data_ptr()),
         static_cast<const IdT*>(topk_ids.data_ptr()), M, N, K, E, topk,
-        w1_expert_bytes, w1_sf_expert_bytes, clamp_scale);
+        w1_expert_bytes, w1_sf_expert_bytes, num_k_tiles, clamp_scale);
   }
   STD_TORCH_CHECK(err1 == cudaSuccess,
                   "mxfp4_w4a16_moe_clamped_relu2_sm120 W1 launch failed: ",
@@ -1658,17 +2264,43 @@ static void launch_mxfp4_moe_clamped_relu2_impl(
   dim3 grid2(K, M);
   dim3 block2(128);
   cudaError_t err2 = vllm::pdl::launch_pdl(
-      vllm::basalt_sm120::mxfp4_w4a16_moe_w2_reduce_kernel<ActT, IdT>, grid2,
-      block2, 0, stream, static_cast<ActT*>(out.data_ptr()),
+      vllm::basalt_sm120::mxfp4_w4a16_moe_w2_reduce_kernel<ActT, IdT,
+                                                           SWIZZLED_SF>,
+      grid2, block2, 0, stream, static_cast<ActT*>(out.data_ptr()),
       static_cast<const ActT*>(workspace_inter.data_ptr()),
       static_cast<const uint8_t*>(w2_fp4.data_ptr()),
       static_cast<const uint8_t*>(w2_sf.data_ptr()),
       static_cast<const IdT*>(topk_ids.data_ptr()),
       static_cast<const float*>(topk_weights_f32.data_ptr()), M, N, K, E, topk,
-      w2_expert_bytes, w2_sf_expert_bytes);
+      w2_expert_bytes, w2_sf_expert_bytes, num_n_tiles);
   STD_TORCH_CHECK(err2 == cudaSuccess,
                   "mxfp4_w4a16_moe_clamped_relu2_sm120 W2 launch failed: ",
                   cudaGetErrorString(err2));
+}
+
+template <typename ActT, typename IdT>
+static void launch_mxfp4_moe_clamped_relu2_impl(
+    torch::stable::Tensor& out, torch::stable::Tensor& workspace_inter,
+    torch::stable::Tensor const& a, torch::stable::Tensor const& w1_fp4,
+    torch::stable::Tensor const& w1_sf, torch::stable::Tensor const& w2_fp4,
+    torch::stable::Tensor const& w2_sf,
+    torch::stable::Tensor const& topk_weights_f32,
+    torch::stable::Tensor const& topk_ids, int M, int N, int K, int E, int topk,
+    int64_t w1_expert_bytes, int64_t w1_sf_expert_bytes, int64_t w2_expert_bytes,
+    int64_t w2_sf_expert_bytes, float clamp_scale,
+    std::optional<torch::stable::Tensor> const& meta_ws, bool sf_is_swizzled,
+    cudaStream_t stream) {
+  if (sf_is_swizzled) {
+    launch_mxfp4_moe_clamped_relu2_swiz<ActT, IdT, true>(
+        out, workspace_inter, a, w1_fp4, w1_sf, w2_fp4, w2_sf, topk_weights_f32,
+        topk_ids, M, N, K, E, topk, w1_expert_bytes, w1_sf_expert_bytes,
+        w2_expert_bytes, w2_sf_expert_bytes, clamp_scale, meta_ws, stream);
+  } else {
+    launch_mxfp4_moe_clamped_relu2_swiz<ActT, IdT, false>(
+        out, workspace_inter, a, w1_fp4, w1_sf, w2_fp4, w2_sf, topk_weights_f32,
+        topk_ids, M, N, K, E, topk, w1_expert_bytes, w1_sf_expert_bytes,
+        w2_expert_bytes, w2_sf_expert_bytes, clamp_scale, meta_ws, stream);
+  }
 }
 
 void mxfp4_w4a16_moe_clamped_relu2_sm120(
@@ -1678,7 +2310,8 @@ void mxfp4_w4a16_moe_clamped_relu2_sm120(
     torch::stable::Tensor const& w2_sf,
     torch::stable::Tensor const& topk_weights_f32,
     torch::stable::Tensor const& topk_ids, double clamp_scale,
-    std::optional<torch::stable::Tensor> const& meta_ws) {
+    std::optional<torch::stable::Tensor> const& meta_ws,
+    bool sf_is_swizzled) {
   using torch::headeronly::ScalarType;
   STD_TORCH_CHECK(a.is_cuda() && w1_fp4.is_cuda() && w2_fp4.is_cuda() &&
                       out.is_cuda() && workspace_inter.is_cuda(),
@@ -1691,11 +2324,14 @@ void mxfp4_w4a16_moe_clamped_relu2_sm120(
   const int topk = static_cast<int>(topk_ids.size(1));
   STD_TORCH_CHECK(K % 32 == 0 && N % 32 == 0,
                   "mxfp4_w4a16_moe_clamped_relu2_sm120 requires K and N % 32 == 0");
-  STD_TORCH_CHECK(w1_fp4.size(2) * 2 == K && w1_sf.size(2) * 32 == K,
+  STD_TORCH_CHECK(w1_fp4.size(2) * 2 == K,
                   "mxfp4_w4a16_moe_clamped_relu2_sm120: w1 shape mismatch");
-  STD_TORCH_CHECK(w2_fp4.size(1) == K && w2_fp4.size(2) * 2 == N &&
-                      w2_sf.size(2) * 32 == N,
+  STD_TORCH_CHECK(w2_fp4.size(1) == K && w2_fp4.size(2) * 2 == N,
                   "mxfp4_w4a16_moe_clamped_relu2_sm120: w2 shape mismatch");
+  if (!sf_is_swizzled) {
+    STD_TORCH_CHECK(w1_sf.size(2) * 32 == K && w2_sf.size(2) * 32 == N,
+                    "mxfp4_w4a16_moe_clamped_relu2_sm120: sf shape mismatch");
+  }
   STD_TORCH_CHECK(topk_weights_f32.scalar_type() == ScalarType::Float,
                   "mxfp4_w4a16_moe_clamped_relu2_sm120: topk_weights must be float32");
 
@@ -1714,13 +2350,13 @@ void mxfp4_w4a16_moe_clamped_relu2_sm120(
           out, workspace_inter, a, w1_fp4, w1_sf, w2_fp4, w2_sf,
           topk_weights_f32, topk_ids, M, N, K, E, topk, w1_expert_bytes,
           w1_sf_expert_bytes, w2_expert_bytes, w2_sf_expert_bytes, cs, meta_ws,
-          stream);
+          sf_is_swizzled, stream);
     } else {
       launch_mxfp4_moe_clamped_relu2_impl<__nv_bfloat16, int64_t>(
           out, workspace_inter, a, w1_fp4, w1_sf, w2_fp4, w2_sf,
           topk_weights_f32, topk_ids, M, N, K, E, topk, w1_expert_bytes,
           w1_sf_expert_bytes, w2_expert_bytes, w2_sf_expert_bytes, cs, meta_ws,
-          stream);
+          sf_is_swizzled, stream);
     }
   } else if (a.scalar_type() == ScalarType::Half) {
     if (topk_ids.scalar_type() == ScalarType::Int) {
@@ -1728,13 +2364,13 @@ void mxfp4_w4a16_moe_clamped_relu2_sm120(
           out, workspace_inter, a, w1_fp4, w1_sf, w2_fp4, w2_sf,
           topk_weights_f32, topk_ids, M, N, K, E, topk, w1_expert_bytes,
           w1_sf_expert_bytes, w2_expert_bytes, w2_sf_expert_bytes, cs, meta_ws,
-          stream);
+          sf_is_swizzled, stream);
     } else {
       launch_mxfp4_moe_clamped_relu2_impl<__half, int64_t>(
           out, workspace_inter, a, w1_fp4, w1_sf, w2_fp4, w2_sf,
           topk_weights_f32, topk_ids, M, N, K, E, topk, w1_expert_bytes,
           w1_sf_expert_bytes, w2_expert_bytes, w2_sf_expert_bytes, cs, meta_ws,
-          stream);
+          sf_is_swizzled, stream);
     }
   } else {
     STD_TORCH_CHECK(
@@ -2196,7 +2832,23 @@ static void launch_fp8_paged_mqa_logits_impl(
   dim3 grid(rows, n_splits);
   dim3 block(256);
   cudaError_t err;
-  if (ctx_per_row) {
+  if (!ctx_per_row && !has_indices && next_n == 4 && (rows % 4 == 0)) {
+    err = vllm::pdl::launch_pdl(
+        vllm::basalt_sm120::fp8_paged_mqa_logits_h4_d128_shared_n4_sm120_kernel<
+            OutT>,
+        dim3(rows / 4, n_splits), block, 0, stream,
+        static_cast<OutT*>(out_logits.data_ptr()),
+        static_cast<const uint8_t*>(q_fp8_u8.data_ptr()),
+        static_cast<const uint8_t*>(kv_val_u8.data_ptr()),
+        static_cast<const float*>(kv_scale_f32.data_ptr()),
+        static_cast<const float*>(weights.data_ptr()),
+        static_cast<const int32_t*>(ctx_lens.data_ptr()),
+        static_cast<const int32_t*>(block_tables.data_ptr()),
+        q_fp8_u8.stride(0), q_fp8_u8.stride(1), q_fp8_u8.stride(2),
+        weights.stride(0), kv_val_u8.stride(0), kv_scale_f32.stride(0),
+        scale_region_off, block_tables.stride(0), out_logits.stride(0),
+        max_blocks, max_model_len, n_splits);
+  } else if (ctx_per_row) {
     if (has_indices) {
       err = vllm::pdl::launch_pdl(
           vllm::basalt_sm120::fp8_paged_mqa_logits_h4_d128_sm120_kernel<
@@ -2386,5 +3038,411 @@ void sparse_mqa_fp8_decode_sm120(
   } else {
     STD_TORCH_CHECK(false,
                     "sparse_mqa_fp8_decode_sm120 only supports bf16/fp16");
+  }
+}
+
+void mxfp4_swizzle_scales_sm120(torch::stable::Tensor& out_sf,
+                                torch::stable::Tensor const& in_sf) {
+  STD_TORCH_CHECK(out_sf.is_cuda() && in_sf.is_cuda(),
+                  "mxfp4_swizzle_scales_sm120: tensors must be CUDA");
+  const int E = static_cast<int>(in_sf.size(0));
+  const int N = static_cast<int>(in_sf.size(1));
+  const int K_blk = static_cast<int>(in_sf.size(2));
+  const int N_pad = (N + 127) & ~127;
+  const int K_blk_pad = (K_blk + 3) & ~3;
+  const int num_k_tiles = K_blk_pad >> 2;
+  const int64_t out_expert_bytes = static_cast<int64_t>(N_pad) * K_blk_pad;
+  STD_TORCH_CHECK(out_sf.is_contiguous() && out_sf.numel() >= E * out_expert_bytes,
+                  "mxfp4_swizzle_scales_sm120: out_sf too small");
+  if (E == 0) return;
+
+  torch::stable::accelerator::DeviceGuard dg(in_sf.get_device_index());
+  cudaStream_t stream = get_current_cuda_stream(in_sf.get_device_index());
+  const int grid_x = static_cast<int>(min((out_expert_bytes + 255) / 256, int64_t(1024)));
+  vllm::basalt_sm120::mxfp4_swizzle_scales_sm120_kernel
+      <<<dim3(grid_x, E), 256, 0, stream>>>(
+          static_cast<uint8_t*>(out_sf.data_ptr()),
+          static_cast<const uint8_t*>(in_sf.data_ptr()), out_expert_bytes,
+          in_sf.stride(0), in_sf.stride(1), N, K_blk, N_pad, K_blk_pad,
+          num_k_tiles);
+  STD_TORCH_CHECK(cudaGetLastError() == cudaSuccess,
+                  "mxfp4_swizzle_scales_sm120 launch failed");
+}
+
+void moe_build_grouped_meta_sm120(torch::stable::Tensor& expert_offsets,
+                                  torch::stable::Tensor& sf_offsets,
+                                  torch::stable::Tensor& problem_sizes,
+                                  torch::stable::Tensor& active_expert_ids,
+                                  torch::stable::Tensor const& sorted_e,
+                                  int64_t num_experts, int64_t N, int64_t K) {
+  STD_TORCH_CHECK(num_experts >= 1 && num_experts <= 2048,
+                  "moe_build_grouped_meta_sm120 requires 1 <= E <= 2048");
+  STD_TORCH_CHECK(sorted_e.is_cuda() && sorted_e.is_contiguous(),
+                  "moe_build_grouped_meta_sm120: sorted_e must be CUDA contiguous");
+  const int S = static_cast<int>(sorted_e.numel());
+  const int E = static_cast<int>(num_experts);
+  torch::stable::accelerator::DeviceGuard dg(sorted_e.get_device_index());
+  cudaStream_t stream = get_current_cuda_stream(sorted_e.get_device_index());
+  vllm::basalt_sm120::moe_build_grouped_meta_sm120_kernel<<<1, 512, 0, stream>>>(
+      static_cast<int32_t*>(expert_offsets.data_ptr()),
+      static_cast<int32_t*>(sf_offsets.data_ptr()),
+      static_cast<int32_t*>(problem_sizes.data_ptr()),
+      static_cast<int32_t*>(active_expert_ids.data_ptr()),
+      static_cast<const int32_t*>(sorted_e.data_ptr()), S, E,
+      static_cast<int>(N), static_cast<int>(K));
+  STD_TORCH_CHECK(cudaGetLastError() == cudaSuccess,
+                  "moe_build_grouped_meta_sm120 launch failed");
+}
+
+void mxfp8_moe_gather_quant_swizzled_sm120(
+    torch::stable::Tensor& out_fp8, torch::stable::Tensor& out_sf,
+    torch::stable::Tensor const& x, torch::stable::Tensor const& sorted_tok,
+    torch::stable::Tensor const& expert_offsets,
+    torch::stable::Tensor const& sf_offsets,
+    torch::stable::Tensor const& problem_sizes,
+    torch::stable::Tensor const& row_to_expert) {
+  using torch::headeronly::ScalarType;
+  const int S = static_cast<int>(out_fp8.size(0));
+  if (S == 0) return;
+  const int K = static_cast<int>(x.size(1));
+  STD_TORCH_CHECK(K % 32 == 0 && x.is_contiguous() && out_fp8.is_contiguous() &&
+                      out_sf.is_contiguous(),
+                  "mxfp8_moe_gather_quant_swizzled_sm120: bad shapes/contiguity");
+  const int num_k_blocks = K >> 5;
+  const int num_k_tiles = (num_k_blocks + 3) >> 2;
+  torch::stable::accelerator::DeviceGuard dg(x.get_device_index());
+  cudaStream_t stream = get_current_cuda_stream(x.get_device_index());
+  dim3 grid(num_k_tiles, min(S, 2048));
+  if (sorted_tok.scalar_type() == ScalarType::Int) {
+    vllm::basalt_sm120::mxfp8_moe_quant_swizzled_sm120_kernel<int32_t, false,
+                                                              true>
+        <<<grid, 128, 0, stream>>>(
+            static_cast<uint8_t*>(out_fp8.data_ptr()),
+            static_cast<uint8_t*>(out_sf.data_ptr()),
+            static_cast<const __nv_bfloat16*>(x.data_ptr()),
+            static_cast<const int32_t*>(sorted_tok.data_ptr()),
+            static_cast<const int32_t*>(expert_offsets.data_ptr()),
+            static_cast<const int32_t*>(sf_offsets.data_ptr()),
+            static_cast<const int32_t*>(problem_sizes.data_ptr()),
+            static_cast<const int32_t*>(row_to_expert.data_ptr()), S, K,
+            num_k_blocks, num_k_tiles, 0.0f);
+  } else {
+    vllm::basalt_sm120::mxfp8_moe_quant_swizzled_sm120_kernel<int64_t, false,
+                                                              true>
+        <<<grid, 128, 0, stream>>>(
+            static_cast<uint8_t*>(out_fp8.data_ptr()),
+            static_cast<uint8_t*>(out_sf.data_ptr()),
+            static_cast<const __nv_bfloat16*>(x.data_ptr()),
+            static_cast<const int64_t*>(sorted_tok.data_ptr()),
+            static_cast<const int32_t*>(expert_offsets.data_ptr()),
+            static_cast<const int32_t*>(sf_offsets.data_ptr()),
+            static_cast<const int32_t*>(problem_sizes.data_ptr()),
+            static_cast<const int32_t*>(row_to_expert.data_ptr()), S, K,
+            num_k_blocks, num_k_tiles, 0.0f);
+  }
+  STD_TORCH_CHECK(cudaGetLastError() == cudaSuccess,
+                  "mxfp8_moe_gather_quant_swizzled_sm120 launch failed");
+}
+
+void clamped_relu2_mxfp8_moe_quant_swizzled_sm120(
+    torch::stable::Tensor& out_fp8, torch::stable::Tensor& out_sf,
+    torch::stable::Tensor const& h_bf16,
+    torch::stable::Tensor const& expert_offsets,
+    torch::stable::Tensor const& sf_offsets,
+    torch::stable::Tensor const& problem_sizes,
+    torch::stable::Tensor const& row_to_expert, double clamp_scale) {
+  const int S = static_cast<int>(h_bf16.size(0));
+  if (S == 0) return;
+  const int K = static_cast<int>(h_bf16.size(1));
+  STD_TORCH_CHECK(K % 32 == 0 && h_bf16.is_contiguous() &&
+                      out_fp8.is_contiguous() && out_sf.is_contiguous(),
+                  "clamped_relu2_mxfp8_moe_quant_swizzled_sm120: bad shape");
+  const int num_k_blocks = K >> 5;
+  const int num_k_tiles = (num_k_blocks + 3) >> 2;
+  torch::stable::accelerator::DeviceGuard dg(h_bf16.get_device_index());
+  cudaStream_t stream = get_current_cuda_stream(h_bf16.get_device_index());
+  dim3 grid(num_k_tiles, min(S, 2048));
+  vllm::basalt_sm120::mxfp8_moe_quant_swizzled_sm120_kernel<int32_t, true,
+                                                            false>
+      <<<grid, 128, 0, stream>>>(
+          static_cast<uint8_t*>(out_fp8.data_ptr()),
+          static_cast<uint8_t*>(out_sf.data_ptr()),
+          static_cast<const __nv_bfloat16*>(h_bf16.data_ptr()), nullptr,
+          static_cast<const int32_t*>(expert_offsets.data_ptr()),
+          static_cast<const int32_t*>(sf_offsets.data_ptr()),
+          static_cast<const int32_t*>(problem_sizes.data_ptr()),
+          static_cast<const int32_t*>(row_to_expert.data_ptr()), S, K,
+          num_k_blocks, num_k_tiles, static_cast<float>(clamp_scale));
+  STD_TORCH_CHECK(cudaGetLastError() == cudaSuccess,
+                  "clamped_relu2_mxfp8_moe_quant_swizzled_sm120 launch failed");
+}
+
+void moe_weighted_scatter_add_sm120(torch::stable::Tensor& out_bf16,
+                                    torch::stable::Tensor& out_f32,
+                                    torch::stable::Tensor const& y_bf16,
+                                    torch::stable::Tensor const& sorted_tok,
+                                    torch::stable::Tensor const& sorted_wts) {
+  using torch::headeronly::ScalarType;
+  const int M = static_cast<int>(out_bf16.size(0));
+  const int K = static_cast<int>(out_bf16.size(1));
+  const int S = static_cast<int>(y_bf16.size(0));
+  if (M == 0) return;
+  torch::stable::accelerator::DeviceGuard dg(out_bf16.get_device_index());
+  cudaStream_t stream = get_current_cuda_stream(out_bf16.get_device_index());
+  cudaMemsetAsync(out_f32.data_ptr(), 0,
+                  static_cast<size_t>(M) * K * sizeof(float), stream);
+  if (S > 0) {
+    dim3 grid(min(S, 4096), (K + 255) / 256);
+    if (sorted_tok.scalar_type() == ScalarType::Int) {
+      vllm::basalt_sm120::moe_weighted_scatter_add_sm120_kernel<int32_t>
+          <<<grid, 256, 0, stream>>>(
+              static_cast<float*>(out_f32.data_ptr()),
+              static_cast<const __nv_bfloat16*>(y_bf16.data_ptr()),
+              static_cast<const int32_t*>(sorted_tok.data_ptr()),
+              static_cast<const float*>(sorted_wts.data_ptr()), S, K);
+    } else {
+      vllm::basalt_sm120::moe_weighted_scatter_add_sm120_kernel<int64_t>
+          <<<grid, 256, 0, stream>>>(
+              static_cast<float*>(out_f32.data_ptr()),
+              static_cast<const __nv_bfloat16*>(y_bf16.data_ptr()),
+              static_cast<const int64_t*>(sorted_tok.data_ptr()),
+              static_cast<const float*>(sorted_wts.data_ptr()), S, K);
+    }
+  }
+  vllm::basalt_sm120::mxfp4_moe_f32_to_act_kernel<__nv_bfloat16>
+      <<<(M * K + 255) / 256, 256, 0, stream>>>(
+          static_cast<__nv_bfloat16*>(out_bf16.data_ptr()),
+          static_cast<const float*>(out_f32.data_ptr()), M * K);
+  STD_TORCH_CHECK(cudaGetLastError() == cudaSuccess,
+                  "moe_weighted_scatter_add_sm120 launch failed");
+}
+
+template <typename ActT, int TILE_M, bool IS_SPEC>
+static void launch_gdn_decode_prep_impl(
+    torch::stable::Tensor& mixed_qkv, torch::stable::Tensor& conv_state,
+    torch::stable::Tensor const& conv_weight,
+    torch::stable::Tensor const& state_indices,
+    torch::stable::Tensor const& hidden_states,
+    torch::stable::Tensor const& decay_beta_weight,
+    torch::stable::Tensor& decay_beta_out,
+    const int32_t* qsl_ptr, const int32_t* nacc_ptr, int num_seqs,
+    int num_tokens, int DIM, int K, int num_rows, int null_block_id,
+    cudaStream_t stream) {
+  const int conv_blocks = (DIM + 127) / 128;
+  const int num_conv_ctas = num_seqs * conv_blocks;
+  const int num_gemv_ctas =
+      ((num_rows + 3) / 4) * ((num_tokens + TILE_M - 1) / TILE_M);
+  const size_t smem_bytes =
+      static_cast<size_t>(TILE_M) * static_cast<size_t>(K) * sizeof(ActT);
+  cudaError_t err;
+  if (smem_bytes <= 32768) {
+    err = vllm::pdl::launch_pdl(
+        vllm::basalt_sm120::gdn_decode_prep_sm120_kernel<ActT, TILE_M, IS_SPEC,
+                                                         true>,
+        dim3(num_conv_ctas + num_gemv_ctas), dim3(128), smem_bytes, stream,
+        static_cast<ActT*>(mixed_qkv.data_ptr()),
+        static_cast<ActT*>(conv_state.data_ptr()),
+        static_cast<const ActT*>(conv_weight.data_ptr()),
+        static_cast<const int32_t*>(state_indices.data_ptr()),
+        static_cast<const ActT*>(hidden_states.data_ptr()),
+        static_cast<const ActT*>(decay_beta_weight.data_ptr()),
+        static_cast<ActT*>(decay_beta_out.data_ptr()), qsl_ptr, nacc_ptr,
+        mixed_qkv.stride(0), conv_state.stride(0), conv_state.stride(1),
+        conv_state.stride(2), conv_weight.stride(0), conv_weight.stride(1),
+        hidden_states.stride(0), decay_beta_weight.stride(0),
+        decay_beta_out.stride(0), num_seqs, num_tokens, num_conv_ctas,
+        conv_blocks, DIM, K, num_rows, null_block_id);
+  } else {
+    err = vllm::pdl::launch_pdl(
+        vllm::basalt_sm120::gdn_decode_prep_sm120_kernel<ActT, TILE_M, IS_SPEC,
+                                                         false>,
+        dim3(num_conv_ctas + num_gemv_ctas), dim3(128), 0, stream,
+        static_cast<ActT*>(mixed_qkv.data_ptr()),
+        static_cast<ActT*>(conv_state.data_ptr()),
+        static_cast<const ActT*>(conv_weight.data_ptr()),
+        static_cast<const int32_t*>(state_indices.data_ptr()),
+        static_cast<const ActT*>(hidden_states.data_ptr()),
+        static_cast<const ActT*>(decay_beta_weight.data_ptr()),
+        static_cast<ActT*>(decay_beta_out.data_ptr()), qsl_ptr, nacc_ptr,
+        mixed_qkv.stride(0), conv_state.stride(0), conv_state.stride(1),
+        conv_state.stride(2), conv_weight.stride(0), conv_weight.stride(1),
+        hidden_states.stride(0), decay_beta_weight.stride(0),
+        decay_beta_out.stride(0), num_seqs, num_tokens, num_conv_ctas,
+        conv_blocks, DIM, K, num_rows, null_block_id);
+  }
+  STD_TORCH_CHECK(err == cudaSuccess, "gdn_decode_prep_sm120 launch failed: ",
+                  cudaGetErrorString(err));
+}
+
+template <typename ActT>
+static void dispatch_gdn_decode_prep(
+    torch::stable::Tensor& mixed_qkv, torch::stable::Tensor& conv_state,
+    torch::stable::Tensor const& conv_weight,
+    torch::stable::Tensor const& state_indices,
+    torch::stable::Tensor const& hidden_states,
+    torch::stable::Tensor const& decay_beta_weight,
+    torch::stable::Tensor& decay_beta_out,
+    const int32_t* qsl_ptr, const int32_t* nacc_ptr, bool is_spec,
+    int num_seqs, int num_tokens, int DIM, int K, int num_rows,
+    int null_block_id, cudaStream_t stream) {
+  if (is_spec) {
+    if (num_tokens <= 1) {
+      launch_gdn_decode_prep_impl<ActT, 1, true>(
+          mixed_qkv, conv_state, conv_weight, state_indices, hidden_states,
+          decay_beta_weight, decay_beta_out, qsl_ptr, nacc_ptr, num_seqs,
+          num_tokens, DIM, K, num_rows, null_block_id, stream);
+    } else if (num_tokens <= 2) {
+      launch_gdn_decode_prep_impl<ActT, 2, true>(
+          mixed_qkv, conv_state, conv_weight, state_indices, hidden_states,
+          decay_beta_weight, decay_beta_out, qsl_ptr, nacc_ptr, num_seqs,
+          num_tokens, DIM, K, num_rows, null_block_id, stream);
+    } else if (num_tokens <= 4) {
+      launch_gdn_decode_prep_impl<ActT, 4, true>(
+          mixed_qkv, conv_state, conv_weight, state_indices, hidden_states,
+          decay_beta_weight, decay_beta_out, qsl_ptr, nacc_ptr, num_seqs,
+          num_tokens, DIM, K, num_rows, null_block_id, stream);
+    } else {
+      launch_gdn_decode_prep_impl<ActT, 8, true>(
+          mixed_qkv, conv_state, conv_weight, state_indices, hidden_states,
+          decay_beta_weight, decay_beta_out, qsl_ptr, nacc_ptr, num_seqs,
+          num_tokens, DIM, K, num_rows, null_block_id, stream);
+    }
+  } else {
+    if (num_tokens <= 1) {
+      launch_gdn_decode_prep_impl<ActT, 1, false>(
+          mixed_qkv, conv_state, conv_weight, state_indices, hidden_states,
+          decay_beta_weight, decay_beta_out, qsl_ptr, nacc_ptr, num_seqs,
+          num_tokens, DIM, K, num_rows, null_block_id, stream);
+    } else if (num_tokens <= 2) {
+      launch_gdn_decode_prep_impl<ActT, 2, false>(
+          mixed_qkv, conv_state, conv_weight, state_indices, hidden_states,
+          decay_beta_weight, decay_beta_out, qsl_ptr, nacc_ptr, num_seqs,
+          num_tokens, DIM, K, num_rows, null_block_id, stream);
+    } else if (num_tokens <= 4) {
+      launch_gdn_decode_prep_impl<ActT, 4, false>(
+          mixed_qkv, conv_state, conv_weight, state_indices, hidden_states,
+          decay_beta_weight, decay_beta_out, qsl_ptr, nacc_ptr, num_seqs,
+          num_tokens, DIM, K, num_rows, null_block_id, stream);
+    } else {
+      launch_gdn_decode_prep_impl<ActT, 8, false>(
+          mixed_qkv, conv_state, conv_weight, state_indices, hidden_states,
+          decay_beta_weight, decay_beta_out, qsl_ptr, nacc_ptr, num_seqs,
+          num_tokens, DIM, K, num_rows, null_block_id, stream);
+    }
+  }
+}
+
+void gdn_decode_prep_sm120(
+    torch::stable::Tensor& mixed_qkv, torch::stable::Tensor& conv_state,
+    torch::stable::Tensor const& conv_weight,
+    torch::stable::Tensor const& state_indices,
+    torch::stable::Tensor const& hidden_states,
+    torch::stable::Tensor const& decay_beta_weight,
+    torch::stable::Tensor& decay_beta_out,
+    std::optional<torch::stable::Tensor> const& query_start_loc,
+    std::optional<torch::stable::Tensor> const& num_accepted_tokens,
+    int64_t null_block_id) {
+  using torch::headeronly::ScalarType;
+  const int num_tokens = static_cast<int>(mixed_qkv.size(0));
+  if (num_tokens == 0) return;
+  const int num_seqs = static_cast<int>(state_indices.size(0));
+  const int DIM = static_cast<int>(mixed_qkv.size(1));
+  const int K = static_cast<int>(hidden_states.size(1));
+  const int num_rows = static_cast<int>(decay_beta_weight.size(0));
+  STD_TORCH_CHECK(K % 8 == 0 && conv_weight.size(1) == 4 &&
+                      mixed_qkv.stride(1) == 1 && hidden_states.stride(1) == 1 &&
+                      decay_beta_weight.stride(1) == 1 &&
+                      decay_beta_out.stride(1) == 1,
+                  "gdn_decode_prep_sm120: unsupported shape/stride");
+  const bool is_spec =
+      query_start_loc.has_value() && num_accepted_tokens.has_value();
+  const int32_t* qsl_ptr =
+      is_spec ? static_cast<const int32_t*>(query_start_loc->data_ptr())
+              : nullptr;
+  const int32_t* nacc_ptr =
+      is_spec ? static_cast<const int32_t*>(num_accepted_tokens->data_ptr())
+              : nullptr;
+
+  torch::stable::accelerator::DeviceGuard dg(mixed_qkv.get_device_index());
+  cudaStream_t stream = get_current_cuda_stream(mixed_qkv.get_device_index());
+  if (mixed_qkv.scalar_type() == ScalarType::BFloat16) {
+    dispatch_gdn_decode_prep<__nv_bfloat16>(
+        mixed_qkv, conv_state, conv_weight, state_indices, hidden_states,
+        decay_beta_weight, decay_beta_out, qsl_ptr, nacc_ptr, is_spec, num_seqs,
+        num_tokens, DIM, K, num_rows, static_cast<int>(null_block_id), stream);
+  } else if (mixed_qkv.scalar_type() == ScalarType::Half) {
+    dispatch_gdn_decode_prep<__half>(
+        mixed_qkv, conv_state, conv_weight, state_indices, hidden_states,
+        decay_beta_weight, decay_beta_out, qsl_ptr, nacc_ptr, is_spec, num_seqs,
+        num_tokens, DIM, K, num_rows, static_cast<int>(null_block_id), stream);
+  } else {
+    STD_TORCH_CHECK(false, "gdn_decode_prep_sm120 only supports bf16/fp16");
+  }
+}
+
+template <int TILE_M, bool OUT_FP32>
+static void launch_bf16_w16a16_gemv_impl(
+    torch::stable::Tensor& out, torch::stable::Tensor const& x,
+    torch::stable::Tensor const& weight, int M, int N, int K,
+    cudaStream_t stream) {
+  dim3 grid((N + 3) / 4, (M + TILE_M - 1) / TILE_M);
+  const size_t smem_bytes =
+      static_cast<size_t>(TILE_M) * static_cast<size_t>(K) * sizeof(__nv_bfloat16);
+  cudaError_t err;
+  if (smem_bytes <= 32768) {
+    err = vllm::pdl::launch_pdl(
+        vllm::basalt_sm120::bf16_w16a16_gemv_sm120_kernel<TILE_M, true,
+                                                          OUT_FP32>,
+        grid, dim3(128), smem_bytes, stream, out.data_ptr(),
+        static_cast<const __nv_bfloat16*>(x.data_ptr()),
+        static_cast<const __nv_bfloat16*>(weight.data_ptr()), x.stride(0),
+        weight.stride(0), out.stride(0), M, N, K);
+  } else {
+    err = vllm::pdl::launch_pdl(
+        vllm::basalt_sm120::bf16_w16a16_gemv_sm120_kernel<TILE_M, false,
+                                                          OUT_FP32>,
+        grid, dim3(128), 0, stream, out.data_ptr(),
+        static_cast<const __nv_bfloat16*>(x.data_ptr()),
+        static_cast<const __nv_bfloat16*>(weight.data_ptr()), x.stride(0),
+        weight.stride(0), out.stride(0), M, N, K);
+  }
+  STD_TORCH_CHECK(err == cudaSuccess, "bf16_w16a16_gemv_sm120 launch failed: ",
+                  cudaGetErrorString(err));
+}
+
+void bf16_w16a16_gemv_sm120(torch::stable::Tensor& out,
+                            torch::stable::Tensor const& x,
+                            torch::stable::Tensor const& weight,
+                            bool out_fp32) {
+  using torch::headeronly::ScalarType;
+  const int M = static_cast<int>(x.size(0));
+  if (M == 0) return;
+  const int K = static_cast<int>(x.size(1));
+  const int N = static_cast<int>(weight.size(0));
+  STD_TORCH_CHECK(x.scalar_type() == ScalarType::BFloat16 &&
+                      weight.scalar_type() == ScalarType::BFloat16 &&
+                      K % 8 == 0 && x.stride(1) == 1 &&
+                      weight.stride(1) == 1 && out.stride(1) == 1,
+                  "bf16_w16a16_gemv_sm120: unsupported shape/dtype/stride");
+  torch::stable::accelerator::DeviceGuard dg(x.get_device_index());
+  cudaStream_t stream = get_current_cuda_stream(x.get_device_index());
+  if (out_fp32) {
+    if (M == 1)
+      launch_bf16_w16a16_gemv_impl<1, true>(out, x, weight, M, N, K, stream);
+    else if (M <= 2)
+      launch_bf16_w16a16_gemv_impl<2, true>(out, x, weight, M, N, K, stream);
+    else if (M <= 4)
+      launch_bf16_w16a16_gemv_impl<4, true>(out, x, weight, M, N, K, stream);
+    else
+      launch_bf16_w16a16_gemv_impl<8, true>(out, x, weight, M, N, K, stream);
+  } else {
+    if (M == 1)
+      launch_bf16_w16a16_gemv_impl<1, false>(out, x, weight, M, N, K, stream);
+    else if (M <= 2)
+      launch_bf16_w16a16_gemv_impl<2, false>(out, x, weight, M, N, K, stream);
+    else if (M <= 4)
+      launch_bf16_w16a16_gemv_impl<4, false>(out, x, weight, M, N, K, stream);
+    else
+      launch_bf16_w16a16_gemv_impl<8, false>(out, x, weight, M, N, K, stream);
   }
 }

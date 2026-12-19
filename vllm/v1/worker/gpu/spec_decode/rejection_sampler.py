@@ -60,6 +60,47 @@ def _iter_request_chunks(
 
 
 @triton.jit
+def _greedy_rejection_verify_kernel(
+    sampled_ptr,
+    sampled_stride,
+    num_sampled_ptr,
+    target_argmax_ptr,
+    draft_sampled_ptr,
+    cu_num_logits_ptr,
+):
+    req_idx = tl.program_id(0)
+    start_idx = tl.load(cu_num_logits_ptr + req_idx)
+    end_idx = tl.load(cu_num_logits_ptr + req_idx + 1)
+    num_draft_tokens = end_idx - start_idx - 1
+
+    accepted_length = tl.zeros((), tl.int64)
+    verifying = True
+    for i in range(num_draft_tokens):
+        logit_idx = start_idx + i
+        draft_tok = tl.load(draft_sampled_ptr + logit_idx + 1).to(tl.int64)
+        is_valid_draft = draft_tok >= 0
+        if verifying:
+            target_tok = tl.load(target_argmax_ptr + logit_idx).to(tl.int64)
+            accepted = is_valid_draft & (target_tok == draft_tok)
+            verifying = accepted
+            accepted_length += accepted
+            tl.store(
+                sampled_ptr + req_idx * sampled_stride + i,
+                target_tok,
+            )
+
+    if accepted_length == num_draft_tokens:
+        bonus_tok = tl.load(target_argmax_ptr + start_idx + accepted_length).to(
+            tl.int64
+        )
+        tl.store(
+            sampled_ptr + req_idx * sampled_stride + accepted_length,
+            bonus_tok,
+        )
+    tl.store(num_sampled_ptr + req_idx, (accepted_length + 1).to(tl.int32))
+
+
+@triton.jit
 def _flatten_sampled_kernel(
     # [num_logits]
     flat_sampled_ptr,
@@ -477,4 +518,48 @@ class RejectionSampler:
             num_sampled=num_sampled,
             num_rejected=num_rejected,
             sampling_mask_tensors=sampling_mask_tensors,
+        )
+
+    def verify_greedy_token_ids(
+        self,
+        target_argmax: torch.Tensor,
+        input_batch: InputBatch,
+    ) -> SamplerOutput:
+        """Pure-greedy speculative verification directly from exact target argmax IDs."""
+        draft_sampled, _ = gather_draft_sampled(
+            input_batch.input_ids,
+            input_batch.positions,
+            input_batch.logits_indices,
+            input_batch.expanded_idx_mapping,
+            input_batch.expanded_local_pos,
+            self.sampler.req_states.prefill_len.gpu,
+        )
+        num_reqs = input_batch.num_reqs
+        sampled = draft_sampled.new_empty(
+            num_reqs, self.num_speculative_steps + 1, dtype=torch.int64
+        )
+        num_sampled = sampled.new_empty(num_reqs, dtype=torch.int32)
+        _greedy_rejection_verify_kernel[(num_reqs,)](
+            sampled,
+            sampled.stride(0),
+            num_sampled,
+            target_argmax,
+            draft_sampled,
+            input_batch.cu_num_logits,
+            num_warps=1,
+        )
+        num_sampled, num_rejected = get_num_sampled_and_rejected(
+            num_sampled,
+            input_batch.seq_lens,
+            input_batch.cu_num_logits,
+            input_batch.idx_mapping,
+            self.sampler.req_states.prefill_len.gpu,
+        )
+        return SamplerOutput(
+            sampled_token_ids=sampled,
+            logprobs_tensors=None,
+            num_nans=None,
+            num_sampled=num_sampled,
+            num_rejected=num_rejected,
+            sampling_mask_tensors=None,
         )

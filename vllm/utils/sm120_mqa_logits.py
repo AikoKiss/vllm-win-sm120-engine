@@ -94,6 +94,128 @@ def _fp8_mqa_logits_prefill_kernel(
 
 
 @triton.jit
+def _fp8_mqa_logits_prefill_tiled_kernel(
+    q_ptr,  # fp8 [M, H, D]
+    k_ptr,  # fp8 [N, D]
+    k_scale_ptr,  # fp32 [N]
+    weights_ptr,  # fp32 [M, H]
+    ks_ptr,  # int32 [M]
+    ke_ptr,  # int32 [M]
+    logits_ptr,  # fp32/bf16 [M, max_seqlen_k]
+    stride_q_m,
+    stride_q_h,
+    stride_k_n,
+    stride_w_m,
+    stride_logits_m,
+    num_q,
+    num_k_tokens,
+    max_seqlen_k,
+    NUM_HEADS: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_KV: tl.constexpr,
+):
+    tile_m = tl.program_id(0)
+    tile_kv = tl.program_id(1)
+    m0 = tile_m * BLOCK_M
+    ms = m0 + tl.arange(0, BLOCK_M)
+    m_ok = ms < num_q
+    ks_0 = tl.load(ks_ptr + m0)
+    ks_v = tl.load(ks_ptr + ms, mask=m_ok, other=ks_0)
+    ke_v = tl.load(ke_ptr + ms, mask=m_ok, other=ks_0)
+    row_len = ke_v - ks_v
+    max_len = tl.max(row_len, axis=0)
+    kv_start = tile_kv * BLOCK_KV
+    if kv_start >= max_len:
+        return
+
+    d = tl.arange(0, HEAD_DIM)
+    pos = kv_start + tl.arange(0, BLOCK_KV)
+    same_ks = tl.sum((ks_v != ks_0).to(tl.int32), axis=0) == 0
+    if same_ks:
+        k_idx = ks_0 + pos
+        k_ok = (pos < max_len) & (pos < max_seqlen_k) & (k_idx >= 0) & (k_idx < num_k_tokens)
+        k = tl.load(
+            k_ptr + k_idx[:, None].to(tl.int64) * stride_k_n + d[None, :],
+            mask=k_ok[:, None],
+            other=0.0,
+        )
+        k_sc = tl.load(
+            k_scale_ptr + k_idx.to(tl.int64),
+            mask=k_ok,
+            other=0.0,
+        ).to(tl.float32)
+        acc = tl.zeros((BLOCK_M, BLOCK_KV), dtype=tl.float32)
+        for hi in tl.static_range(NUM_HEADS):
+            q_h = tl.load(
+                q_ptr + ms[:, None].to(tl.int64) * stride_q_m + hi * stride_q_h + d[None, :],
+                mask=m_ok[:, None],
+                other=0.0,
+            )
+            w_h = tl.load(
+                weights_ptr + ms.to(tl.int64) * stride_w_m + hi,
+                mask=m_ok,
+                other=0.0,
+            ).to(tl.float32)
+            s = tl.dot(q_h, tl.trans(k))
+            acc += tl.maximum(s, 0.0) * w_h[:, None]
+        acc = acc * k_sc[None, :]
+        out_ok = (
+            m_ok[:, None]
+            & (pos[None, :] < row_len[:, None])
+            & (pos[None, :] < max_seqlen_k)
+            & (k_idx[None, :] >= 0)
+            & (k_idx[None, :] < num_k_tokens)
+        )
+        tl.store(
+            logits_ptr + ms[:, None].to(tl.int64) * stride_logits_m + pos[None, :],
+            acc.to(logits_ptr.dtype.element_ty),
+            mask=out_ok,
+        )
+    else:
+        for local_m in range(BLOCK_M):
+            m = m0 + local_m
+            if m < num_q:
+                ks = tl.load(ks_ptr + m)
+                ke = tl.load(ke_ptr + m)
+                rl = ke - ks
+                if kv_start < rl:
+                    k_idx = ks + pos
+                    ok = (
+                        (pos < rl)
+                        & (pos < max_seqlen_k)
+                        & (k_idx >= 0)
+                        & (k_idx < num_k_tokens)
+                    )
+                    k = tl.load(
+                        k_ptr + k_idx[:, None].to(tl.int64) * stride_k_n + d[None, :],
+                        mask=ok[:, None],
+                        other=0.0,
+                    )
+                    sc = tl.load(
+                        k_scale_ptr + k_idx.to(tl.int64),
+                        mask=ok,
+                        other=0.0,
+                    ).to(tl.float32)
+                    acc_row = tl.zeros((BLOCK_KV,), dtype=tl.float32)
+                    for hi in tl.static_range(NUM_HEADS):
+                        qh = tl.load(
+                            q_ptr + m * stride_q_m + hi * stride_q_h + d
+                        ).to(tl.float32)
+                        wh = tl.load(
+                            weights_ptr + m * stride_w_m + hi
+                        ).to(tl.float32)
+                        s = tl.sum(k.to(tl.float32) * qh[None, :], axis=1)
+                        acc_row += tl.maximum(s, 0.0) * wh
+                    acc_row *= sc
+                    tl.store(
+                        logits_ptr + m.to(tl.int64) * stride_logits_m + pos,
+                        acc_row.to(logits_ptr.dtype.element_ty),
+                        mask=ok,
+                    )
+
+
+@triton.jit
 def _fp8_paged_mqa_logits_decode_kernel(
     q_ptr,  # fp8 [B, NEXT_N, H, D]
     kv_val_ptr,  # fp8 [num_blocks, block_size*(D+4)]
@@ -210,6 +332,41 @@ def triton_fp8_mqa_logits(
     if M == 0 or max_seqlen_k == 0:
         return logits
 
+    if (
+        M >= 16
+        and num_heads <= 8
+        and head_dim >= 16
+        and (head_dim & (head_dim - 1)) == 0
+        and os.getenv("VLLM_SM120_TILED_INDEXER_PREFILL", "1") != "0"
+    ):
+        BLOCK_M = 32
+        BLOCK_KV = 128
+        grid = (triton.cdiv(M, BLOCK_M), triton.cdiv(max_seqlen_k, BLOCK_KV))
+        _fp8_mqa_logits_prefill_tiled_kernel[grid](
+            q_fp8,
+            k_fp8,
+            k_scale,
+            weights,
+            cu_seqlen_ks,
+            cu_seqlen_ke,
+            logits,
+            q_fp8.stride(0),
+            q_fp8.stride(1),
+            k_fp8.stride(0),
+            weights.stride(0),
+            logits.stride(0),
+            M,
+            num_k_tokens,
+            max_seqlen_k,
+            NUM_HEADS=num_heads,
+            HEAD_DIM=head_dim,
+            BLOCK_M=BLOCK_M,
+            BLOCK_KV=BLOCK_KV,
+            num_warps=4,
+            num_stages=3,
+        )
+        return logits
+
     BLOCK_KV = 64
     H_PAD = max(16, triton.next_power_of_2(num_heads))
     grid = (M, triton.cdiv(max_seqlen_k, BLOCK_KV))
@@ -295,8 +452,9 @@ def triton_fp8_paged_mqa_logits(
         and block_size == 64
         and logits_dtype in (torch.float32, torch.bfloat16)
         and q_fp8.stride(-1) == 1
+        and (next_n == 1 or max_model_len <= 32768)
         and hasattr(torch.ops._C, "fp8_paged_mqa_logits_sm120")
-        and os.getenv("VLLM_SM120_CUDA_INDEXER", "0") == "1"
+        and os.getenv("VLLM_SM120_CUDA_INDEXER", "1") != "0"
     ):
         torch.ops._C.fp8_paged_mqa_logits_sm120(
             out_logits,

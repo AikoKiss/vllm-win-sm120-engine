@@ -263,6 +263,131 @@ __global__ void __launch_bounds__(256)
   }
 }
 
+// Tiled Stage 1 for M >= 2: streams w_q8 ONCE per TILE_M tokens (4x less
+// HBM traffic at M=4 MTP-3 verify!) using SMEM-staged x[TILE_M, H].
+template <int TILE_M>
+__global__ void __launch_bounds__(256)
+    screen_q8_pass1_tiled_kernel(const __nv_bfloat16* __restrict__ x,
+                                 const int8_t* __restrict__ w_q8,
+                                 const float* __restrict__ w_scale,
+                                 const float* __restrict__ w_res_norm,
+                                 const float* __restrict__ x_norm_ptr,
+                                 uint32_t* __restrict__ max_lb_u32,
+                                 float* __restrict__ ub_buf, int M, int V,
+                                 int H) {
+  const int warp = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  const int m0 = blockIdx.y * TILE_M;
+  if (m0 >= M) return;
+
+  extern __shared__ uint4 smem_x_q8[];
+  const int h_u4 = H >> 3;  // H / 8 BF16 elements per uint4
+#pragma unroll
+  for (int tm = 0; tm < TILE_M; ++tm) {
+    if (m0 + tm < M) {
+      const uint4* src = reinterpret_cast<const uint4*>(
+          x + static_cast<int64_t>(m0 + tm) * H);
+      uint4* dst = smem_x_q8 + tm * h_u4;
+      for (int idx = threadIdx.x; idx < h_u4; idx += 256) {
+        dst[idx] = src[idx];
+      }
+    }
+  }
+  __syncthreads();
+
+  float xn[TILE_M];
+  float local_max_lb[TILE_M];
+#pragma unroll
+  for (int tm = 0; tm < TILE_M; ++tm) {
+    xn[tm] = (m0 + tm < M) ? x_norm_ptr[m0 + tm] : 0.0f;
+    local_max_lb[tm] = -FLT_MAX;
+  }
+
+  const int total_warps = gridDim.x * 8;
+  const int global_warp = blockIdx.x * 8 + warp;
+
+  for (int v = global_warp; v < V; v += total_warps) {
+    const int8_t* q_row = w_q8 + static_cast<int64_t>(v) * H;
+    float dot[TILE_M];
+#pragma unroll
+    for (int tm = 0; tm < TILE_M; ++tm) dot[tm] = 0.0f;
+
+    for (int k = lane * 16; k < H; k += 512) {
+      uint4 q_raw = vllm::pdl::ld_global_cs_u4(
+          reinterpret_cast<const uint4*>(q_row + k));
+      const int8_t* qb = reinterpret_cast<const int8_t*>(&q_raw);
+      const int u4_off = k >> 3;
+
+#pragma unroll
+      for (int half = 0; half < 2; ++half) {
+        const int boff = half * 8;
+        const float q0 = static_cast<float>(qb[boff + 0]);
+        const float q1 = static_cast<float>(qb[boff + 1]);
+        const float q2 = static_cast<float>(qb[boff + 2]);
+        const float q3 = static_cast<float>(qb[boff + 3]);
+        const float q4 = static_cast<float>(qb[boff + 4]);
+        const float q5 = static_cast<float>(qb[boff + 5]);
+        const float q6 = static_cast<float>(qb[boff + 6]);
+        const float q7 = static_cast<float>(qb[boff + 7]);
+
+#pragma unroll
+        for (int tm = 0; tm < TILE_M; ++tm) {
+          if (m0 + tm < M) {
+            const uint4 xv = smem_x_q8[tm * h_u4 + u4_off + half];
+            float2 a0 = __bfloat1622float2(
+                *reinterpret_cast<const __nv_bfloat162*>(&xv.x));
+            float2 a1 = __bfloat1622float2(
+                *reinterpret_cast<const __nv_bfloat162*>(&xv.y));
+            float2 a2 = __bfloat1622float2(
+                *reinterpret_cast<const __nv_bfloat162*>(&xv.z));
+            float2 a3 = __bfloat1622float2(
+                *reinterpret_cast<const __nv_bfloat162*>(&xv.w));
+            dot[tm] = fmaf(q0, a0.x, fmaf(q1, a0.y, dot[tm]));
+            dot[tm] = fmaf(q2, a1.x, fmaf(q3, a1.y, dot[tm]));
+            dot[tm] = fmaf(q4, a2.x, fmaf(q5, a2.y, dot[tm]));
+            dot[tm] = fmaf(q6, a3.x, fmaf(q7, a3.y, dot[tm]));
+          }
+        }
+      }
+    }
+
+    const float sc = w_scale[v];
+    const float rn = w_res_norm[v];
+#pragma unroll
+    for (int tm = 0; tm < TILE_M; ++tm) {
+      float d = warp_reduce_sum(dot[tm]);
+      if (lane == 0 && (m0 + tm < M)) {
+        const float est = d * sc;
+        const float margin = xn[tm] * rn;
+        const float lb = est - margin;
+        const float ub = est + margin;
+        ub_buf[static_cast<int64_t>(m0 + tm) * V + v] = ub;
+        if (lb > local_max_lb[tm]) local_max_lb[tm] = lb;
+      }
+    }
+  }
+
+  __shared__ float cta_lb[8][TILE_M];
+  if (lane == 0) {
+#pragma unroll
+    for (int tm = 0; tm < TILE_M; ++tm) {
+      cta_lb[warp][tm] = local_max_lb[tm];
+    }
+  }
+  __syncthreads();
+  if (threadIdx.x == 0) {
+#pragma unroll
+    for (int tm = 0; tm < TILE_M; ++tm) {
+      if (m0 + tm < M) {
+        float best = -FLT_MAX;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) best = fmaxf(best, cta_lb[i][tm]);
+        atomicMax(&max_lb_u32[m0 + tm], float_to_ordered_u32(best));
+      }
+    }
+  }
+}
+
 // Stage 2: Scan ub_buf (only 1 MB -> ~0.5 us!) and collect candidates with
 // ub >= final_max_lb, then compute EXACT BF16 dot products ONLY for candidates!
 __global__ void __launch_bounds__(256)
@@ -1149,14 +1274,33 @@ void bf16_screened_lm_head_argmax(
       static_cast<const __nv_bfloat16*>(x.data_ptr()), x_norm_ptr, max_lb_ptr,
       cand_cnt_ptr, M, H);
 
-  // Use ~376 CTAs/row (2 waves on RTX PRO 6000 188 SMs) for streaming q8 scan
+  // Use ~376-512 CTAs/tile for streaming q8 scan; tile up to 4 rows per CTA
+  // when H <= 3072 (SMEM <= 24 KB) so w_q8 is read 4x fewer times at M=4!
   int grid_x = min((V + 7) / 8, 512);
-  vllm::basalt_lmhead::screen_q8_pass1_kernel<<<dim3(grid_x, M), 256, 0, stream>>>(
-      static_cast<const __nv_bfloat16*>(x.data_ptr()),
-      static_cast<const int8_t*>(w_q8.data_ptr()),
-      static_cast<const float*>(w_scale.data_ptr()),
-      static_cast<const float*>(w_res_norm.data_ptr()), x_norm_ptr, max_lb_ptr,
-      static_cast<float*>(ws_ub.data_ptr()), M, V, H);
+  const __nv_bfloat16* x_p = static_cast<const __nv_bfloat16*>(x.data_ptr());
+  const int8_t* wq_p = static_cast<const int8_t*>(w_q8.data_ptr());
+  const float* ws_p = static_cast<const float*>(w_scale.data_ptr());
+  const float* wr_p = static_cast<const float*>(w_res_norm.data_ptr());
+  float* ub_p = static_cast<float*>(ws_ub.data_ptr());
+  if (M == 1 || H > 4096) {
+    vllm::basalt_lmhead::screen_q8_pass1_kernel<<<dim3(grid_x, M), 256, 0, stream>>>(
+        x_p, wq_p, ws_p, wr_p, x_norm_ptr, max_lb_ptr, ub_p, M, V, H);
+  } else if (M <= 2) {
+    size_t smem = static_cast<size_t>(2) * H * sizeof(__nv_bfloat16);
+    vllm::basalt_lmhead::screen_q8_pass1_tiled_kernel<2>
+        <<<dim3(grid_x, (M + 1) / 2), 256, smem, stream>>>(
+            x_p, wq_p, ws_p, wr_p, x_norm_ptr, max_lb_ptr, ub_p, M, V, H);
+  } else if (M <= 4 || H > 2048) {
+    size_t smem = static_cast<size_t>(4) * H * sizeof(__nv_bfloat16);
+    vllm::basalt_lmhead::screen_q8_pass1_tiled_kernel<4>
+        <<<dim3(grid_x, (M + 3) / 4), 256, smem, stream>>>(
+            x_p, wq_p, ws_p, wr_p, x_norm_ptr, max_lb_ptr, ub_p, M, V, H);
+  } else {
+    size_t smem = static_cast<size_t>(8) * H * sizeof(__nv_bfloat16);
+    vllm::basalt_lmhead::screen_q8_pass1_tiled_kernel<8>
+        <<<dim3(grid_x, (M + 7) / 8), 256, smem, stream>>>(
+            x_p, wq_p, ws_p, wr_p, x_norm_ptr, max_lb_ptr, ub_p, M, V, H);
+  }
 
   int filter_grid = min((V + 255) / 256, 256);
   vllm::basalt_lmhead::filter_candidates_kernel<<<dim3(filter_grid, M), 256, 0, stream>>>(

@@ -185,3 +185,171 @@ def chunk_fwd_o(
         BT=BT,
     )
     return o
+
+
+@triton.heuristics(
+    {
+        "USE_G": lambda args: args["g"] is not None,
+        "IS_VARLEN": lambda args: args["cu_seqlens_tok"] is not None,
+    }
+)
+@triton.autotune(
+    configs=[
+        triton.Config({"BK": BK, "BV": BV}, num_warps=num_warps, num_stages=num_stages)
+        for BK in BKV_LIST
+        for BV in BKV_LIST
+        for num_warps in NUM_WARPS
+        for num_stages in [2, 3, 4]
+    ],
+    key=["H", "K", "V", "BT", "HH"],
+)
+@triton.jit(do_not_specialize=["T_tok"])
+def chunk_fwd_kernel_o_householder(
+    q,  # [1, T_tok, Hg, K] compact normalized q
+    k,  # [1, T_tok*HH, Hg, K] expanded normalized k
+    v,  # [1, T_tok*HH, H, V] expanded v_new
+    h,  # [1, NT, H, V, K]
+    g,  # [1, T_tok*HH, H] expanded g_cumsum
+    o,  # [1, T_tok, H, V] compact output
+    cu_seqlens_tok,  # [N+1] token offsets (not expanded!)
+    chunk_indices,  # expanded chunk indices from prepare_chunk_indices(cu_seqlens_tok * HH, BT)
+    scale,
+    T_tok,
+    H: tl.constexpr,
+    Hg: tl.constexpr,
+    K: tl.constexpr,
+    V: tl.constexpr,
+    BT: tl.constexpr,
+    BT_Q: tl.constexpr,
+    HH: tl.constexpr,
+    BK: tl.constexpr,
+    BV: tl.constexpr,
+    USE_G: tl.constexpr,
+    IS_VARLEN: tl.constexpr,
+):
+    i_v, i_t, i_bh = (
+        tl.program_id(0),
+        tl.program_id(1).to(tl.int64),
+        tl.program_id(2).to(tl.int64),
+    )
+    i_b, i_h = i_bh // H, i_bh % H
+
+    if IS_VARLEN:
+        i_tg = i_t
+        i_n, i_t = (
+            tl.load(chunk_indices + i_t * 2).to(tl.int32),
+            tl.load(chunk_indices + i_t * 2 + 1).to(tl.int64),
+        )
+        bos_tok = tl.load(cu_seqlens_tok + i_n).to(tl.int32)
+        eos_tok = tl.load(cu_seqlens_tok + i_n + 1).to(tl.int32)
+        T_tok = eos_tok - bos_tok
+    else:
+        NT = tl.cdiv(T_tok * HH, BT)
+        i_tg = i_b * NT + i_t
+        bos_tok = i_b * T_tok
+
+    T_exp = T_tok * HH
+    bos_exp = bos_tok * HH
+
+    q += (bos_tok * Hg + i_h // (H // Hg)) * K
+    k += (bos_exp * Hg + i_h // (H // Hg)) * K
+    v += (bos_exp * H + i_h) * V
+    o += (bos_tok * H + i_h) * V
+    h += (i_tg * H + i_h).to(tl.int64) * V * K
+
+    o_t = i_t * BT + tl.arange(0, BT)
+    m_t = o_t < T_exp
+
+    # Which tokens' read steps (tok * HH + HH - 1) fall inside [i_t*BT, (i_t+1)*BT)?
+    chunk_lo = i_t * BT
+    chunk_hi = chunk_lo + BT
+    q_start = chunk_lo // HH
+    o_q = q_start + tl.arange(0, BT_Q)
+    o_t_q = o_q * HH + (HH - 1)
+    m_q = (o_t_q >= chunk_lo) & (o_t_q < chunk_hi) & (o_q < T_tok)
+
+    o_v = i_v * BV + tl.arange(0, BV)
+    b_o = tl.zeros([BT_Q, BV], dtype=tl.float32)
+    b_A = tl.zeros([BT_Q, BT], dtype=tl.float32)
+
+    for i_k in range(tl.cdiv(K, BK)):
+        o_k = i_k * BK + tl.arange(0, BK)
+        m_k = o_k < K
+        p_q = q + o_q[:, None] * (Hg * K) + o_k[None, :]
+        p_k = k + o_k[:, None] + o_t[None, :] * (Hg * K)
+        p_h = h + o_v[:, None] * K + o_k[None, :]
+        b_q = tl.load(p_q, mask=m_q[:, None] & m_k[None, :], other=0.0)
+        b_k = tl.load(p_k, mask=m_k[:, None] & m_t[None, :], other=0.0)
+        b_h = tl.load(p_h, mask=(o_v[:, None] < V) & m_k[None, :], other=0.0)
+
+        b_o += tl.dot(b_q, tl.trans(b_h))
+        b_A += tl.dot(b_q, b_k)
+
+    if USE_G:
+        g += bos_exp * H + i_h
+        b_g_q = tl.load(g + o_t_q * H, mask=m_q, other=0.0)
+        b_g_k = tl.load(g + o_t * H, mask=m_t, other=0.0)
+        b_o = b_o * exp(b_g_q)[:, None]
+        b_A = b_A * exp(b_g_q[:, None] - b_g_k[None, :])
+
+    m_A = (o_t_q[:, None] >= o_t[None, :]) & (m_q[:, None] & m_t[None, :])
+    b_A = tl.where(m_A, b_A, 0.0)
+
+    p_v = v + o_t[:, None] * (H * V) + o_v[None, :]
+    b_v = tl.load(p_v, mask=m_t[:, None] & (o_v < V)[None, :], other=0.0)
+
+    b_o = b_o * scale + tl.dot(b_A.to(b_v.dtype), b_v) * scale
+    p_o = o + o_q[:, None] * (H * V) + o_v[None, :]
+    tl.store(p_o, b_o.to(p_o.dtype.element_ty), mask=m_q[:, None] & (o_v < V)[None, :])
+
+
+def chunk_fwd_o_householder(
+    q_compact: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    h: torch.Tensor,
+    num_householder: int,
+    g: torch.Tensor | None = None,
+    scale: float | None = None,
+    cu_seqlens_tok: torch.Tensor | None = None,
+    chunk_indices: torch.Tensor | None = None,
+    chunk_size: int = FLA_CHUNK_SIZE,
+) -> torch.Tensor:
+    B, T_tok, Hg, K = q_compact.shape
+    H, V = v.shape[-2], v.shape[-1]
+    BT = chunk_size
+    BT_Q = max(16, triton.next_power_of_2(triton.cdiv(BT, num_householder)))
+    if chunk_indices is None and cu_seqlens_tok is not None:
+        chunk_indices = prepare_chunk_indices(cu_seqlens_tok * num_householder, BT)
+    NT = (
+        triton.cdiv(T_tok * num_householder, BT)
+        if cu_seqlens_tok is None
+        else len(chunk_indices)
+    )
+    if scale is None:
+        scale = K ** -0.5
+    o = torch.empty((B, T_tok, H, V), dtype=v.dtype, device=v.device)
+
+    def grid(meta):
+        return (triton.cdiv(V, meta["BV"]), NT, B * H)
+
+    chunk_fwd_kernel_o_householder[grid](
+        q_compact,
+        k,
+        v,
+        h,
+        g,
+        o,
+        cu_seqlens_tok,
+        chunk_indices,
+        scale,
+        T_tok=T_tok,
+        H=H,
+        Hg=Hg,
+        K=K,
+        V=V,
+        BT=BT,
+        BT_Q=BT_Q,
+        HH=num_householder,
+    )
+    return o

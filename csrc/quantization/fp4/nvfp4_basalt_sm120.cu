@@ -700,6 +700,18 @@ STABLE_TORCH_LIBRARY_IMPL(_C, CUDA, m) {
   m.impl("nvfp4_w4a16_moe_sm120", TORCH_BOX(&nvfp4_w4a16_moe_sm120));
   m.impl("mxfp4_w4a16_moe_clamped_relu2_sm120",
          TORCH_BOX(&mxfp4_w4a16_moe_clamped_relu2_sm120));
+  m.impl("mxfp4_swizzle_scales_sm120",
+         TORCH_BOX(&mxfp4_swizzle_scales_sm120));
+  m.impl("moe_build_grouped_meta_sm120",
+         TORCH_BOX(&moe_build_grouped_meta_sm120));
+  m.impl("mxfp8_moe_gather_quant_swizzled_sm120",
+         TORCH_BOX(&mxfp8_moe_gather_quant_swizzled_sm120));
+  m.impl("clamped_relu2_mxfp8_moe_quant_swizzled_sm120",
+         TORCH_BOX(&clamped_relu2_mxfp8_moe_quant_swizzled_sm120));
+  m.impl("moe_weighted_scatter_add_sm120",
+         TORCH_BOX(&moe_weighted_scatter_add_sm120));
+  m.impl("gdn_decode_prep_sm120", TORCH_BOX(&gdn_decode_prep_sm120));
+  m.impl("bf16_w16a16_gemv_sm120", TORCH_BOX(&bf16_w16a16_gemv_sm120));
   m.impl("mxfp4_dequant_experts_sm120",
          TORCH_BOX(&mxfp4_dequant_experts_sm120));
   m.impl("mxfp8_quantize_swizzled_sm120",

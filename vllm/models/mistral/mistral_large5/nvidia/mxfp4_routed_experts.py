@@ -448,8 +448,54 @@ _SM120_META_WS: dict[torch.device, torch.Tensor] = {}
 # Single shared prefill dequant buffer (w1 [G, N, K] and w2 [G, K, N] have
 # identical element counts and are never live simultaneously).
 _SM120_PREFILL_BUF: dict[tuple[torch.device, int, int, torch.dtype], torch.Tensor] = {}
-_SM120_MOE_DECODE_MAX_M = 1536
+_SM120_CUTLASS_PREFILL_WS: dict[
+    tuple[torch.device, int, int, int, int], dict[str, torch.Tensor | int]
+] = {}
+_SM120_MOE_DECODE_MAX_M = int(os.getenv("VLLM_SM120_MOE_DECODE_MAX_M", "64"))
 _SM120_PREFILL_CHUNK_E = 32
+_SM120_CUTLASS_CHUNK_M = 4096
+
+
+def _get_cutlass_prefill_ws(
+    dev: torch.device,
+    M: int,
+    N: int,
+    K: int,
+    E: int,
+    topk: int,
+) -> dict[str, torch.Tensor | int]:
+    cap_m = min(M, _SM120_CUTLASS_CHUNK_M)
+    key = (dev, N, K, E, topk)
+    ws = _SM120_CUTLASS_PREFILL_WS.get(key)
+    if ws is not None and int(ws["cap_m"]) >= cap_m:
+        return ws
+    # Round up initial allocation to 4096 (or cap_m) so vLLM memory profiling
+    # reserves the full chunk buffer once and never grows during serving.
+    alloc_m = max(cap_m, _SM120_CUTLASS_CHUNK_M)
+    max_s = alloc_m * topk
+    k_sf_pad1 = ((K // 32) + 3) & ~3
+    k_sf_pad2 = ((N // 32) + 3) & ~3
+    max_sf_rows = ((max_s + 128 * E) + 127) & ~127
+    ws = {
+        "cap_m": alloc_m,
+        "e_off1": torch.empty(E, dtype=torch.int32, device=dev),
+        "sf_off1": torch.empty(E, dtype=torch.int32, device=dev),
+        "ps1": torch.empty((E, 3), dtype=torch.int32, device=dev),
+        "act1": torch.empty(E, dtype=torch.int32, device=dev),
+        "e_off2": torch.empty(E, dtype=torch.int32, device=dev),
+        "sf_off2": torch.empty(E, dtype=torch.int32, device=dev),
+        "ps2": torch.empty((E, 3), dtype=torch.int32, device=dev),
+        "act2": torch.empty(E, dtype=torch.int32, device=dev),
+        "a_fp8": torch.empty((max_s, K), dtype=torch.uint8, device=dev),
+        "a_sf": torch.empty((max_sf_rows, k_sf_pad1), dtype=torch.uint8, device=dev),
+        # y_bf16 [S, K] aliases the prefix of h_bf16 [S, N] (never live together)
+        "h_bf16": torch.empty((max_s, N), dtype=torch.bfloat16, device=dev),
+        "h_fp8": torch.empty((max_s, N), dtype=torch.uint8, device=dev),
+        "h_sf": torch.empty((max_sf_rows, k_sf_pad2), dtype=torch.uint8, device=dev),
+        "out_f32": torch.empty((alloc_m, K), dtype=torch.float32, device=dev),
+    }
+    _SM120_CUTLASS_PREFILL_WS[key] = ws
+    return ws
 
 
 class MistralSm120Mxfp4MoEMethod(FusedMoEMethodBase):
@@ -607,23 +653,49 @@ class MistralSm120Mxfp4MoEMethod(FusedMoEMethodBase):
             replace_parameter(layer, "w2_weight", w2_q.contiguous())
             replace_parameter(layer, "w2_weight_scale", w2_s.contiguous())
         cast("Any", layer)._already_called_process_weights_after_loading = True
-        # Pre-allocate decode, expert-grouping, and shared prefill scratch here
+        # Pre-allocate decode, expert-grouping, and prefill scratch here
         # so vLLM's KV cache memory profiler accounts for 100% of it before
         # sizing the KV cache (prevents post-boot WDDM/MCDM Sysmem spills) and
         # CUDA graph capture never triggers dynamic allocation on first replay.
         dev = layer.w13_weight.device
+        use_cutlass_prefill = (
+            os.getenv("VLLM_SM120_CUTLASS_MOE_PREFILL", "1") != "0"
+            and self.intermediate_size % 128 == 0
+            and self.hidden_size % 128 == 0
+            and hasattr(torch.ops._C, "cutlass_mxfp8_mxfp4_group_mm_sm120")
+            and hasattr(torch.ops._C, "mxfp4_swizzle_scales_sm120")
+            and dev.type == "cuda"
+        )
+        if use_cutlass_prefill:
+            w13_swiz = torch.empty_like(layer.w13_weight_scale.data)
+            w2_swiz = torch.empty_like(layer.w2_weight_scale.data)
+            torch.ops._C.mxfp4_swizzle_scales_sm120(w13_swiz, layer.w13_weight_scale.data)
+            torch.ops._C.mxfp4_swizzle_scales_sm120(w2_swiz, layer.w2_weight_scale.data)
+            replace_parameter(layer, "w13_weight_scale", w13_swiz)
+            replace_parameter(layer, "w2_weight_scale", w2_swiz)
+            cast("Any", layer)._sm120_sf_swizzled = True
+            _get_cutlass_prefill_ws(
+                dev,
+                _SM120_CUTLASS_CHUNK_M,
+                self.intermediate_size,
+                self.hidden_size,
+                self.num_experts,
+                self.moe.experts_per_token,
+            )
+        else:
+            cast("Any", layer)._sm120_sf_swizzled = False
+            prefill_dtype = getattr(layer, "params_dtype", torch.bfloat16)
+            buf_key = (dev, self.intermediate_size, self.hidden_size, prefill_dtype)
+            if buf_key not in _SM120_PREFILL_BUF:
+                _SM120_PREFILL_BUF[buf_key] = torch.empty(
+                    _SM120_PREFILL_CHUNK_E * self.intermediate_size * self.hidden_size,
+                    dtype=prefill_dtype,
+                    device=dev,
+                )
         if dev not in _SM120_META_WS:
             # ((3 * 512 + 4) rounded to 4) + 32 * 4096 floats (~530 KB)
             _SM120_META_WS[dev] = torch.empty(
                 (3 * 512 + 8) + 32 * 4096, dtype=torch.int32, device=dev
-            )
-        prefill_dtype = getattr(layer, "params_dtype", torch.bfloat16)
-        buf_key = (dev, self.intermediate_size, self.hidden_size, prefill_dtype)
-        if buf_key not in _SM120_PREFILL_BUF:
-            _SM120_PREFILL_BUF[buf_key] = torch.empty(
-                _SM120_PREFILL_CHUNK_E * self.intermediate_size * self.hidden_size,
-                dtype=prefill_dtype,
-                device=dev,
             )
 
     def get_fused_moe_quant_config(
@@ -655,7 +727,9 @@ class MistralSm120Mxfp4MoEMethod(FusedMoEMethodBase):
         N = layer.w13_weight.shape[1]
         clamp_scale = float(self.moe.activation_clamped_relu2_limit or 0.0)
 
-        if M <= _SM120_MOE_DECODE_MAX_M:
+        sf_is_swizzled = bool(getattr(layer, "_sm120_sf_swizzled", False))
+        decode_max_m = int(os.getenv("VLLM_SM120_MOE_DECODE_MAX_M", str(_SM120_MOE_DECODE_MAX_M)))
+        if M <= decode_max_m:
             out = torch.empty((M, K), dtype=x_contig.dtype, device=x_contig.device)
             if M <= 32:
                 ws_key = (x_contig.device, topk, N, x_contig.dtype)
@@ -698,8 +772,87 @@ class MistralSm120Mxfp4MoEMethod(FusedMoEMethodBase):
                 topk_i,
                 clamp_scale,
                 meta_ws,
+                sf_is_swizzled,
             )
             return out
+
+        if (
+            sf_is_swizzled
+            and x_contig.dtype == torch.bfloat16
+            and E <= 2048
+            and os.getenv("VLLM_SM120_CUTLASS_MOE_PREFILL", "1") != "0"
+        ):
+            # Zero-sync CUTLASS SM120a MXFP8 x MXFP4 grouped GEMM prefill pipeline
+            pws = _get_cutlass_prefill_ws(x_contig.device, M, N, K, E, topk)
+            e_off1 = cast("torch.Tensor", pws["e_off1"])
+            sf_off1 = cast("torch.Tensor", pws["sf_off1"])
+            ps1 = cast("torch.Tensor", pws["ps1"])
+            act1 = cast("torch.Tensor", pws["act1"])
+            e_off2 = cast("torch.Tensor", pws["e_off2"])
+            sf_off2 = cast("torch.Tensor", pws["sf_off2"])
+            ps2 = cast("torch.Tensor", pws["ps2"])
+            act2 = cast("torch.Tensor", pws["act2"])
+            a_fp8_full = cast("torch.Tensor", pws["a_fp8"])
+            a_sf = cast("torch.Tensor", pws["a_sf"])
+            h_bf16_full = cast("torch.Tensor", pws["h_bf16"])
+            h_fp8_full = cast("torch.Tensor", pws["h_fp8"])
+            h_sf = cast("torch.Tensor", pws["h_sf"])
+            out_f32_full = cast("torch.Tensor", pws["out_f32"])
+
+            out = torch.empty((M, K), dtype=x_contig.dtype, device=x_contig.device)
+            chunk_m = _SM120_CUTLASS_CHUNK_M
+            for m0 in range(0, M, chunk_m):
+                m1 = min(m0 + chunk_m, M)
+                mc = m1 - m0
+                S = mc * topk
+                flat_ids = topk_i[m0:m1].reshape(-1)
+                flat_wts = topk_w[m0:m1].reshape(-1)
+                valid = (flat_ids >= 0) & (flat_ids < E)
+                safe_ids = torch.where(valid, flat_ids, 0).to(torch.int32)
+                safe_wts = torch.where(valid, flat_wts, 0.0)
+
+                order = torch.argsort(safe_ids)
+                sorted_e = safe_ids[order]
+                sorted_tok = torch.div(order, topk, rounding_mode="floor")
+                sorted_wts = safe_wts[order]
+
+                torch.ops._C.moe_build_grouped_meta_sm120(
+                    e_off1, sf_off1, ps1, act1, sorted_e, E, N, K
+                )
+                torch.ops._C.moe_build_grouped_meta_sm120(
+                    e_off2, sf_off2, ps2, act2, sorted_e, E, K, N
+                )
+
+                a_fp8 = a_fp8_full[:S]
+                h_bf16 = h_bf16_full[:S]
+                h_fp8 = h_fp8_full[:S]
+                y_bf16 = h_bf16_full.view(-1)[: S * K].view(S, K)
+                out_f32 = out_f32_full[:mc]
+                out_c = out[m0:m1]
+
+                torch.ops._C.mxfp8_moe_gather_quant_swizzled_sm120(
+                    a_fp8, a_sf, x_contig[m0:m1], sorted_tok, e_off1, sf_off1, ps1, sorted_e
+                )
+                torch.ops._C.cutlass_mxfp8_mxfp4_group_mm_sm120(
+                    h_bf16, a_fp8, layer.w13_weight, a_sf, layer.w13_weight_scale,
+                    ps1, e_off1, sf_off1, act1,
+                )
+                torch.ops._C.clamped_relu2_mxfp8_moe_quant_swizzled_sm120(
+                    h_fp8, h_sf, h_bf16, e_off2, sf_off2, ps2, sorted_e, clamp_scale
+                )
+                torch.ops._C.cutlass_mxfp8_mxfp4_group_mm_sm120(
+                    y_bf16, h_fp8, layer.w2_weight, h_sf, layer.w2_weight_scale,
+                    ps2, e_off2, sf_off2, act2,
+                )
+                torch.ops._C.moe_weighted_scatter_add_sm120(
+                    out_c, out_f32, y_bf16, sorted_tok, sorted_wts
+                )
+            return out
+
+        assert not sf_is_swizzled, (
+            "VLLM_SM120_CUTLASS_MOE_PREFILL=0 must be set before model load "
+            "to use the BF16 dequant prefill fallback with linear scales"
+        )
 
         # Prefill fast path (M > 1024): selective SM120a dequant + grouped_mm
         from vllm.models.mistral.mistral_large5.nvidia.moe import clamped_relu2

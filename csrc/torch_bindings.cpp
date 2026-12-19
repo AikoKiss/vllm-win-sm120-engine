@@ -208,7 +208,44 @@ STABLE_TORCH_LIBRARY_FRAGMENT(_C, ops) {
       "    Tensor! out, Tensor! workspace_inter, Tensor a,"
       "    Tensor w1_fp4, Tensor w1_sf, Tensor w2_fp4, Tensor w2_sf,"
       "    Tensor topk_weights_f32, Tensor topk_ids, float clamp_scale,"
-      "    Tensor? meta_ws=None) -> ()");
+      "    Tensor? meta_ws=None, bool sf_is_swizzled=False) -> ()");
+  ops.def(
+      "mxfp4_swizzle_scales_sm120(Tensor! out_sf, Tensor in_sf) -> ()");
+  ops.def(
+      "moe_build_grouped_meta_sm120("
+      "    Tensor! expert_offsets, Tensor! sf_offsets, Tensor! problem_sizes,"
+      "    Tensor! active_expert_ids, Tensor sorted_e,"
+      "    int num_experts, int N, int K) -> ()");
+  ops.def(
+      "mxfp8_moe_gather_quant_swizzled_sm120("
+      "    Tensor! out_fp8, Tensor! out_sf, Tensor x, Tensor sorted_tok,"
+      "    Tensor expert_offsets, Tensor sf_offsets, Tensor problem_sizes,"
+      "    Tensor row_to_expert) -> ()");
+  ops.def(
+      "clamped_relu2_mxfp8_moe_quant_swizzled_sm120("
+      "    Tensor! out_fp8, Tensor! out_sf, Tensor h_bf16,"
+      "    Tensor expert_offsets, Tensor sf_offsets, Tensor problem_sizes,"
+      "    Tensor row_to_expert, float clamp_scale) -> ()");
+  ops.def(
+      "moe_weighted_scatter_add_sm120("
+      "    Tensor! out_bf16, Tensor! out_f32, Tensor y_bf16,"
+      "    Tensor sorted_tok, Tensor sorted_wts) -> ()");
+  ops.def(
+      "cutlass_mxfp8_mxfp4_group_mm_sm120("
+      "    Tensor! output, Tensor a_fp8, Tensor b_fp4,"
+      "    Tensor a_blockscale, Tensor b_blockscales,"
+      "    Tensor problem_sizes, Tensor expert_offsets,"
+      "    Tensor sf_offsets, Tensor active_expert_ids) -> ()");
+  ops.def(
+      "gdn_decode_prep_sm120("
+      "    Tensor! mixed_qkv, Tensor! conv_state, Tensor conv_weight,"
+      "    Tensor state_indices, Tensor hidden_states,"
+      "    Tensor decay_beta_weight, Tensor! decay_beta_out,"
+      "    Tensor? query_start_loc=None, Tensor? num_accepted_tokens=None,"
+      "    int null_block_id=0) -> ()");
+  ops.def(
+      "bf16_w16a16_gemv_sm120("
+      "    Tensor! out, Tensor x, Tensor weight, bool out_fp32=False) -> ()");
   ops.def(
       "mxfp4_dequant_experts_sm120(Tensor! out, Tensor w_fp4, Tensor w_sf,"
       "                            Tensor expert_ids) -> ()");

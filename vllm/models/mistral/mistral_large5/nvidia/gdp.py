@@ -32,6 +32,7 @@ from vllm.model_executor.layers.layernorm import RMSNormGated
 from vllm.model_executor.layers.linear import (
     MergedColumnParallelLinear,
     RowParallelLinear,
+    UnquantizedLinearMethod,
 )
 from vllm.model_executor.layers.mamba.abstract import (
     get_mamba_prefill_checkpoint_alignment,
@@ -187,6 +188,98 @@ def gated_delta_net_prefill(
 
     """
     num_householder = k.shape[2]
+    if (
+        num_householder >= 2
+        and q.is_cuda
+        and q.dtype in (torch.bfloat16, torch.float16)
+        and os.getenv("VLLM_SM120_COMPACT_GDP_PREFILL", "1") != "0"
+    ):
+        from vllm.third_party.flash_linear_attention.ops.chunk_delta_h import (
+            chunk_gated_delta_rule_fwd_h,
+        )
+        from vllm.third_party.flash_linear_attention.ops.chunk_o import (
+            chunk_fwd_o_householder,
+        )
+        from vllm.third_party.flash_linear_attention.ops.chunk_scaled_dot_kkt import (
+            chunk_scaled_dot_kkt_fwd,
+        )
+        from vllm.third_party.flash_linear_attention.ops.cumsum import (
+            chunk_local_cumsum,
+        )
+        from vllm.third_party.flash_linear_attention.ops.index import (
+            prepare_chunk_indices,
+        )
+        from vllm.third_party.flash_linear_attention.ops.l2norm import l2norm_fwd
+        from vllm.third_party.flash_linear_attention.ops.solve_tril import solve_tril
+        from vllm.third_party.flash_linear_attention.ops.wy_fast import (
+            recompute_w_u_fwd,
+        )
+
+        num_tokens = q.shape[0]
+        expanded_cu_seqlens = _householder_step_offsets(cu_seqlens, num_householder)
+        chunk_indices = prepare_chunk_indices(expanded_cu_seqlens, FLA_CHUNK_SIZE)
+        q_norm = l2norm_fwd(q.contiguous().unsqueeze(0))
+        k_exp = l2norm_fwd(k.transpose(1, 2).contiguous().flatten(0, 1).unsqueeze(0))
+        v_exp = v.transpose(1, 2).contiguous().flatten(0, 1).unsqueeze(0)
+        expanded_g = g.new_zeros(num_tokens, num_householder, g.shape[1])
+        expanded_g[:, 0] = g
+        g_exp = expanded_g.flatten(0, 1).unsqueeze(0).contiguous()
+        beta_exp = beta.transpose(1, 2).contiguous().flatten(0, 1).unsqueeze(0)
+        scale = q.shape[-1] ** -0.5
+
+        g_cs = chunk_local_cumsum(
+            g_exp,
+            chunk_size=FLA_CHUNK_SIZE,
+            cu_seqlens=expanded_cu_seqlens,
+            chunk_indices=chunk_indices,
+        )
+        A = chunk_scaled_dot_kkt_fwd(
+            k=k_exp,
+            beta=beta_exp,
+            g=g_cs,
+            cu_seqlens=expanded_cu_seqlens,
+            chunk_indices=chunk_indices,
+            output_dtype=torch.float32,
+        )
+        A = solve_tril(
+            A=A,
+            cu_seqlens=expanded_cu_seqlens,
+            chunk_indices=chunk_indices,
+            output_dtype=k_exp.dtype,
+        )
+        w, u = recompute_w_u_fwd(
+            k=k_exp,
+            v=v_exp,
+            beta=beta_exp,
+            A=A,
+            g_cumsum=g_cs,
+            cu_seqlens=expanded_cu_seqlens,
+            chunk_indices=chunk_indices,
+        )
+        h, v_new, final_state = chunk_gated_delta_rule_fwd_h(
+            k=k_exp,
+            w=w,
+            u=u,
+            g=g_cs,
+            initial_state=initial_state,
+            output_final_state=True,
+            cu_seqlens=expanded_cu_seqlens,
+            chunk_indices=chunk_indices,
+        )
+        o_compact = chunk_fwd_o_householder(
+            q_compact=q_norm,
+            k=k_exp,
+            v=v_new,
+            h=h,
+            num_householder=num_householder,
+            g=g_cs,
+            scale=scale,
+            cu_seqlens_tok=cu_seqlens,
+            chunk_indices=chunk_indices,
+        )
+        assert final_state is not None, "GDN kernel did not return its final state"
+        return o_compact[0].to(q.dtype), final_state
+
     q, k, v, g, beta = _expand_householder_updates(q, k, v, g, beta)
     output, final_state = chunk_gated_delta_rule(
         q=q,
@@ -1100,10 +1193,20 @@ class MistralGDPAttention(GatedDeltaNetAttention):
             or not (metadata.num_decodes or metadata.num_spec_decodes)
         ):
             return False
+        use_sm120_prep = (
+            current_platform.is_cuda()
+            and current_platform.is_device_capability_family(120)
+            and hasattr(torch.ops._C, "gdn_decode_prep_sm120")
+            and os.getenv("VLLM_SM120_GDN_DECODE_PREP", "1") != "0"
+            and self.w_decay_beta.weight.dtype in (torch.bfloat16, torch.float16)
+        )
         return (
             self.conv_kernel_size == 4
-            and (1 + self.num_spec) in self.cake_windows
-            and self.local_v_heads * (1 + self.num_householder) <= MAX_NUM_LOGITS
+            and ((1 + self.num_spec) in self.cake_windows or use_sm120_prep)
+            and (
+                use_sm120_prep
+                or self.local_v_heads * (1 + self.num_householder) <= MAX_NUM_LOGITS
+            )
             and not isinstance(self.w_decay_beta, BaseLayerWithLoRA)
             and not envs.VLLM_BATCH_INVARIANT
         )
@@ -1169,29 +1272,55 @@ class MistralGDPAttention(GatedDeltaNetAttention):
             f"Expected an unquantized decay/beta weight, got {type(weight)}"
         )
         kv_out = window_slots = None
-        if num_accepted is not None and self.verify_glue:
-            k_out = mixed_qkv.new_empty(
-                num_tokens, self.num_householder, self.local_k_heads, self.head_k_dim
+        if (
+            (1 + self.num_spec) not in self.cake_windows
+            and current_platform.is_cuda()
+            and current_platform.is_device_capability_family(120)
+            and hasattr(torch.ops._C, "gdn_decode_prep_sm120")
+            and os.getenv("VLLM_SM120_GDN_DECODE_PREP", "1") != "0"
+        ):
+            decay_beta_out = hidden_states.new_empty(
+                num_tokens,
+                self.local_v_heads * (1 + self.num_householder),
             )
-            v_out = mixed_qkv.new_empty(
-                num_tokens, self.num_householder, self.local_v_heads, self.head_v_dim
+            torch.ops._C.gdn_decode_prep_sm120(
+                mixed_qkv,
+                conv_state,
+                conv_weight,
+                conv_slots.contiguous(),
+                hidden_states[:num_tokens].contiguous(),
+                weight,
+                decay_beta_out,
+                conv_qsl,
+                num_accepted,
+                NULL_BLOCK_ID,
             )
-            kv_out = (k_out, v_out)
-            window_slots = group_window_slots(metadata, state_indices, num_accepted)
-        decay, beta_logits = gdn_decode_prep(
-            mixed_qkv,
-            conv_state,
-            conv_weight,
-            conv_slots,
-            hidden_states,
-            weight,
-            self.local_v_heads,
-            self.num_householder,
-            NULL_BLOCK_ID,
-            query_start_loc=conv_qsl,
-            num_accepted_tokens=num_accepted,
-            kv_out=kv_out,
-        )
+            decay = decay_beta_out[:, : self.local_v_heads]
+            beta_logits = self._beta_logits(decay_beta_out[:, self.local_v_heads :])
+        else:
+            if num_accepted is not None and self.verify_glue:
+                k_out = mixed_qkv.new_empty(
+                    num_tokens, self.num_householder, self.local_k_heads, self.head_k_dim
+                )
+                v_out = mixed_qkv.new_empty(
+                    num_tokens, self.num_householder, self.local_v_heads, self.head_v_dim
+                )
+                kv_out = (k_out, v_out)
+                window_slots = group_window_slots(metadata, state_indices, num_accepted)
+            decay, beta_logits = gdn_decode_prep(
+                mixed_qkv,
+                conv_state,
+                conv_weight,
+                conv_slots,
+                hidden_states,
+                weight,
+                self.local_v_heads,
+                self.num_householder,
+                NULL_BLOCK_ID,
+                query_start_loc=conv_qsl,
+                num_accepted_tokens=num_accepted,
+                kv_out=kv_out,
+            )
         self._decode(
             mixed_qkv,
             decay,
@@ -1598,7 +1727,7 @@ class MistralGDPAttention(GatedDeltaNetAttention):
             output.is_cuda
             and output.dtype in (torch.bfloat16, torch.float16)
             and self.head_v_dim == 64
-            and output.shape[0] <= 32
+            and os.getenv("VLLM_SM120_CUDA_ONORM", "1") != "0"
             and current_platform.is_device_capability_family(120)
             and hasattr(torch.ops._C, "rmsnorm_gated_silu_sm120")
         ):
@@ -1611,9 +1740,39 @@ class MistralGDPAttention(GatedDeltaNetAttention):
                 float(self.o_norm.eps),
                 self.head_v_dim,
             )
-            output, _ = call_row_parallel(self.o_proj, normed_out)
+            o_in = normed_out
         else:
-            output, _ = call_row_parallel(self.o_proj, self.o_norm(output, gate))
+            o_in = self.o_norm(output, gate)
+        if (
+            self.tp_size == 1
+            and o_in.is_cuda
+            and o_in.ndim == 2
+            and 1 <= o_in.shape[0] <= 4
+            and o_in.dtype == torch.bfloat16
+            and o_in.shape[1] % 8 == 0
+            and os.getenv("VLLM_SM120_BF16_GEMV", "1") != "0"
+            and current_platform.is_device_capability_family(120)
+            and hasattr(torch.ops._C, "bf16_w16a16_gemv_sm120")
+            and not isinstance(self.o_proj, BaseLayerWithLoRA)
+            and getattr(self.o_proj, "bias", None) is None
+            and isinstance(
+                getattr(self.o_proj, "quant_method", None), UnquantizedLinearMethod
+            )
+            and getattr(self.o_proj, "weight", None) is not None
+            and self.o_proj.weight.dtype == torch.bfloat16
+            and self.o_proj.weight.is_contiguous()
+        ):
+            o_in_c = o_in.contiguous()
+            o_out = torch.empty(
+                (o_in_c.shape[0], self.o_proj.weight.shape[0]),
+                dtype=torch.bfloat16,
+                device=o_in_c.device,
+            )
+            torch.ops._C.bf16_w16a16_gemv_sm120(
+                o_out, o_in_c, self.o_proj.weight, False
+            )
+            return o_out
+        output, _ = call_row_parallel(self.o_proj, o_in)
         return output
 
 
