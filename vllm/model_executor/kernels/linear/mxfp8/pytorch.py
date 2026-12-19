@@ -95,15 +95,47 @@ class TorchMxFp8LinearKernel(Mxfp8LinearKernel):
         else:
             # weight stored [N, K]; transpose to column-major for _scaled_mm.
             N, K = weight.shape
-            mat_b = weight.t()
             if qa is not None:
                 x_fp8, x_scale = qa.data, qa.scale
-            else:
-                assert isinstance(x, torch.Tensor)
-                input_2d = x.reshape(-1, K)
-                x_fp8, x_scale = mxfp8_e4m3_quantize(
-                    input_2d, is_sf_swizzled_layout=True
+                x_scale = x_scale.view(_E8M0)
+                out = torch._scaled_mm(
+                    x_fp8,
+                    weight.t(),
+                    scale_a=x_scale,
+                    scale_b=weight_scale,
+                    bias=bias,
+                    out_dtype=out_dtype,
                 )
+                return out.reshape(*input_shape[:-1], N)
+
+            assert isinstance(x, torch.Tensor)
+            input_2d = x.reshape(-1, K)
+            M = input_2d.shape[0]
+            # Native SM120a W8A16 decode GEMV directly over swizzled scales:
+            # 2-6x faster than quant+cuBLASLt and Marlin for small batches (M<=8)
+            # with zero activation quantization loss.
+            if (
+                1 <= M <= 8
+                and K % MXFP8_BLOCK_SIZE == 0
+                and input_2d.dtype in (torch.bfloat16, torch.float16)
+                and out_dtype == input_2d.dtype
+                and current_platform.is_device_capability_family(120)
+                and hasattr(torch.ops._C, "mxfp8_w8a16_gemv_sm120")
+            ):
+                out = torch.empty((M, N), dtype=out_dtype, device=input_2d.device)
+                torch.ops._C.mxfp8_w8a16_gemv_sm120(
+                    out,
+                    input_2d.contiguous(),
+                    weight,
+                    weight_scale.view(torch.uint8),
+                    bias,
+                )
+                return out.reshape(*input_shape[:-1], N)
+
+            mat_b = weight.t()
+            x_fp8, x_scale = mxfp8_e4m3_quantize(
+                input_2d, is_sf_swizzled_layout=True
+            )
             x_scale = x_scale.view(_E8M0)
 
         out = torch._scaled_mm(

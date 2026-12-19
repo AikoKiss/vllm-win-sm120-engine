@@ -119,6 +119,68 @@ class MiniMaxM3SparseConfig(VerifyAndUpdateConfig):
             )
 
 
+class MistralLarge5ForCausalLMConfig(VerifyAndUpdateConfig):
+    """Model config verification for vLLM-native Mistral Large 5."""
+
+    @staticmethod
+    def verify_and_update_config(vllm_config: "VllmConfig") -> None:
+        from vllm.models.mistral.mistral_large5.nvidia.fp8_scales import (
+            exclude_ml5_modules_without_fp8_scales,
+        )
+
+        HybridAttentionMambaModelConfig.verify_and_update_config(vllm_config)
+        exclude_ml5_modules_without_fp8_scales(vllm_config)
+
+        kernel_config = getattr(vllm_config, "kernel_config", None)
+        if kernel_config is not None and getattr(
+            kernel_config, "enable_flashinfer_autotune", None
+        ):
+            kernel_config.enable_flashinfer_autotune = False
+            logger.info_once(
+                "MistralLarge5: FlashInfer autotuning disabled (pinned MoE tactics)."
+            )
+
+        compilation_config = vllm_config.compilation_config
+        gdp_attn_op = "vllm::mistral_large5_gdp_attention"
+        if gdp_attn_op not in compilation_config._attention_ops:
+            compilation_config._attention_ops = [  # type: ignore[misc]
+                *compilation_config._attention_ops,
+                gdp_attn_op,
+            ]
+        if (
+            compilation_config.splitting_ops is not None
+            and gdp_attn_op not in compilation_config.splitting_ops
+        ):
+            compilation_config.splitting_ops.append(gdp_attn_op)
+
+        model_config = vllm_config.model_config
+        if model_config is None:
+            return
+        text_config = model_config.hf_text_config
+        cache_config = vllm_config.cache_config
+        if getattr(text_config, "index_topk", None):
+            _set_deepseek_indexer_logits_dtype(vllm_config)
+            if cache_config.cache_dtype == "auto":
+                cache_config.cache_dtype = "fp8_ds_mla"
+                logger.info_once("Using fp8_ds_mla kv-cache for MistralLarge5 DSA")
+            if not cache_config.user_specified_block_size:
+                cache_config.block_size = 64
+
+        if (
+            current_platform.is_cuda()
+            and (
+                current_platform.is_device_capability_family(100)
+                or current_platform.is_device_capability_family(120)
+            )
+            and (mm_config := model_config.multimodal_config) is not None
+            and mm_config.mm_encoder_attn_backend is None
+        ):
+            from vllm.v1.attention.backends.registry import AttentionBackendEnum
+
+            mm_config.mm_encoder_attn_backend = AttentionBackendEnum.TORCH_SDPA
+            logger.info_once("MistralLarge5: using TORCH_SDPA for ViT on Blackwell.")
+
+
 class MistralLarge4ForCausalLM(VerifyAndUpdateConfig):
     @staticmethod
     def verify_and_update_config(vllm_config: "VllmConfig") -> None:
@@ -1583,6 +1645,8 @@ MODELS_CONFIG_MAP: dict[str, type[VerifyAndUpdateConfig]] = {
         MiniMaxM3SparseForConditionalGenerationConfig
     ),
     "MistralLarge4ForCausalLM": MistralLarge4ForCausalLM,
+    "MistralLarge5ForCausalLM": MistralLarge5ForCausalLMConfig,
+    "MistralLarge5ForConditionalGeneration": MistralLarge5ForCausalLMConfig,
     "MuseGlimmerForCausalLM": MuseGlimmerAttentionConfig,
     "MuseGlimmerForConditionalGeneration": MuseGlimmerAttentionConfig,
     "NemotronHForCausalLM": NemotronHForCausalLMConfig,

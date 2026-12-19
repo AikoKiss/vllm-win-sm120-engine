@@ -13,10 +13,51 @@ cmake_minimum_required(VERSION 3.26)
 # cmake --install . --component _C
 project(vllm_extensions LANGUAGES CXX)
 
-set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
-set(CMAKE_CUDA_STANDARD 20)
+set(CMAKE_CUDA_STANDARD 17)
 set(CMAKE_CUDA_STANDARD_REQUIRED ON)
+
+# Windows/MSVC opt-in switch for native SM120 (Blackwell) FP8/NVFP4 CUTLASS kernels.
+set(VLLM_WIN_NATIVE_SM120 OFF)
+if(WIN32)
+  if("$ENV{VLLM_WIN_NATIVE_SM120}" MATCHES "^(1|ON|TRUE|YES)$")
+    set(VLLM_WIN_NATIVE_SM120 ON)
+  endif()
+  message(STATUS "Windows opt-ins: VLLM_WIN_NATIVE_SM120=${VLLM_WIN_NATIVE_SM120}")
+  if(DEFINED ENV{VLLM_CUDA_SHIM_DIR})
+    set(CMAKE_CUDA_FLAGS "-I$ENV{VLLM_CUDA_SHIM_DIR} ${CMAKE_CUDA_FLAGS}")
+  endif()
+endif()
+
+# Several sources need C++20 (template lambdas, designated initializers). They
+# get C++20 individually; the rest stays at C++17 because MSVC 14.44 in C++20
+# mode mis-parses CUTE's packs with /Zc:preprocessor (C3545 -> C2976 in
+# cute::Layout), so any translation unit that includes CUTLASS must stay C++17.
+set_source_files_properties(
+  csrc/activation_kernels.cu
+  csrc/attention/dcp_utils/dcp_direct_a2a_lse_reduce.cu
+  csrc/gdn/fused_gdn_decode_kernel.cu
+  csrc/quantization/fused_kernels/fused_silu_mul_block_quant.cu
+  csrc/topk.cu
+  csrc/cooperative_topk.cu
+  csrc/custom_all_gather_reduce_scatter.cu
+  csrc/beam/allreduce_norm.cu
+  csrc/moe/topk_softplus_sqrt.cu
+  csrc/moe/topk_softplus_sqrt_f16_int32.cu
+  csrc/moe/topk_softplus_sqrt_f16_int64.cu
+  csrc/moe/topk_softplus_sqrt_f16_uint32.cu
+  csrc/moe/topk_softplus_sqrt_f32_int32.cu
+  csrc/moe/topk_softplus_sqrt_f32_int64.cu
+  csrc/moe/topk_softplus_sqrt_f32_uint32.cu
+  csrc/moe/topk_softplus_sqrt_bf16_int32.cu
+  csrc/moe/topk_softplus_sqrt_bf16_int64.cu
+  csrc/moe/topk_softplus_sqrt_bf16_uint32.cu
+  csrc/moe/muse_spark_routing.cu
+  PROPERTIES COMPILE_OPTIONS "-std=c++20")
+set_source_files_properties(
+  csrc/cpu/sgl-kernels/topk.cpp
+  PROPERTIES COMPILE_OPTIONS "/std:c++20")
 set(CMAKE_HIP_STANDARD 20)
 set(CMAKE_HIP_STANDARD_REQUIRED ON)
 
@@ -88,7 +129,7 @@ endif()
 # `VLLM_PYTHON_EXECUTABLE` and is one of the supported versions.
 #
 if (VLLM_PYTHON_EXECUTABLE)
-  find_python_from_executable(${VLLM_PYTHON_EXECUTABLE} "${PYTHON_SUPPORTED_VERSIONS}")
+  find_python_from_executable("${VLLM_PYTHON_EXECUTABLE}" "${PYTHON_SUPPORTED_VERSIONS}")
 else()
   message(FATAL_ERROR
     "Please set VLLM_PYTHON_EXECUTABLE to the path of the desired python version"
@@ -104,6 +145,16 @@ append_cmake_prefix_path("torch" "torch.utils.cmake_prefix_path")
 find_program(NVCC_EXECUTABLE nvcc)
 if (CUDA_FOUND AND NOT NVCC_EXECUTABLE)
     message(FATAL_ERROR "nvcc not found")
+endif()
+
+#
+# Force CUDA toolkit to match CUDA_HOME to avoid version mismatch when
+# multiple CUDA versions are installed.
+#
+if(DEFINED ENV{CUDA_HOME})
+  set(CUDA_TOOLKIT_ROOT_DIR "$ENV{CUDA_HOME}" CACHE PATH "" FORCE)
+  set(CUDAToolkit_ROOT "$ENV{CUDA_HOME}" CACHE PATH "" FORCE)
+  set(CUDA_BIN_PATH "$ENV{CUDA_HOME}" CACHE PATH "" FORCE)
 endif()
 
 #
@@ -165,6 +216,24 @@ define_extension_target(
   SOURCES csrc/fs_io.cpp
   USE_SABI 3.11
   WITH_SOABI)
+
+# Zero-copy 100GbE TCP network KV cache client (TrueNAS RAM + NVMe spill)
+if(WIN32)
+  define_extension_target(
+    _net_kv_C
+    DESTINATION vllm
+    LANGUAGE CXX
+    SOURCES csrc/net_kv_win.cpp
+    LIBRARIES ws2_32)
+else()
+  define_extension_target(
+    _net_kv_C
+    DESTINATION vllm
+    LANGUAGE CXX
+    SOURCES csrc/net_kv_win.cpp
+    USE_SABI 3.11
+    WITH_SOABI)
+endif()
 
 #
 # Forward the non-CUDA device extensions to external CMake scripts.
@@ -273,9 +342,64 @@ endif()
 # Set CUDA include flags for CXX compiler.
 #
 if(VLLM_GPU_LANG STREQUAL "CUDA")
-  set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -I${CUDA_TOOLKIT_ROOT_DIR}/include")
+  if(MSVC)
+    # MSVC needs explicit CUDA include path for host compiler
+    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} \"-I${CUDA_TOOLKIT_ROOT_DIR}/include\"")
+    add_compile_definitions(_CRT_DECLARE_NONSTDC_NAMES=1)
+    # Tell torch headers we're building with CUDA (activates Windows
+    # workaround in compiled_autograd.h for CCCL 'std' ambiguity)
+    add_compile_definitions(USE_CUDA)
+    # Use standard conforming preprocessor for correct variadic macro handling.
+    # CUDA 13.3 + MSVC 14.44 mis-parse CUTE's packs with /Zc:preprocessor
+    # (C3545 in cute/stride.hpp, then C2976 in cute::Layout), so the port keeps
+    # the traditional preprocessor unless the builder opts in.
+    # Use standard conforming preprocessor for correct variadic macro handling.
+    # CCCL 3.x requires it; CUTE's packs need C++17 (see the standard above).
+    set(VLLM_WIN_CONFORMING_PP ON CACHE BOOL "Use /Zc:preprocessor with MSVC" FORCE)
+    if(VLLM_WIN_CONFORMING_PP)
+      set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} /Zc:preprocessor")
+      set(CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} -Xcompiler=/Zc:preprocessor")
+    endif()
+    # Report the actual __cplusplus value (MSVC defaults to 199711L unless
+    # this flag is set). CUTLASS's platform.h gates C++17 features (e.g.
+    # is_unsigned_v) behind __cplusplus >= 201703L.
+    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} /Zc:__cplusplus")
+    set(CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} -Xcompiler=/Zc:__cplusplus")
+    # Windows SDK's rpcndr.h defines `small` as a macro (typedef char small).
+    # PyTorch 2.11.0's c10/cuda/CUDACachingAllocator.h uses `small` as a
+    # parameter name, which then becomes `bool char` after preprocessor
+    # expansion. WIN32_LEAN_AND_MEAN excludes the bulk of the RPC headers,
+    # and /Usmall force-undefines the macro for any TU that still pulls in
+    # rpcndr.h transitively (e.g. via OLE / COM headers).
+    add_compile_definitions(WIN32_LEAN_AND_MEAN)
+    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} /Usmall")
+    set(CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} -Xcompiler=/Usmall")
+  else()
+    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -I${CUDA_TOOLKIT_ROOT_DIR}/include")
+  endif()
   if(CUDA_VERSION VERSION_GREATER_EQUAL 13.0)
-    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -I${CUDA_TOOLKIT_ROOT_DIR}/include/cccl")
+    # CUDA 13 moved CCCL (CUB/Thrust/libcudacxx) into include/cccl. Add it via
+    # include_directories() rather than CMAKE_CXX_FLAGS: the toolkit path
+    # contains spaces ("Program Files", "NVIDIA GPU Computing Toolkit"), and
+    # CMake strips embedded quotes from CMAKE_CXX_FLAGS, so an -I flag there
+    # gets split on the spaces by ninja/cl (which then treats "Files/NVIDIA",
+    # "GPU", ... as source files). include_directories() is quoted correctly
+    # by the generator.
+    include_directories("${CUDA_TOOLKIT_ROOT_DIR}/include/cccl")
+  endif()
+  if(MSVC AND CUDA_VERSION VERSION_GREATER_EQUAL 13.0)
+    # MSVC 14.43's optimizer ICEs (cl.exe dies with 0xC000001D,
+    # ILLEGAL_INSTRUCTION) on multiple CUDA TUs (topk.cu,
+    # vertical_slash_index.cu, ...) when compiling against CUDA 13's CCCL /
+    # libcudacxx headers under /O2. Disable host optimization for all CUDA
+    # sources: -Xcompiler=/Od affects only *host* codegen (kernel-launch glue),
+    # while device kernels are optimized by ptxas regardless, so the runtime
+    # cost is negligible. add_compile_options() with a CUDA generator
+    # expression places /Od in each target's COMPILE_OPTIONS, which the
+    # generator emits AFTER the per-config -O2, so /Od wins. (Appending to
+    # CMAKE_CUDA_FLAGS_RELWITHDEBINFO does not work: the generator reads that
+    # flag from the cache and a normal set() here doesn't override it.)
+    add_compile_options("$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/Od>")
   endif()
 endif()
 
@@ -358,6 +482,28 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
     LIBRARIES ${CUMEM_LIBS}
     USE_SABI 3.8
     WITH_SOABI)
+endif()
+
+#
+# Windows DirectStorage 1.4 + IoRing Direct-to-GPU PLE offload extension
+#
+if(WIN32 AND VLLM_GPU_LANG STREQUAL "CUDA" AND DEFINED ENV{VLLM_DSTORAGE_INCLUDE_DIR})
+  define_extension_target(
+    _ple_direct_C
+    DESTINATION vllm
+    LANGUAGE CXX
+    SOURCES csrc/ple_direct_win.cpp
+    INCLUDE_DIRECTORIES
+      "$ENV{VLLM_DSTORAGE_INCLUDE_DIR}"
+      "${CUDAToolkit_INCLUDE_DIRS}"
+    LIBRARIES
+      CUDA::cudart
+      advapi32
+      d3d12
+      dxgi
+      dxcore
+      ole32
+      psapi)
 endif()
 
 #
@@ -501,6 +647,13 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
     endif()
 
     if(COOPERATIVE_TOPK_ARCHS)
+      if(WIN32)
+        message(STATUS "Not building cooperative TopK on Windows")
+        set(COOPERATIVE_TOPK_ARCHS "")
+      endif()
+    endif()
+
+    if(COOPERATIVE_TOPK_ARCHS)
       list(APPEND VLLM_GPU_FLAGS "-DVLLM_ENABLE_COOPERATIVE_TOPK=1")
 
     endif()
@@ -545,12 +698,83 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
     endif()
     FetchContent_MakeAvailable(cutlass)
 
+    # Windows: patch CUTLASS for MSVC compatibility. The patch is a no-op on
+    # Linux because it is gated by the host platform check.
+    if(MSVC AND EXISTS "${CMAKE_SOURCE_DIR}/cutlass-windows.patch")
+      execute_process(
+        COMMAND git apply --check "${CMAKE_SOURCE_DIR}/cutlass-windows.patch"
+        WORKING_DIRECTORY "${cutlass_SOURCE_DIR}"
+        RESULT_VARIABLE _cutlass_patch_check
+        OUTPUT_QUIET ERROR_QUIET
+      )
+      if(_cutlass_patch_check EQUAL 0)
+        message(STATUS "Applying cutlass-windows.patch (MSVC compat for CUTLASS)")
+        execute_process(
+          COMMAND git apply "${CMAKE_SOURCE_DIR}/cutlass-windows.patch"
+          WORKING_DIRECTORY "${cutlass_SOURCE_DIR}"
+          RESULT_VARIABLE _cutlass_patch_apply
+        )
+        if(NOT _cutlass_patch_apply EQUAL 0)
+          message(FATAL_ERROR "Failed to apply cutlass-windows.patch")
+        endif()
+      else()
+        execute_process(
+          COMMAND git apply --reverse --check "${CMAKE_SOURCE_DIR}/cutlass-windows.patch"
+          WORKING_DIRECTORY "${cutlass_SOURCE_DIR}"
+          RESULT_VARIABLE _cutlass_patch_reverse
+          OUTPUT_QUIET ERROR_QUIET
+        )
+        if(NOT _cutlass_patch_reverse EQUAL 0)
+          message(FATAL_ERROR "cutlass-windows.patch neither applies nor is already applied")
+        endif()
+        message(STATUS "cutlass-windows.patch already applied")
+      endif()
+    endif()
+
+    if(MSVC AND VLLM_WIN_NATIVE_SM120 AND EXISTS "${CMAKE_SOURCE_DIR}/cutlass-windows-sm120.patch")
+      execute_process(
+        COMMAND git apply --check "${CMAKE_SOURCE_DIR}/cutlass-windows-sm120.patch"
+        WORKING_DIRECTORY "${cutlass_SOURCE_DIR}"
+        RESULT_VARIABLE _cutlass_sm120_patch_check
+        OUTPUT_QUIET ERROR_QUIET
+      )
+      if(_cutlass_sm120_patch_check EQUAL 0)
+        message(STATUS "Applying cutlass-windows-sm120.patch")
+        execute_process(
+          COMMAND git apply "${CMAKE_SOURCE_DIR}/cutlass-windows-sm120.patch"
+          WORKING_DIRECTORY "${cutlass_SOURCE_DIR}"
+          RESULT_VARIABLE _cutlass_sm120_patch_apply
+        )
+        if(NOT _cutlass_sm120_patch_apply EQUAL 0)
+          message(FATAL_ERROR "Failed to apply cutlass-windows-sm120.patch")
+        endif()
+      else()
+        execute_process(
+          COMMAND git apply --reverse --check "${CMAKE_SOURCE_DIR}/cutlass-windows-sm120.patch"
+          WORKING_DIRECTORY "${cutlass_SOURCE_DIR}"
+          RESULT_VARIABLE _cutlass_sm120_patch_reverse
+          OUTPUT_QUIET ERROR_QUIET
+        )
+        if(NOT _cutlass_sm120_patch_reverse EQUAL 0)
+          message(FATAL_ERROR "cutlass-windows-sm120.patch neither applies nor is already applied")
+        endif()
+        message(STATUS "cutlass-windows-sm120.patch already applied")
+      endif()
+    endif()
+
     list(APPEND VLLM_STABLE_EXT_SRC
       "csrc/quantization/w8a8/cutlass/scaled_mm_entry.cu"
       "csrc/quantization/fp4/nvfp4_quant_entry.cu"
       "csrc/quantization/fp4/nvfp4_scaled_mm_entry.cu"
-      "csrc/quantization/awq/gemm_kernels.cu"
-      "csrc/minimax_reduce_rms_kernel.cu")
+      "csrc/quantization/awq/gemm_kernels.cu")
+
+    # Windows: skip minimax_reduce_rms_kernel.cu. Its cooperative-groups
+    # Lamport all-reduce fusion is multi-GPU only and cannot run under the
+    # Windows FakeProcessGroup, and nvcc 12.8's cudafe++ crashes compiling it.
+    if(NOT WIN32)
+      list(APPEND VLLM_STABLE_EXT_SRC
+        "csrc/minimax_reduce_rms_kernel.cu")
+    endif()
 
     #
     # Machete kernels
@@ -753,6 +977,12 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
         set_source_files_properties(${MARLIN_SRCS}
           PROPERTIES COMPILE_FLAGS "-static-global-template-stub=false")
       endif()
+      if(WIN32)
+        # MSVC's optimizer ICEs on Marlin's heavy template instantiation under
+        # /O2. Build host code at /Od; device code generation is unaffected.
+        set_property(SOURCE ${MARLIN_SRCS} APPEND_STRING PROPERTY
+          COMPILE_FLAGS " -Xcompiler=/Od")
+      endif()
       list(APPEND VLLM_STABLE_EXT_SRC "${MARLIN_SRCS}")
 
       message(STATUS "Building Marlin kernels for archs: ${MARLIN_OTHER_ARCHS}")
@@ -837,7 +1067,7 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
   else()
     cuda_archs_loose_intersection(SCALED_MM_ARCHS "12.0a;12.1a" "${CUDA_ARCHS}")
   endif()
-  if(${CMAKE_CUDA_COMPILER_VERSION} VERSION_GREATER_EQUAL 12.8 AND SCALED_MM_ARCHS)
+  if(${CMAKE_CUDA_COMPILER_VERSION} VERSION_GREATER_EQUAL 12.8 AND SCALED_MM_ARCHS AND (NOT WIN32 OR VLLM_WIN_NATIVE_SM120))
     set(SCALED_MM_SM120_SRCS
       "csrc/quantization/w8a8/cutlass/scaled_mm_c3x_sm120.cu"
       "csrc/quantization/w8a8/cutlass/c3x/scaled_mm_sm120_fp8.cu"
@@ -852,7 +1082,11 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
     list(APPEND SCALED_MM_3X_ARCHS "${SCALED_MM_ARCHS}")
     message(STATUS "Building scaled_mm_c3x_sm120 for archs: ${SCALED_MM_ARCHS}")
   else()
-    if (NOT ${CMAKE_CUDA_COMPILER_VERSION} VERSION_GREATER_EQUAL 12.8 AND SCALED_MM_ARCHS)
+    if (WIN32 AND SCALED_MM_ARCHS)
+      message(STATUS "Not building scaled_mm_c3x_sm120 on Windows because its "
+                     "generated CUDA host stubs require unsupported over-aligned "
+                     "by-value parameters.")
+    elseif (NOT ${CMAKE_CUDA_COMPILER_VERSION} VERSION_GREATER_EQUAL 12.8 AND SCALED_MM_ARCHS)
       message(STATUS "Not building scaled_mm_c3x_sm120 as CUDA Compiler version is "
                      "not >= 12.8, we recommend upgrading to CUDA 12.8 or "
                      "later if you intend on running FP8 quantized models on "
@@ -1011,13 +1245,16 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
   else()
     cuda_archs_loose_intersection(FP4_SM120_ARCHS "12.0a;12.1a" "${CUDA_ARCHS}")
   endif()
-  if(${CMAKE_CUDA_COMPILER_VERSION} VERSION_GREATER_EQUAL 12.8 AND FP4_SM120_ARCHS)
+  if(${CMAKE_CUDA_COMPILER_VERSION} VERSION_GREATER_EQUAL 12.8 AND FP4_SM120_ARCHS AND (NOT WIN32 OR VLLM_WIN_NATIVE_SM120))
     set(FP4_SM120_SRCS
       "csrc/quantization/fp4/nvfp4_quant_kernels.cu"
       "csrc/quantization/fp4/activation_nvfp4_quant_fusion_kernels.cu"
       "csrc/quantization/fp4/nvfp4_experts_quant.cu"
       "csrc/quantization/fp4/nvfp4_scaled_mm_sm120_kernels.cu"
       "csrc/quantization/fp4/nvfp4_blockwise_moe_kernel.cu"
+      "csrc/quantization/fp4/nvfp4_basalt_sm120.cu"
+      "csrc/quantization/bf16_screened_lm_head.cu"
+      "csrc/qwen4_exp/hc_up_gate_mix_sm120.cu"
       "csrc/nvfp4_kv_cache_kernels.cu")
     set_gencode_flags_for_srcs(
       SRCS "${FP4_SM120_SRCS}"
@@ -1027,7 +1264,13 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
     list(APPEND VLLM_GPU_FLAGS "-DENABLE_CUTLASS_MOE_SM120=1")
     message(STATUS "Building SM12x NVFP4 for archs: ${FP4_SM120_ARCHS}")
   else()
-    message(STATUS "Not building SM12x NVFP4 as no compatible archs were found.")
+    if(WIN32 AND FP4_SM120_ARCHS)
+      message(STATUS "Not building SM12x NVFP4 on Windows because its generated "
+                     "CUDA host stubs require unsupported over-aligned by-value "
+                     "parameters.")
+    else()
+      message(STATUS "Not building SM12x NVFP4 as no compatible archs were found.")
+    endif()
   endif()
 
   # SM10x/11x FP4 kernels. MXFP4 experts quantization is currently compiled
@@ -1223,8 +1466,11 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
   endif()
 
   # Fused MQA logits + top-k prefill kernel (SM100 family). It compiles against
-  # DeepGEMM's headers, so DeepGEMM is fetched here.
-  include(cmake/external_projects/deepgemm.cmake)
+  # DeepGEMM's headers, so DeepGEMM is fetched here. The native Windows port
+  # does not fetch DeepGEMM: none of its Windows targets need it (SM100-only).
+  if(NOT WIN32)
+    include(cmake/external_projects/deepgemm.cmake)
+  endif()
   if(${CMAKE_CUDA_COMPILER_VERSION} VERSION_GREATER_EQUAL 12.9)
     cuda_archs_loose_intersection(FUSED_MQA_TOPK_ARCHS "10.0f" "${CUDA_ARCHS}")
   endif()
@@ -1284,6 +1530,7 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
     COMPILE_FLAGS ${VLLM_GPU_FLAGS}
     ARCHITECTURES ${VLLM_GPU_ARCHES}
     INCLUDE_DIRECTORIES ${CUTLASS_INCLUDE_DIR} ${CUTLASS_TOOLS_UTIL_INCLUDE_DIR}
+    LIBRARIES CUDA::cublas
     USE_SABI 3
     WITH_SOABI)
 
@@ -1540,6 +1787,7 @@ define_extension_target(
   ARCHITECTURES ${VLLM_GPU_ARCHES}
   INCLUDE_DIRECTORIES ${CUTLASS_INCLUDE_DIR}
   INCLUDE_DIRECTORIES ${CUTLASS_TOOLS_UTIL_INCLUDE_DIR}
+  LIBRARIES CUDA::cublas
   USE_SABI 3
   WITH_SOABI)
 
@@ -1851,11 +2099,23 @@ endif()
 
 # For CUDA we also build and ship some external projects.
 if (VLLM_GPU_LANG STREQUAL "CUDA")
-    include(cmake/external_projects/deepselect.cmake)
+    if(WIN32)
+        # DeepSelect is not built by the native MSVC port. It only runs on
+        # SM100-family GPUs, and its Python callers check for the optional
+        # vllm._deepselect_C import before selecting it.
+        message(STATUS "Not building DeepSelect on Windows")
+    else()
+        include(cmake/external_projects/deepselect.cmake)
+    endif()
     include(cmake/external_projects/fmha_sm100.cmake)
     include(cmake/external_projects/flashmla.cmake)
-    include(cmake/external_projects/flashkda.cmake)
-    include(cmake/external_projects/tml_fa4.cmake)
+    # Windows: skip the optional FlashKDA and CuTe-DSL FA4 helpers. Their
+    # external toolchains are not supported by the native MSVC build; callers
+    # already guard these operators and use native fallbacks.
+    if(NOT WIN32)
+        include(cmake/external_projects/flashkda.cmake)
+        include(cmake/external_projects/tml_fa4.cmake)
+    endif()
 
     # vllm-flash-attn should be last as it overwrites some CMake functions
     include(cmake/external_projects/vllm_flash_attn.cmake)

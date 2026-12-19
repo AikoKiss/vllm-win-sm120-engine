@@ -1,4 +1,11 @@
 <!-- markdownlint-disable MD001 MD041 -->
+> **Private Fork — `vllm-win-sm120-engine`**
+> Native Windows 11 Blackwell SM120a (`12.0a`) fork of vLLM 0.34.0 (based on upstream `62d4bc3`) with SM120a MXFP4/MXFP8 & GDP kernels (Mistral 5 Nano / NemoChonk-Nano), Basalt NVFP4 decode kernels, Glimmer 1.5 & Qwen4 + DFlash 2, Multi-SSD DirectStorage/IoRing PLE offload, and 100GbE tiered KV cache.
+>
+> **Start here:** [win-sm120/README.md](win-sm120/README.md) · [win-sm120/HANDOFF.md](win-sm120/HANDOFF.md)
+
+---
+
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/vllm-project/vllm/main/docs/assets/logos/vllm-logo-text-dark.png">

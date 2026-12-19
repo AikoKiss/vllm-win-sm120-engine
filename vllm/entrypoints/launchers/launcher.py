@@ -285,8 +285,21 @@ async def serve_http(
 
     shutdown_task = None
     try:
-        loop.add_signal_handler(signal.SIGINT, signal_handler)
-        loop.add_signal_handler(signal.SIGTERM, signal_handler)
+        try:
+            loop.add_signal_handler(signal.SIGINT, signal_handler)
+            loop.add_signal_handler(signal.SIGTERM, signal_handler)
+        except NotImplementedError:
+            # Windows: asyncio event loops don't implement add_signal_handler.
+            # Fall back to signal.signal, scheduling the handler on the loop.
+            def _win_signal_handler(signum, frame) -> None:
+                loop.call_soon_threadsafe(signal_handler)
+
+            signal.signal(signal.SIGINT, _win_signal_handler)
+            try:
+                signal.signal(signal.SIGTERM, _win_signal_handler)
+            except (ValueError, OSError, AttributeError):
+                pass  # SIGTERM may not be settable on Windows
+
         shutdown_task = loop.create_task(handle_shutdown())
 
         await server_task
@@ -350,13 +363,16 @@ def create_server_socket(
     sock = socket.socket(family=family, type=socket.SOCK_STREAM)
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     if reuse_port:
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+        if hasattr(socket, "SO_REUSEPORT"):
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
     sock.bind(addr)
 
     return sock
 
 
 def create_server_unix_socket(path: str) -> socket.socket:
+    if not hasattr(socket, "AF_UNIX"):
+        raise RuntimeError("--uds is not supported on Windows; use --host/--port.")
     sock = socket.socket(family=socket.AF_UNIX, type=socket.SOCK_STREAM)
     sock.bind(path)
     return sock

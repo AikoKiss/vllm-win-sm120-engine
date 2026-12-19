@@ -1,8 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import os
+
 import torch
 
+from vllm import envs
 from vllm._custom_ops import (
     cutlass_scaled_fp4_mm,
     scaled_fp4_quant,
@@ -27,6 +30,11 @@ class CutlassNvFp4LinearKernel(NvFp4LinearKernel):
         super().__init__(config)
         # The SM120 GEMM can add the bias in its epilogue.
         self.bias_epilogue = current_platform.is_device_capability_family(120)
+        self._use_basalt_w4a16_decode = (
+            self.bias_epilogue
+            and os.getenv("VLLM_WIN_BASALT_NVFP4", "1") != "0"
+            and hasattr(torch.ops._C, "nvfp4_w4a16_gemv_sm120")
+        )
 
     @classmethod
     def is_supported(
@@ -58,6 +66,43 @@ class CutlassNvFp4LinearKernel(NvFp4LinearKernel):
         output_size = layer.output_size_per_partition
         output_dtype = x.dtype
         output_shape = [*x.shape[:-1], output_size]
+        x_2d = x.reshape(-1, x.shape[-1])
+        m = x_2d.shape[0]
+        k = x_2d.shape[1]
+
+        # Basalt-inspired SM120 W4A16 decode fast path: avoids CUTLASS 128x128
+        # padding and activation FP4 quantization in the memory-bound regime
+        # (M * N * K <= 360M, 1 <= M <= 12). Above this roofline, SM120 CUTLASS
+        # FP4 Tensor Cores outperform scalar W4A16 FMA by up to 4x (e.g. M=16
+        # DFlash-2 verification on wide MLP projections).
+        if (
+            self._use_basalt_w4a16_decode
+            and not envs.VLLM_BATCH_INVARIANT
+            and 1 <= m <= 12
+            and m * output_size * k <= 360_000_000
+            and k % 64 == 0
+            and x_2d.is_contiguous()
+            and output_dtype in (torch.bfloat16, torch.float16)
+            and hasattr(layer, "alpha")
+            and hasattr(layer, "input_global_scale_inv")
+        ):
+            w_gscale = getattr(layer, "_basalt_w_gscale", None)
+            if w_gscale is None:
+                w_gscale = (layer.alpha * layer.input_global_scale_inv).to(
+                    torch.float32
+                ).reshape(1).contiguous()
+                layer._basalt_w_gscale = w_gscale
+            out = torch.empty((m, output_size), device=x.device, dtype=output_dtype)
+            torch.ops._C.nvfp4_w4a16_gemv_sm120(
+                out,
+                x_2d,
+                layer.weight,
+                layer.weight_scale,
+                w_gscale,
+                bias,
+            )
+            return out.view(*output_shape)
+
         weights_padding_bytes = nvfp4_weight_padding_bytes(layer)
 
         x_fp4, x_blockscale = scaled_fp4_quant(

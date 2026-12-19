@@ -353,12 +353,56 @@ QWEN4_EXP_SM121_GEMM_PLANS: dict[tuple[int, int], dict[int, SkinnyGemmConfig]] =
 }
 
 
+# Blackwell SM120 (RTX PRO 6000 / RTX 5090) low-latency skinny GEMM plans.
+# Covers both H=2560 and H=2048 (Qwen4-35B-A3B) decode shapes.
+QWEN4_EXP_SM120_GEMM_PLANS: dict[tuple[int, int], dict[int, SkinnyGemmConfig]] = {
+    **QWEN4_EXP_SM121_GEMM_PLANS,
+    # Qwen4-35B-A3B (H=2048) common BF16 dense projections
+    (512, 2048): {
+        1: SkinnyGemmConfig(1, 64, 1, vector_width=2, static_k=2048),
+        2: SkinnyGemmConfig(2, 64, 1, vector_width=2, static_k=2048),
+        4: SkinnyGemmConfig(4, 64, 1, k_unroll=2, vector_width=4, static_k=2048),
+        8: SkinnyGemmConfig(8, 64, 1, vector_width=4, static_k=2048),
+    },
+    (1024, 2048): {
+        1: SkinnyGemmConfig(1, 32, 1, k_unroll=2, static_k=2048),
+        2: SkinnyGemmConfig(2, 64, 1, vector_width=4, static_k=2048),
+        4: SkinnyGemmConfig(4, 64, 1, k_unroll=2, vector_width=2, static_k=2048),
+        8: SkinnyGemmConfig(8, 64, 1, k_unroll=2, vector_width=2, static_k=2048),
+    },
+    (2048, 512): {
+        1: SkinnyGemmConfig(1, 64, 1, k_unroll=2, vector_width=2, static_k=512),
+        2: SkinnyGemmConfig(2, 64, 1, vector_width=2, static_k=512),
+        4: SkinnyGemmConfig(4, 64, 1, vector_width=2, static_k=512),
+        8: SkinnyGemmConfig(8, 32, 1, k_unroll=2, vector_width=4, static_k=512),
+    },
+    (2048, 4096): {
+        1: SkinnyGemmConfig(1, 64, 2, vector_width=4, static_k=4096),
+        2: SkinnyGemmConfig(2, 64, 1, k_unroll=4, vector_width=4, static_k=4096),
+        4: SkinnyGemmConfig(4, 64, 1, k_unroll=4, vector_width=4, static_k=4096),
+        8: SkinnyGemmConfig(8, 64, 1, vector_width=2, static_k=4096),
+    },
+    (8192, 256): {
+        1: SkinnyGemmConfig(1, 32, 1, k_unroll=2, vector_width=2, static_k=256),
+        2: SkinnyGemmConfig(2, 32, 1, vector_width=2, static_k=256),
+        4: SkinnyGemmConfig(4, 32, 1, k_unroll=2, vector_width=2, static_k=256),
+        8: SkinnyGemmConfig(8, 32, 1, vector_width=2, static_k=256),
+    },
+    (248320, 2048): {
+        1: SkinnyGemmConfig(1, 128, 1, k_unroll=2, vector_width=4, static_k=2048),
+        2: SkinnyGemmConfig(2, 128, 1, k_unroll=2, vector_width=4, static_k=2048),
+        4: SkinnyGemmConfig(4, 32, 1, vector_width=4, static_k=2048),
+        8: SkinnyGemmConfig(8, 64, 1, k_unroll=2, vector_width=4, static_k=2048),
+    },
+}
+
 QWEN4_EXP_GEMM_PLANS_BY_CAPABILITY: dict[
     tuple[int, int] | None, dict[tuple[int, int], dict[int, SkinnyGemmConfig]]
 ] = {
     (10, 3): QWEN4_EXP_SM103_GEMM_PLANS,
     (10, 0): QWEN4_EXP_SM100_GEMM_PLANS,
     (9, 0): QWEN4_EXP_SM90_GEMM_PLANS,
+    (12, 0): QWEN4_EXP_SM120_GEMM_PLANS,
     (12, 1): QWEN4_EXP_SM121_GEMM_PLANS,
 }
 

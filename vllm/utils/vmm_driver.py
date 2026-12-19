@@ -9,6 +9,7 @@ from __future__ import annotations
 import ctypes
 import glob
 import os
+import sys
 from collections.abc import Iterable
 from contextlib import suppress
 from functools import cache
@@ -261,7 +262,11 @@ class VmmDriver:
 
 class CudaVmmDriver(VmmDriver):
     dlpack_device_type = 2  # kDLCUDA
-    _lib_candidates = ("libcuda.so.1", "libcuda.so")
+    _lib_candidates = (
+        ("nvcuda.dll", "libcuda.so.1", "libcuda.so")
+        if sys.platform == "win32"
+        else ("libcuda.so.1", "libcuda.so")
+    )
     _lib_search_name = "libcuda"
     _symbols = {
         "get_granularity": "cuMemGetAllocationGranularity",
@@ -368,6 +373,15 @@ class CudaVmmDriver(VmmDriver):
             return super().create(size, device_index, export_handle_types)
         self._check(result)
         return handle.value
+
+    def unusable_runtime_reason(self, device_index: int) -> str | None:
+        if sys.platform == "win32" and os.environ.get("VLLM_WIN_ALLOW_CUDA_VMM", "0") != "1":
+            return (
+                "Windows WDDM/MCDM caps cuMemCreate to <4 GiB per handle and "
+                "~23 GiB total pinned VMM memory; falling back to cudaMalloc "
+                "so full VRAM is usable (set VLLM_WIN_ALLOW_CUDA_VMM=1 to override)"
+            )
+        return None
 
     def error_string(self, code: int) -> str:
         msg = ctypes.c_char_p()

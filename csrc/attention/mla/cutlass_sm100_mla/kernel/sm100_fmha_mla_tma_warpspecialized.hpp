@@ -1646,7 +1646,9 @@ struct Sm100FmhaMlaKernelTmaWarpspecialized {
 
 #ifndef B2B
     // find correction factor
-    ElementAcc softmax_scale_log2 = mainloop_args.softmax_scale * static_cast<ElementAcc>(M_LOG2E);
+    ElementAcc softmax_scale_log2 =
+        mainloop_args.softmax_scale *
+        static_cast<ElementAcc>(1.44269504088896340736f);
     correction_factor = ::exp2f(softmax_scale_log2 * (row_max - row_max_new));
     row_max = row_max_new;
 

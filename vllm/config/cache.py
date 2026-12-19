@@ -64,6 +64,13 @@ CacheDType = Literal[
     "fp8_per_token_head",
     "nvfp4",
     "nvfp4_4over6",
+    # Multi-TurboQuant (Windows build): coexists with upstream turboquant_*
+    "turboquant25",
+    "turboquant35",
+    "isoquant3",
+    "isoquant4",
+    "planarquant3",
+    "planarquant4",
 ]
 
 # Mutable mirror of the CacheDType Literal. Custom dtypes registered by
@@ -522,6 +529,11 @@ class CacheConfig:
                 "Meanwhile, it may cause accuracy drop without a proper "
                 "scaling factor",
                 str(cache_dtype),
+            )
+        elif cache_dtype.startswith(("turboquant", "isoquant", "planarquant")):
+            logger.info(
+                "Using %s KV cache compression via Multi-TurboQuant.",
+                cache_dtype,
             )
         return cache_dtype
 

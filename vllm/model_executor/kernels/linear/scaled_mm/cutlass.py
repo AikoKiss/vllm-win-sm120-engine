@@ -17,7 +17,6 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
 from vllm.model_executor.layers.quantization.utils.w8a8_utils import (
     CUTLASS_BLOCK_FP8_SUPPORTED,
     convert_to_channelwise,
-    cutlass_fp8_supported,
 )
 from vllm.platforms import current_platform
 
@@ -160,8 +159,13 @@ class CutlassFP8ScaledMMLinearKernel(FP8ScaledMMLinearKernel):
     def is_supported(
         cls, compute_capability: int | None = None
     ) -> tuple[bool, str | None]:
-        if not cutlass_fp8_supported():
-            return False, "CUTLASS FP8 kernels not available"
+        if not current_platform.is_cuda():
+            return False, "requires CUDA."
+        if compute_capability is None:
+            capability = current_platform.get_device_capability()
+            compute_capability = -1 if capability is None else capability.to_int()
+        if not ops.cutlass_scaled_mm_supports_fp8(compute_capability):
+            return False, "No compiled CUTLASS FP8 kernel for this device."
         return True, None
 
     @classmethod

@@ -365,11 +365,16 @@ def kernel_warmup(worker: "Worker", *, process_local_only: bool = False):
 
     if current_platform.is_cuda():
         # The MSA kernels, and the CuTe DSL their modules import, are CUDA-only.
-        from vllm.model_executor.warmup.minimax_m3_msa_warmup import (
-            minimax_m3_msa_warmup,
-        )
-
-        minimax_m3_msa_warmup(worker)
+        # Platforms without the `cutlass` package (Windows) skip them instead of
+        # failing engine startup with an ImportError.
+        try:
+            from vllm.model_executor.warmup.minimax_m3_msa_warmup import (
+                minimax_m3_msa_warmup,
+            )
+        except ImportError as exc:
+            logger.debug("Skipping MiniMax M3 MSA warmup: %s", exc)
+        else:
+            minimax_m3_msa_warmup(worker)
 
     # Allocate the exact decode-sized workspace, autotune cache misses, and
     # resolve every CUDA Graph bucket before capture begins.

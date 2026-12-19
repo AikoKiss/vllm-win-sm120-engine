@@ -95,7 +95,15 @@ inline FastDiv makeFastDiv(int denom) {
   // device side selects on. Dividends stay below 2^31, which covers every slot
   // index this kernel can form.
   if (denom <= 1) return FastDiv{0u, 0u, 1};
+#if defined(_MSC_VER) && !defined(__clang__)
+  // MSVC has no __builtin_clz; floor(log2(denom)) for the positive host value.
+  int lg = 0;
+  for (uint32_t value = static_cast<uint32_t>(denom); value > 1; value >>= 1) {
+    ++lg;
+  }
+#else
   int lg = 31 - __builtin_clz(denom);
+#endif
   if ((1 << lg) < denom) lg++;
   uint32_t const p = 31 + static_cast<uint32_t>(lg);
   uint64_t const m = ((1ull << p) + static_cast<uint64_t>(denom) - 1) /

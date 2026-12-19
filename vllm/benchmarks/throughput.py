@@ -11,7 +11,10 @@ import warnings
 from typing import Any
 
 import torch
-import uvloop
+try:
+    import uvloop
+except ImportError:  # Windows: uvloop is Unix-only; asyncio.run has same signature
+    import asyncio as uvloop
 from tqdm import tqdm
 from transformers import AutoModelForCausalLM, PreTrainedTokenizerBase
 

@@ -2,12 +2,15 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """A layer that compute logits from hidden_stats."""
 
+import os
 from collections.abc import Callable
 from functools import cache
 
 import torch
 import torch.nn.functional as F
 
+from vllm import envs
+from vllm.triton_utils import tl, triton
 from vllm.config import get_current_vllm_config
 from vllm.distributed import (
     tensor_model_parallel_all_gather,
@@ -33,6 +36,11 @@ def _flashinfer_topk() -> Callable[..., tuple[torch.Tensor, torch.Tensor]] | Non
     The top-k spans the vocabulary, where the radix kernel is about twice
     torch.topk.
     """
+    if not envs.VLLM_USE_FLASHINFER_TOPK:
+        logger.info_once(
+            "VLLM_USE_FLASHINFER_TOPK=0; vocab-parallel top-k uses torch.topk."
+        )
+        return None
     if not current_platform.is_cuda():
         return None
     if not has_flashinfer():
@@ -46,11 +54,117 @@ def _flashinfer_topk() -> Callable[..., tuple[torch.Tensor, torch.Tensor]] | Non
     return top_k
 
 
+@triton.jit
+def _fused_scale_softcap_inplace_kernel(
+    x_ptr,
+    n_elements,
+    pre_scale,
+    post_scale,
+    BLOCK_SIZE: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    offs = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    mask = offs < n_elements
+    x = tl.load(x_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+    z = x * pre_scale
+    # Numerically exact tanh in fp32 via exp: tanh(z) = (e^(2z)-1)/(e^(2z)+1)
+    # Clamped for |z| > 10 where tanh(z) == +/-1.0 in fp32
+    abs_z = tl.abs(z)
+    e = tl.exp(-2.0 * abs_z)
+    t = tl.where(z >= 0.0, (1.0 - e) / (1.0 + e), (e - 1.0) / (1.0 + e))
+    out = t * post_scale
+    tl.store(x_ptr + offs, out, mask=mask)
+
+
+def fused_scale_softcap_inplace(
+    logits: torch.Tensor,
+    pre_scale: float,
+    post_scale: float,
+) -> torch.Tensor:
+    """In-place fused `post_scale * tanh(logits * pre_scale)` with zero temp VRAM."""
+    if not logits.is_cuda or not logits.is_contiguous():
+        return torch.tanh(logits * pre_scale) * post_scale
+    n = logits.numel()
+    if n == 0:
+        return logits
+    block = 1024
+    grid = (triton.cdiv(n, block),)
+    _fused_scale_softcap_inplace_kernel[grid](
+        logits, n, float(pre_scale), float(post_scale), BLOCK_SIZE=block
+    )
+    return logits
+
+
+@cache
+def _has_fast_topk_sm120() -> bool:
+    return (
+        current_platform.is_cuda()
+        and os.getenv("VLLM_WIN_FAST_TOPK", "1") != "0"
+        and hasattr(torch.ops._C, "fast_topk_sm120")
+    )
+
+
+def _get_or_init_screened_bf16_head(
+    lm_head: VocabParallelEmbedding,
+) -> object | None:
+    """Lazily cache a bit-exact INT8-screened BF16 LM head when opted in
+    (`VLLM_WIN_SCREENED_LM_HEAD=1`; beneficial at M=1 small-H shapes)."""
+    if os.getenv("VLLM_WIN_SCREENED_LM_HEAD", "0") != "1":
+        return None
+    cached = getattr(lm_head, "_screened_bf16_head", False)
+    if cached is not False:
+        return cached
+    if (
+        not hasattr(torch.ops._C, "bf16_screened_lm_head_topk")
+        or not hasattr(lm_head, "weight")
+        or not lm_head.weight.is_cuda
+        or lm_head.weight.dtype != torch.bfloat16
+        or not lm_head.weight.is_contiguous()
+        or lm_head.weight.ndim != 2
+        or lm_head.weight.shape[1] % 16 != 0
+        or torch.cuda.is_current_stream_capturing()
+    ):
+        return None
+    # Require >= 2.5x shadow VRAM free so we never crowd KV cache on tight GPUs.
+    shadow_bytes = lm_head.weight.numel() + lm_head.weight.shape[0] * 8
+    free_bytes, _ = torch.cuda.mem_get_info(lm_head.weight.device)
+    if free_bytes < int(shadow_bytes * 2.5):
+        lm_head._screened_bf16_head = None
+        return None
+    from vllm.models.qwen4_exp.nvidia.screened_lm_head import ScreenedBF16LMHead
+
+    head = ScreenedBF16LMHead(lm_head.weight)
+    lm_head._screened_bf16_head = head
+    logger.info_once(
+        "Enabled bit-exact Cauchy-Schwarz INT8-screened BF16 LM head (%dx%d).",
+        lm_head.weight.shape[0],
+        lm_head.weight.shape[1],
+    )
+    return head
+
+
 def _topk(scores: torch.Tensor, k: int) -> tuple[torch.Tensor, torch.Tensor]:
     impl = _flashinfer_topk()
-    if impl is None or not scores.is_cuda:
-        return torch.topk(scores, k, dim=-1)
-    return impl(scores, k, sorted=True, deterministic=True)
+    if impl is not None and scores.is_cuda:
+        return impl(scores, k, sorted=True, deterministic=True)
+    if (
+        scores.is_cuda
+        and _has_fast_topk_sm120()
+        and 1 <= k <= 64
+        and scores.ndim == 2
+        and scores.shape[1] >= k
+        and scores.dtype in (torch.float32, torch.bfloat16, torch.float16)
+    ):
+        s_contig = scores.contiguous()
+        out_vals = torch.empty(
+            (s_contig.shape[0], k), dtype=s_contig.dtype, device=s_contig.device
+        )
+        out_ids = torch.empty(
+            (s_contig.shape[0], k), dtype=torch.int64, device=s_contig.device
+        )
+        torch.ops._C.fast_topk_sm120(s_contig, out_vals, out_ids, k)
+        return out_vals, out_ids
+    return torch.topk(scores, k, dim=-1)
 
 
 # --8<-- [start:logits_processor]
@@ -111,11 +225,12 @@ class LogitsProcessor(PluggableLayer):
             )
         if logits is not None:
             if self.soft_cap is not None:
-                logits = logits / self.soft_cap
-                logits = torch.tanh(logits)
-                logits = logits * self.soft_cap
-
-            if self.scale != 1.0:
+                logits = fused_scale_softcap_inplace(
+                    logits,
+                    pre_scale=1.0 / self.soft_cap,
+                    post_scale=self.soft_cap * self.scale,
+                )
+            elif self.scale != 1.0:
                 logits *= self.scale
         return logits
 
@@ -232,6 +347,26 @@ class LogitsProcessor(PluggableLayer):
             )
         tp_size = lm_head.tp_size
 
+        if (
+            embedding_bias is None
+            and tp_size == 1
+            and self.head_dtype is None
+            and isinstance(
+                lm_head.quant_method,
+                (UnquantizedEmbeddingMethod, UnquantizedLinearMethod),
+            )
+            and hidden_states.is_cuda
+            and hidden_states.dtype == torch.bfloat16
+            and hidden_states.numel() > 0
+            and (hidden_states.numel() // hidden_states.shape[-1]) <= 32
+            and lm_head.shard_indices.num_org_vocab_padding == 0
+            and self.org_vocab_size == lm_head.weight.shape[0]
+        ):
+            screened = _get_or_init_screened_bf16_head(lm_head)
+            if screened is not None:
+                ids, _ = screened.exact_topk(hidden_states, 1)
+                return ids.squeeze(-1).view(*hidden_states.shape[:-1])
+
         logits = self._apply_head(lm_head, hidden_states, embedding_bias)
         if self.soft_cap is not None:
             logits = torch.tanh(logits / self.soft_cap) * self.soft_cap
@@ -288,6 +423,36 @@ class LogitsProcessor(PluggableLayer):
                 "The local top-k reduction optimization is not supported for "
                 "non-positive logit scaling factors."
             )
+
+        if (
+            not return_log_probs
+            and embedding_bias is None
+            and lm_head.tp_size == 1
+            and self.head_dtype is None
+            and isinstance(
+                lm_head.quant_method,
+                (UnquantizedEmbeddingMethod, UnquantizedLinearMethod),
+            )
+            and hidden_states.is_cuda
+            and hidden_states.dtype == torch.bfloat16
+            and 1 <= k <= 64
+            and hidden_states.numel() > 0
+            and (hidden_states.numel() // hidden_states.shape[-1]) <= 32
+            and lm_head.shard_indices.num_org_vocab_padding == 0
+            and self.org_vocab_size == lm_head.weight.shape[0]
+        ):
+            screened = _get_or_init_screened_bf16_head(lm_head)
+            if screened is not None:
+                ids, values = screened.exact_topk(hidden_states, k)
+                if hidden_states.ndim > 2:
+                    lead = hidden_states.shape[:-1]
+                    ids = ids.view(*lead, k)
+                    values = values.view(*lead, k)
+                if self.scale != 1.0:
+                    values = values * self.scale
+                if self.soft_cap is not None:
+                    values = torch.tanh(values / self.soft_cap) * self.soft_cap
+                return ids, values
 
         logits = self._apply_head(lm_head, hidden_states, embedding_bias)
         if return_log_probs:

@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import contextlib
+import sys
 from collections.abc import Callable, Iterable
 from dataclasses import asdict, fields
 from typing import TYPE_CHECKING, Any, Final, Literal
@@ -518,3 +519,9 @@ class KernelConfig:
             "Final IR op priority after setting platform defaults: %s",
             self.ir_op_priority,
         )
+
+        if sys.platform == "win32" and self.enable_cutedsl_warmup:
+            # The CuTe DSL lives in the `cutlass` python package, which has no
+            # Windows build; its warmup providers cannot be imported here.
+            logger.info("Disabling CuTe DSL warmup on Windows")
+            self.enable_cutedsl_warmup = False

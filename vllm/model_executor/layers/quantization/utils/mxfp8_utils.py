@@ -246,6 +246,26 @@ def _mxfp8_e4m3_quantize_impl(
             x_scales = x_scales.view(x.size(0), -1)
         return x_q, x_scales
 
+    # SM120+ native single-kernel CUDA MXFP8 quantizer (F8_128x4 swizzled)
+    if (
+        current_platform.is_cuda()
+        and is_sf_swizzled_layout
+        and x.ndim == 2
+        and x.shape[-1] % MXFP8_BLOCK_SIZE == 0
+        and x.dtype in (torch.bfloat16, torch.float16)
+        and hasattr(torch.ops._C, "mxfp8_quantize_swizzled_sm120")
+    ):
+        x_contig = x.contiguous()
+        M, K = x_contig.shape
+        m_pad = ((M + 127) // 128) * 128
+        k_pad = ((K // MXFP8_BLOCK_SIZE + 3) // 4) * 4
+        x_q = torch.empty((M, K), dtype=MXFP8_VALUE_DTYPE, device=x.device)
+        x_scales = torch.empty(
+            (m_pad * k_pad,), dtype=MXFP8_SCALE_DTYPE, device=x.device
+        )
+        torch.ops._C.mxfp8_quantize_swizzled_sm120(x_q, x_scales, x_contig)
+        return x_q, x_scales
+
     # ROCm: a single fused Triton kernel beats the multi-pass torch path for the
     # common 2D, non-swizzled activation-quant case (used by the native MX
     # linear/MoE). Falls back to torch otherwise (3D weights, swizzled layout).

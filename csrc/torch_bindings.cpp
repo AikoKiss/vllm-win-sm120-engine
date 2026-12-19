@@ -192,6 +192,64 @@ STABLE_TORCH_LIBRARY_FRAGMENT(_C, ops) {
       "                      Tensor block_scale_a, Tensor block_scale_b,"
       "                      Tensor alpha, Tensor? bias=None) -> ()");
 
+  // Basalt-inspired lossless Blackwell SM120 decode acceleration ops
+  ops.def(
+      "nvfp4_w4a16_gemv_sm120(Tensor! out, Tensor x, Tensor w_fp4,"
+      "                       Tensor w_sf, Tensor w_gscale,"
+      "                       Tensor? bias=None) -> ()");
+  ops.def(
+      "nvfp4_w4a16_moe_sm120(Tensor! out, Tensor! workspace_inter, Tensor a,"
+      "                      Tensor w1_fp4, Tensor w1_sf, Tensor w1_gscale,"
+      "                      Tensor w2_fp4, Tensor w2_sf, Tensor w2_gscale,"
+      "                      Tensor topk_weights_f32, Tensor topk_ids,"
+      "                      bool apply_router_weight_on_input) -> ()");
+  ops.def(
+      "mxfp4_w4a16_moe_clamped_relu2_sm120("
+      "    Tensor! out, Tensor! workspace_inter, Tensor a,"
+      "    Tensor w1_fp4, Tensor w1_sf, Tensor w2_fp4, Tensor w2_sf,"
+      "    Tensor topk_weights_f32, Tensor topk_ids, float clamp_scale) -> ()");
+  ops.def(
+      "mxfp4_dequant_experts_sm120(Tensor! out, Tensor w_fp4, Tensor w_sf,"
+      "                            Tensor expert_ids) -> ()");
+  ops.def(
+      "mxfp8_quantize_swizzled_sm120(Tensor! out_fp8, Tensor! out_sf_swizzled,"
+      "                              Tensor x) -> ()");
+  ops.def(
+      "mxfp8_w8a16_gemv_sm120(Tensor! out, Tensor x, Tensor w_fp8,"
+      "                       Tensor w_sf_swizzled, Tensor? bias=None) -> ()");
+  ops.def(
+      "gdp_decode_sm120(Tensor! out, Tensor q, Tensor k, Tensor v,"
+      "                 Tensor decay, Tensor beta_logits, Tensor a_log,"
+      "                 Tensor dt_bias, Tensor! ssm_state,"
+      "                 Tensor state_indices, Tensor query_start_loc,"
+      "                 Tensor? num_accepted_tokens=None,"
+      "                 float decay_lower_bound=0.0,"
+      "                 bool has_lower_bound=False,"
+      "                 int null_block_id=0) -> ()");
+  ops.def(
+      "bf16_lm_head_prepare_screen(Tensor w_bf16, Tensor! w_q8,"
+      "                            Tensor! w_scale, Tensor! w_res_norm) -> ()");
+  ops.def(
+      "bf16_screened_lm_head_argmax(Tensor x, Tensor w_bf16, Tensor w_q8,"
+      "                             Tensor w_scale, Tensor w_res_norm,"
+      "                             Tensor! ws_ub, Tensor! ws_meta_u32,"
+      "                             Tensor! ws_cand_ids, Tensor! out_ids,"
+      "                             Tensor! out_vals) -> ()");
+  ops.def(
+      "bf16_screened_lm_head_topk(Tensor x, Tensor w_bf16, Tensor w_q8,"
+      "                           Tensor w_scale, Tensor w_res_norm,"
+      "                           Tensor! ws_ub, Tensor! ws_lb,"
+      "                           Tensor! ws_meta_u32, Tensor! ws_cand_ids,"
+      "                           Tensor! out_ids, Tensor! out_vals,"
+      "                           int k) -> ()");
+  ops.def(
+      "fast_topk_sm120(Tensor scores, Tensor! out_vals, Tensor! out_ids,"
+      "                int k) -> ()");
+  ops.def("cluster_argmax_sm120(Tensor logits, Tensor! out_ids) -> ()");
+  ops.def(
+      "qwen4_exp_hc_up_gate_mix_sm120(Tensor! out, Tensor lowrank,"
+      "                               Tensor xn, Tensor w_up) -> ()");
+
   // cutlass nvfp4 block scaled group GEMM
   ops.def(
       "cutlass_fp4_group_mm(Tensor! out, Tensor a, Tensor b,"
@@ -501,7 +559,7 @@ STABLE_TORCH_LIBRARY_FRAGMENT(_C, ops) {
       "int cache_block_size, Tensor? position_ids=None, "
       "Tensor? cos_sin_cache=None) -> ()");
 
-#ifndef USE_ROCM
+#if !defined(USE_ROCM) && !defined(_WIN32)
   ops.def(
       "minimax_allreduce_rms_qk("
       "Tensor qkv, Tensor norm_weight_q, Tensor norm_weight_k, "
@@ -832,6 +890,8 @@ STABLE_TORCH_LIBRARY_IMPL(_C, CUDA, ops) {
 
   // FP4/NVFP4 ops
   ops.impl("cutlass_scaled_fp4_mm", TORCH_BOX(&cutlass_scaled_fp4_mm));
+  // Basalt SM120 ops are registered via STABLE_TORCH_LIBRARY_IMPL in their
+  // respective conditionally compiled SM120 .cu files.
   ops.impl("scaled_fp4_quant", TORCH_BOX(&scaled_fp4_quant_func));
   ops.impl("scaled_fp4_quant.out", TORCH_BOX(&scaled_fp4_quant_out));
   ops.impl("scaled_fp4_experts_quant", TORCH_BOX(&scaled_fp4_experts_quant));
@@ -896,8 +956,10 @@ STABLE_TORCH_LIBRARY_IMPL(_C, CUDA, ops) {
            TORCH_BOX(&fused_kimi_k3_mla_decode_q_concat_kv_cache_fp8_insert));
   ops.impl("fused_kimi_k3_mla_decode_q_concat_ds_mla_insert",
            TORCH_BOX(&fused_kimi_k3_mla_decode_q_concat_ds_mla_insert));
-#ifndef USE_ROCM
+#if !defined(USE_ROCM) && !defined(_WIN32)
   ops.impl("minimax_allreduce_rms_qk", TORCH_BOX(&minimax_allreduce_rms_qk));
+#endif
+#ifndef USE_ROCM
   ops.impl("fused_qknorm_rope_cache",
            TORCH_BOX(&vllm::fused_qknorm_rope_cache));
 #endif

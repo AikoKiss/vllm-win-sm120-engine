@@ -113,6 +113,43 @@ void cutlass_scaled_fp4_mm(torch::stable::Tensor& D,
                            torch::stable::Tensor const& alpha,
                            std::optional<torch::stable::Tensor> const& bias);
 
+// Basalt-inspired lossless Blackwell SM120 decode acceleration ops
+void nvfp4_w4a16_gemv_sm120(torch::stable::Tensor& out,
+                            torch::stable::Tensor const& x,
+                            torch::stable::Tensor const& w_fp4,
+                            torch::stable::Tensor const& w_sf,
+                            torch::stable::Tensor const& w_gscale,
+                            std::optional<torch::stable::Tensor> const& bias);
+
+void nvfp4_w4a16_moe_sm120(
+    torch::stable::Tensor& out, torch::stable::Tensor& workspace_inter,
+    torch::stable::Tensor const& a, torch::stable::Tensor const& w1_fp4,
+    torch::stable::Tensor const& w1_sf, torch::stable::Tensor const& w1_gscale,
+    torch::stable::Tensor const& w2_fp4, torch::stable::Tensor const& w2_sf,
+    torch::stable::Tensor const& w2_gscale,
+    torch::stable::Tensor const& topk_weights_f32,
+    torch::stable::Tensor const& topk_ids, bool apply_router_weight_on_input);
+
+void bf16_lm_head_prepare_screen(torch::stable::Tensor const& w_bf16,
+                                 torch::stable::Tensor& w_q8,
+                                 torch::stable::Tensor& w_scale,
+                                 torch::stable::Tensor& w_res_norm);
+
+void bf16_screened_lm_head_argmax(
+    torch::stable::Tensor const& x, torch::stable::Tensor const& w_bf16,
+    torch::stable::Tensor const& w_q8, torch::stable::Tensor const& w_scale,
+    torch::stable::Tensor const& w_res_norm, torch::stable::Tensor& ws_ub,
+    torch::stable::Tensor& ws_meta_u32, torch::stable::Tensor& ws_cand_ids,
+    torch::stable::Tensor& out_ids, torch::stable::Tensor& out_vals);
+
+void cluster_argmax_sm120(torch::stable::Tensor const& logits,
+                          torch::stable::Tensor& out_ids);
+
+void qwen4_exp_hc_up_gate_mix_sm120(torch::stable::Tensor& out,
+                                    torch::stable::Tensor const& lowrank,
+                                    torch::stable::Tensor const& xn,
+                                    torch::stable::Tensor const& w_up);
+
 void cutlass_fp4_group_mm(torch::stable::Tensor& output,
                           const torch::stable::Tensor& a,
                           const torch::stable::Tensor& b,

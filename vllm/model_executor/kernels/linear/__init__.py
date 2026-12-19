@@ -12,6 +12,7 @@ or kernel implementation, add it to this __init__.py to maintain
 import stability.
 """
 
+import sys
 from typing import TypeVar
 
 import torch
@@ -461,9 +462,13 @@ _POSSIBLE_FP8_KERNELS: dict[PlatformEnum, list[type[FP8ScaledMMLinearKernel]]] =
         FlashInferFP8ScaledMMLinearKernel,
         CutlassFP8ScaledMMLinearKernel,
         B12xTensorFP8ScaledMMLinearKernel,
+        # Prefer the validated weight-only fallback when native Windows
+        # CUTLASS FP8 kernels are unavailable. Explicit backends still filter
+        # this list in _filter_kernels_by_backend.
+        *([MarlinFP8ScaledMMLinearKernel] if sys.platform == "win32" else []),
         PerTensorTorchFP8ScaledMMLinearKernel,
         ChannelWiseTorchFP8ScaledMMLinearKernel,
-        MarlinFP8ScaledMMLinearKernel,
+        *([MarlinFP8ScaledMMLinearKernel] if sys.platform != "win32" else []),
         HummingFP8ScaledMMLinearKernel,
     ],
     PlatformEnum.ROCM: [
@@ -570,12 +575,12 @@ _POSSIBLE_MXFP8_KERNELS: dict[PlatformEnum, list[type[Mxfp8LinearKernel]]] = {
     PlatformEnum.CUDA: [
         FlashInferCutedslMxfp8LinearKernel,
         FlashInferCutlassMxfp8LinearKernel,
-        MarlinMxfp8LinearKernel,
         B12xMxfp8LinearKernel,
-        EmulationMxfp8LinearKernel,
+        TorchMxFp8LinearKernel,
+        MarlinMxfp8LinearKernel,
         HummingMxfp8LinearKernel,
         FlashInferTrtllmMxfp8LinearKernel,
-        TorchMxFp8LinearKernel,
+        EmulationMxfp8LinearKernel,
     ],
     PlatformEnum.ROCM: [
         # Native CDNA4 (gfx950) MX linear; is_supported() gates to gfx95x and

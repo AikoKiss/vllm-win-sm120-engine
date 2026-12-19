@@ -340,6 +340,25 @@ class Sampler:
                 )
             else:  # Use XPU sampler
                 sampled, _ = xpu_sample(processed_logits, top_k, top_p)
+        elif (
+            top_k is None
+            and top_p is None
+            and processed_logits.is_cuda
+            and processed_logits.ndim == 2
+            and processed_logits.is_contiguous()
+            and processed_logits.shape[-1] >= 16384
+            and processed_logits.dtype in (torch.float32, torch.bfloat16, torch.float16)
+            and hasattr(torch.ops._C, "cluster_argmax_sm120")
+            and bool(np.all(self.sampling_states.temperature.np[idx_mapping_np] == 0.0))
+        ):
+            # Basalt-style 8-CTA DSMEM cluster argmax (bitwise-exact lowest-ID
+            # tie-breaking) for large-vocab greedy decoding.
+            sampled = torch.empty(
+                (processed_logits.shape[0],),
+                dtype=torch.int64,
+                device=processed_logits.device,
+            )
+            torch.ops._C.cluster_argmax_sm120(processed_logits, sampled)
         else:
             processed_logits = apply_top_k_top_p(
                 processed_logits, top_k, top_p, has_topp_only_rows=has_topp_only_rows

@@ -3,6 +3,8 @@
 
 import hashlib
 import json
+import ntpath
+import re
 
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.canonical_mapping import (
     canonical_format_id,
@@ -16,6 +18,8 @@ from vllm.v1.kv_offload.base import (
 
 _BASE_PATH_HASH_LEN = 12
 _CONFIG_FILENAME = "config.json"
+_INVALID_PATH_COMPONENT_CHARS = re.compile(r'[\x00-\x1f<>:"/\\|?*]+')
+_MAX_MODEL_COMPONENT_LEN = 64
 
 
 class FileMapper:
@@ -134,11 +138,16 @@ class FileMapper:
     @staticmethod
     def _compute_base_path(root_dir: str, fields: dict) -> str:
         """Layout: <root_dir>/<safe_model_name>_<sha256-prefix>/.
-        safe_model_name replaces '/' with '_' so HuggingFace IDs don't nest.
+        The readable model component is sanitized and bounded; the hash still
+        includes the complete model identifier or local path.
         """
         canonical = json.dumps(fields, sort_keys=True, separators=(",", ":"))
         digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()[
             :_BASE_PATH_HASH_LEN
         ]
-        safe_model_name = fields["model_name"].replace("/", "_")
+        model_name = str(fields["model_name"]).rstrip("/\\")
+        safe_model_name = ntpath.basename(model_name) or "model"
+        safe_model_name = _INVALID_PATH_COMPONENT_CHARS.sub("_", safe_model_name)
+        safe_model_name = safe_model_name.rstrip(" .") or "model"
+        safe_model_name = safe_model_name[:_MAX_MODEL_COMPONENT_LEN]
         return f"{root_dir}/{safe_model_name}_{digest}"

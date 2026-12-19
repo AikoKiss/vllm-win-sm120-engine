@@ -1,0 +1,19 @@
+services:
+  truenas-kv-server:
+    build: .
+    container_name: truenas-kv-server
+    restart: unless-stopped
+    # Host networking gives raw 100GbE ConnectX line-rate with zero Docker bridge NAT overhead
+    network_mode: host
+    command:
+      - "--bind"
+      - "0.0.0.0:19100"
+      # Tune --ram-gb to how much TrueNAS RAM you want dedicated as hot network KV RAM cache
+      - "--ram-gb"
+      - "64"
+      # Optional NVMe/ZFS dataset for cold spill when RAM cap is exceeded
+      - "--disk-dir"
+      - "/kv_spill"
+    volumes:
+      # Replace with your TrueNAS ZFS dataset path (sync=disabled, compression=off, recordsize=1M)
+      - /mnt/Vaults/vllm_kv_spill:/kv_spill

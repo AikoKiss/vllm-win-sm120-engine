@@ -257,3 +257,12 @@ csrc/cpu/cpu_attn_dispatch_generated.h
 /.rocm-version/
 /.rocm-wheel/
 /.rocm-kernel-map/
+
+# Native Windows build outputs and redistributable binaries
+*.pyd
+*.dll
+*.lib
+*.exp
+*.pdb
+*.obj
+win-sm120/truenas-kv-server/target/

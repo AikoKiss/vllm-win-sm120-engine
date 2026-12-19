@@ -151,6 +151,19 @@ def test_hybrid_file_identity_uses_resolved_tokens_per_hash():
     ]
 
 
+def test_windows_absolute_model_path_uses_safe_bounded_component():
+    model_name = r"E:\models\Qwen3.5-9B:abliterated?GPTQ*4bit" + "-very-long-name" * 8
+    fm = make_mapper_from_offloading_spec(model_name=model_name)
+    component = fm.base_path.rsplit("/", maxsplit=1)[1]
+    readable_name, separator, digest = component.rpartition("_")
+
+    assert separator == "_"
+    assert readable_name.startswith("Qwen3.5-9B_abliterated_GPTQ_4bit")
+    assert len(readable_name) <= 64
+    assert not any(char in readable_name for char in '<>:"/\\|?*')
+    assert len(digest) == 12
+
+
 # ---------------------------------------------------------------------------
 # parallel_agnostic: opt-in honored only when the config marks the layout
 # parallelism-agnostic (predicate computation is covered in test_factory.py)

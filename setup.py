@@ -46,10 +46,13 @@ def load_module_from_path(module_name, path):
 ROOT_DIR = Path(__file__).parent
 logger = logging.getLogger(__name__)
 
-PRECOMPILED_RUST_FRONTEND_PATH = ROOT_DIR / "vllm" / "vllm-rs"
+RUST_FRONTEND_BINARY_NAME = "vllm-rs.exe" if sys.platform == "win32" else "vllm-rs"
+PRECOMPILED_RUST_FRONTEND_PATH = ROOT_DIR / "vllm" / RUST_FRONTEND_BINARY_NAME
 # setuptools-rust installs PyO3 artifacts as `<module>.<ext-suffix>`, where the
-# suffix ends with `.so` on Linux and macOS alike (e.g. `_rust_foo.abi3.so`).
-PRECOMPILED_RUST_EXTENSION_MEMBER_REGEX = re.compile(r"vllm/_rust_[^/]*\.so$")
+# suffix ends with `.so` on Linux/macOS and `.pyd` on Windows.
+PRECOMPILED_RUST_EXTENSION_MEMBER_REGEX = re.compile(
+    r"vllm/_rust_[^/]*(?:\.so|\.pyd)$"
+)
 
 # cannot import envs directly because it depends on vllm,
 #  which is not installed yet
@@ -59,10 +62,18 @@ rust_build = load_module_from_path(
 )
 
 VLLM_TARGET_DEVICE = envs.VLLM_TARGET_DEVICE
-USE_PRECOMPILED_EXTENSIONS = envs.VLLM_USE_PRECOMPILED
+USE_LOCAL_PRECOMPILED = os.getenv("VLLM_USE_LOCAL_PRECOMPILED", "").strip().lower() in (
+    "1",
+    "true",
+)
+# Native Windows builds can package extensions compiled in-place without
+# downloading an upstream Linux wheel during the final wheel assembly step.
+USE_PRECOMPILED_EXTENSIONS = envs.VLLM_USE_PRECOMPILED or USE_LOCAL_PRECOMPILED
 # VLLM_USE_PRECOMPILED implies precompiled rust frontend too.
 USE_PRECOMPILED_RUST_FRONTEND = (
-    envs.VLLM_USE_PRECOMPILED or envs.VLLM_USE_PRECOMPILED_RUST
+    envs.VLLM_USE_PRECOMPILED
+    or envs.VLLM_USE_PRECOMPILED_RUST
+    or USE_LOCAL_PRECOMPILED
 )
 
 
@@ -72,7 +83,8 @@ def should_require_rust_frontend() -> bool:
 
 
 def get_precompiled_rust_extension_paths() -> list[Path]:
-    return sorted((ROOT_DIR / "vllm").glob("_rust_*.so"))
+    root = ROOT_DIR / "vllm"
+    return sorted([*root.glob("_rust_*.so"), *root.glob("_rust_*.pyd")])
 
 
 def get_missing_precompiled_rust_extension_modules() -> list[str]:
@@ -100,13 +112,20 @@ if sys.platform.startswith("darwin") and VLLM_TARGET_DEVICE != "cpu":
     logger.warning("VLLM_TARGET_DEVICE automatically set to `cpu` due to macOS")
     VLLM_TARGET_DEVICE = "cpu"
 elif not (sys.platform.startswith("linux") or sys.platform.startswith("darwin")):
-    logger.warning(
-        "vLLM only supports Linux platform (including WSL) and MacOS."
-        "Building on %s, "
-        "so vLLM may not be able to run correctly",
-        sys.platform,
-    )
-    VLLM_TARGET_DEVICE = "empty"
+    if sys.platform == "win32" and os.getenv("VLLM_TARGET_DEVICE") == "cuda":
+        logger.warning(
+            "Building vLLM on Windows with CUDA target device. "
+            "This is experimental and may not work correctly."
+        )
+        VLLM_TARGET_DEVICE = "cuda"
+    else:
+        logger.warning(
+            "vLLM only supports Linux platform (including WSL) and MacOS."
+            "Building on %s, "
+            "so vLLM may not be able to run correctly",
+            sys.platform,
+        )
+        VLLM_TARGET_DEVICE = "empty"
 elif sys.platform.startswith("linux") and os.getenv("VLLM_TARGET_DEVICE") is None:
     if torch.version.hip is not None:
         VLLM_TARGET_DEVICE = "rocm"
@@ -132,7 +151,18 @@ def is_ccache_available() -> bool:
 
 
 def is_ninja_available() -> bool:
-    return which("ninja") is not None
+    if which("ninja") is not None:
+        return True
+    # On Windows, check venv Scripts directory explicitly
+    if sys.platform == "win32":
+        venv_ninja = os.path.join(os.path.dirname(sys.executable), "ninja.exe")
+        if os.path.isfile(venv_ninja):
+            # Add to PATH so cmake can find it
+            os.environ["PATH"] = (
+                os.path.dirname(sys.executable) + os.pathsep
+                + os.environ.get("PATH", ""))
+            return True
+    return False
 
 
 def is_freethreaded():
@@ -293,11 +323,12 @@ class cmake_build_ext(build_ext):
 
         # Pass the python executable to cmake so it can find an exact
         # match.
-        cmake_args += [f"-DVLLM_PYTHON_EXECUTABLE={sys.executable}"]
+        python_executable = sys.executable.replace("\\", "/")
+        cmake_args += [f"-DVLLM_PYTHON_EXECUTABLE={python_executable}"]
 
         # Pass the python path to cmake so it can reuse the build dependencies
         # on subsequent calls to python.
-        cmake_args += ["-DVLLM_PYTHON_PATH={}".format(":".join(sys.path))]
+        cmake_args += ["-DVLLM_PYTHON_PATH={}".format(":".join(sys.path).replace("\\", "/"))]
 
         # Override the base directory for FetchContent downloads to $ROOT/.deps
         # This allows sharing dependencies between profiles,
@@ -305,6 +336,7 @@ class cmake_build_ext(build_ext):
         # To override this, set the FETCHCONTENT_BASE_DIR environment variable.
         fc_base_dir = os.path.join(ROOT_DIR, ".deps")
         fc_base_dir = os.environ.get("FETCHCONTENT_BASE_DIR", fc_base_dir)
+        fc_base_dir = fc_base_dir.replace("\\", "/")
         cmake_args += [f"-DFETCHCONTENT_BASE_DIR={fc_base_dir}"]
 
         #
@@ -326,7 +358,8 @@ class cmake_build_ext(build_ext):
             build_tool = []
         # Make sure we use the nvcc from CUDA_HOME
         if _is_cuda() and CUDA_HOME is not None:
-            cmake_args += [f"-DCMAKE_CUDA_COMPILER={CUDA_HOME}/bin/nvcc"]
+            nvcc_name = "nvcc.exe" if sys.platform == "win32" else "nvcc"
+            cmake_args += [f"-DCMAKE_CUDA_COMPILER={CUDA_HOME}/bin/{nvcc_name}"]
         elif _is_hip() and ROCM_HOME is not None:
             cmake_args += [f"-DROCM_PATH={ROCM_HOME}"]
 
@@ -406,21 +439,21 @@ class cmake_build_ext(build_ext):
         if should_bundle_tcmalloc():
             bundle_tcmalloc(self.build_lib)
 
-        # copy vllm/vllm_flash_attn/**/*.py from self.build_lib to current
-        # directory so that they can be included in the editable build
-        import glob
-
-        files = glob.glob(
-            os.path.join(self.build_lib, "vllm", "vllm_flash_attn", "**", "*.py"),
-            recursive=True,
+        # Copy generated FlashAttention Python files back into the source tree
+        # so editable installs and assembled wheels include them. Path.relative_to
+        # is required here because build_lib uses backslashes on Windows.
+        flash_attn_build_dir = (
+            Path(self.build_lib) / "vllm" / "vllm_flash_attn"
         )
-        for file in files:
-            dst_file = os.path.join(
-                "vllm/vllm_flash_attn", file.split("vllm/vllm_flash_attn/")[-1]
+        for file in flash_attn_build_dir.rglob("*.py"):
+            dst_file = (
+                Path("vllm")
+                / "vllm_flash_attn"
+                / file.relative_to(flash_attn_build_dir)
             )
             print(f"Copying {file} to {dst_file}")
             os.makedirs(os.path.dirname(dst_file), exist_ok=True)
-            self.copy_file(file, dst_file)
+            self.copy_file(str(file), str(dst_file))
 
         if _is_cuda() or _is_hip():
             # copy vllm/third_party/triton_kernels/**/*.py from self.build_lib
@@ -479,6 +512,20 @@ class precompiled_build_ext(build_ext):
     """Disables extension building when using precompiled binaries."""
 
     def run(self) -> None:
+        if USE_LOCAL_PRECOMPILED:
+            extension_suffix = ".pyd" if sys.platform == "win32" else ".so"
+            local_extensions = sorted((ROOT_DIR / "vllm").rglob(f"*{extension_suffix}"))
+            if not local_extensions:
+                raise RuntimeError(
+                    "VLLM_USE_LOCAL_PRECOMPILED was set, but no in-place native "
+                    f"extensions were found under {ROOT_DIR / 'vllm'}."
+                )
+            for source in local_extensions:
+                relative = source.relative_to(ROOT_DIR)
+                target = Path(self.build_lib) / relative
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(source, target)
+                print(f"Copying local precompiled extension {source} -> {target}")
         return
 
     def build_extensions(self) -> None:
@@ -495,8 +542,9 @@ class precompiled_build_rust(build_rust):
             missing.append(str(PRECOMPILED_RUST_FRONTEND_PATH))
         missing_rust_extensions = get_missing_precompiled_rust_extension_modules()
         if missing_rust_extensions:
+            extension_glob = "*.pyd" if sys.platform == "win32" else "*.so"
             missing.extend(
-                str(ROOT_DIR / "vllm" / f"{module_name}*.so")
+                str(ROOT_DIR / "vllm" / f"{module_name}{extension_glob}")
                 for module_name in missing_rust_extensions
             )
 
@@ -1134,7 +1182,7 @@ class precompiled_wheel_utils:
                         }
                     )
                 if extract_rust_frontend:
-                    exact_members.add("vllm/vllm-rs")
+                    exact_members.add(f"vllm/{RUST_FRONTEND_BINARY_NAME}")
 
                 flash_attn_regex = re.compile(
                     r"vllm/vllm_flash_attn/(?:[^/.][^/]*/)*(?!\.)[^/]*\.py"
@@ -1557,16 +1605,21 @@ if _is_cuda() or _is_hip():
 if not _is_xpu():
     ext_modules.append(CMakeExtension(name="vllm.spinloop"))
     ext_modules.append(CMakeExtension(name="vllm.fs_io_C"))
+    ext_modules.append(CMakeExtension(name="vllm._net_kv_C"))
+    if sys.platform == "win32" and os.environ.get("VLLM_DSTORAGE_INCLUDE_DIR"):
+        ext_modules.append(CMakeExtension(name="vllm._ple_direct_C"))
 
 if _is_hip():
     ext_modules.append(CMakeExtension(name="vllm._rocm_C"))
 
 if _is_cuda():
     ext_modules.append(CMakeExtension(name="vllm.vllm_flash_attn._vllm_fa2_C"))
-    if USE_PRECOMPILED_EXTENSIONS or (
+    if (
+        USE_PRECOMPILED_EXTENSIONS or (
         CUDA_HOME and get_nvcc_cuda_version() >= Version("12.3")
-    ):
-        # FA3 requires CUDA 12.3 or later
+        )
+    ) and sys.platform != "win32":
+        # FA3 requires CUDA 12.3 or later (not supported on Windows)
         ext_modules.append(CMakeExtension(name="vllm.vllm_flash_attn._vllm_fa3_C"))
     # FA4 CuteDSL - Python-only component for FA4's cute DSL support
     # Optional since this doesn't produce a .so file, just copies Python files
@@ -1584,10 +1637,16 @@ if _is_cuda():
             CMakeExtension(name="vllm._flashmla_extension_C", optional=True)
         )
         # DeepSelect requires CUDA 12.9 or later (SM100a/SM103a only)
-        # Optional since it won't build on unsupported architectures
-        ext_modules.append(CMakeExtension(name="vllm._deepselect_C", optional=True))
-    if USE_PRECOMPILED_EXTENSIONS or (
-        CUDA_HOME and get_nvcc_cuda_version() >= Version("12.0")
+        # Optional since it won't build on unsupported architectures.
+        # Native Windows does not configure the DeepSelect CMake target.
+        if sys.platform != "win32":
+            ext_modules.append(
+                CMakeExtension(name="vllm._deepselect_C", optional=True)
+            )
+    if sys.platform != "win32" and (
+        USE_PRECOMPILED_EXTENSIONS or (
+            CUDA_HOME and get_nvcc_cuda_version() >= Version("12.0")
+        )
     ):
         ext_modules.append(CMakeExtension(name="vllm._flashkda_C", optional=True))
     if envs.VLLM_USE_PRECOMPILED or (
@@ -1595,11 +1654,15 @@ if _is_cuda():
     ):
         # DeepGEMM requires CUDA 12.3+ (SM90/SM100)
         # Optional since it won't build on unsupported architectures
-        ext_modules.append(CMakeExtension(name="vllm._deep_gemm_C", optional=True))
+        if sys.platform != "win32":
+            ext_modules.append(CMakeExtension(name="vllm._deep_gemm_C", optional=True))
     # fmha_sm100 is a Python/CuTe-DSL package installed into vllm.third_party.
     ext_modules.append(CMakeExtension(name="vllm.fmha_sm100", optional=True))
-    # tml-fa4 is copied into an isolated vllm.third_party package.
-    ext_modules.append(CMakeExtension(name="vllm.tml_fa4", optional=True))
+    # tml-fa4 uses the Linux-only CuTe-DSL toolchain and is not configured
+    # by CMake on native Windows.  Do not ask setuptools to build its absent
+    # target; Windows keeps the supported Triton/SDPA attention fallbacks.
+    if sys.platform != "win32":
+        ext_modules.append(CMakeExtension(name="vllm.tml_fa4", optional=True))
 
 if _is_cpu():
     import platform
@@ -1622,6 +1685,7 @@ package_data = {
     "vllm": [
         "py.typed",
         "libs/*.so*",
+        *(["dstorage.dll", "dstoragecore.dll"] if sys.platform == "win32" else []),
         "model_executor/layers/fused_moe/configs/*.json",
         # Tuned kernel configs must be explicit: the setuptools-scm git
         # file-finder is inactive when building from a .git-less tree
@@ -1660,8 +1724,12 @@ def add_vllm_package_data(filename: str) -> None:
         vllm_files.append(filename)
 
 
-# PEP 517 invokes setup.py for metadata before invoking the actual build.
-if USE_PRECOMPILED_RUST_FRONTEND and not is_metadata_only_build():
+# PEP 517 metadata must not download artifacts.
+if (
+    USE_PRECOMPILED_RUST_FRONTEND
+    and not USE_LOCAL_PRECOMPILED
+    and not is_metadata_only_build()
+):
     wheel_url, download_filename = precompiled_wheel_utils.determine_wheel_url()
     patch = precompiled_wheel_utils.extract_precompiled_and_patch_package(
         wheel_url,
@@ -1675,7 +1743,7 @@ if USE_PRECOMPILED_RUST_FRONTEND and not is_metadata_only_build():
 # If the rust frontend binary is already present in the source tree (e.g.,
 # pre-built in a separate Docker build stage), ship it as-is.
 if PRECOMPILED_RUST_FRONTEND_PATH.exists():
-    add_vllm_package_data("vllm-rs")
+    add_vllm_package_data(PRECOMPILED_RUST_FRONTEND_PATH.name)
 for rust_extension_path in get_precompiled_rust_extension_paths():
     add_vllm_package_data(rust_extension_path.name)
 

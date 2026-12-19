@@ -2,27 +2,27 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Inference-only MuseGlimmer multimodal model for vLLM.
 
-Native port of the MuseGlimmer text decoder (``MuseGlimmerForCausalLM``). The text
+Native port of the MuseGlimmer text decoder (`MuseGlimmerForCausalLM`). The text
 stack is a Gemma2 derivative with the
 following MuseGlimmer-specific deltas, each of which is handled explicitly here:
 
-  * SiLU-gated MLP (``hidden_activation="silu"``), not Gemma's gelu-tanh.
+  * SiLU-gated MLP (`hidden_activation="silu"`), not Gemma's gelu-tanh.
   * Scaleless RMSNorm on the token embeddings (no sqrt(hidden) scaling).
-  * Per-layer sandwich RMSNorms with a baked ``+1`` weight offset
-    (``x * (1 + w)``), matching Gemma, but with distinct eps for the
-    pre/post norms (``rms_norm_eps`` vs ``post_norm_eps``).
+  * Per-layer sandwich RMSNorms with a baked `+1` weight offset
+    (`x * (1 + w)`), matching Gemma, but with distinct eps for the
+    pre/post norms (`rms_norm_eps` vs `post_norm_eps`).
   * QK-norm (weightless, fp32) applied *before* RoPE, followed by a query
-    pre-scale of ``qk_scale_factor / sqrt(head_dim)``.
+    pre-scale of `qk_scale_factor / sqrt(head_dim)`.
   * A per-head sigmoid attention output gate.
   * iRoPE layout: NoPE layers use full attention, RoPE layers use sliding
-    window attention. RoPE is applied NEOX-style (``is_neox_style=True``):
-    the HF converter (``convert_muse_glimmer_weights_to_hf.py``, 20260806+) permutes
-    q/k into the half-split (NEOX) layout via ``_permute_for_rope`` so they
-    pair with ``rotate_half`` — matching the reference's interleaved rotation
+    window attention. RoPE is applied NEOX-style (`is_neox_style=True`):
+    the HF converter (`convert_muse_glimmer_weights_to_hf.py`, 20260806+) permutes
+    q/k into the half-split (NEOX) layout via `_permute_for_rope` so they
+    pair with `rotate_half` — matching the reference's interleaved rotation
     on the *native* (unpermuted) weights. Serving the permuted HF weights with
-    ``is_neox_style=False`` scrambles q/k and causes token-repetition collapse.
-  * Final logits are pre-scaled by ``output_multiplier`` and then tanh
-    soft-capped at ``final_logit_softcapping``.
+    `is_neox_style=False` scrambles q/k and causes token-repetition collapse.
+  * Final logits are pre-scaled by `output_multiplier` and then tanh
+    soft-capped at `final_logit_softcapping`.
   * Untied lm_head.
 
 The vision path supports variable-resolution images and temporally patched
@@ -31,27 +31,37 @@ block attention, 2-D RoPE, pixel-shuffle downsampling, and the two-layer
 adapter/projection stack.
 """
 
+import bisect
+import inspect
+import itertools
 import math
+import os
+import re
 from collections.abc import Iterable, Mapping, Sequence
+from functools import cached_property
 from itertools import islice
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 
 import numpy as np
 import torch
 import torch.nn.functional as F
+from PIL import Image as PILImage
 from torch import nn
 from transformers import BatchFeature, MuseGlimmerConfig, MuseGlimmerProcessor
 
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import CacheConfig, VllmConfig
-from vllm.config.multimodal import MultiModalDummyOptions
+from vllm.config.multimodal import (
+    ImageDummyOptions,
+    MultiModalDummyOptions,
+    VideoDummyOptions,
+)
 from vllm.distributed import (
     divide,
     get_pp_group,
     get_tensor_model_parallel_world_size,
 )
 from vllm.inputs import MultiModalDataDict
-from vllm.logger import init_logger
 from vllm.model_executor.layers.activation import SiluAndMul
 from vllm.model_executor.layers.attention import Attention, MMEncoderAttention
 from vllm.model_executor.layers.layernorm import GemmaRMSNorm, RMSNorm
@@ -61,7 +71,11 @@ from vllm.model_executor.layers.linear import (
     QKVParallelLinear,
     RowParallelLinear,
 )
-from vllm.model_executor.layers.logits_processor import LogitsProcessor
+from vllm.model_executor.layers.logits_processor import (
+    LogitsProcessor,
+    fused_scale_softcap_inplace,
+)
+from vllm.triton_utils import tl, triton
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.rotary_embedding import get_rope
 from vllm.model_executor.layers.rotary_embedding.common import ApplyRotaryEmb
@@ -83,7 +97,9 @@ from vllm.multimodal.processing import (
 )
 from vllm.renderers import TokenizeParams
 from vllm.sequence import IntermediateTensors
+from vllm.utils.math_utils import cdiv, round_up
 from vllm.utils.tensor_schema import TensorSchema, TensorShape
+from vllm.utils.torch_utils import async_tensor_h2d, direct_register_custom_op
 
 from .interfaces import (
     EagleModelMixin,
@@ -103,13 +119,11 @@ from .utils import (
 )
 from .vision import get_fp8_padded_hidden_size, is_vit_use_data_parallel
 
-logger = init_logger(__name__)
-
 
 def _text_config(config):
-    """MuseGlimmer checkpoints may nest the text config under ``text_config``
-    (multimodal ``MuseGlimmerConfig``) or expose it directly
-    (``MuseGlimmerTextConfig``)."""
+    """MuseGlimmer checkpoints may nest the text config under `text_config`
+    (multimodal `MuseGlimmerConfig`) or expose it directly
+    (`MuseGlimmerTextConfig`)."""
     return getattr(config, "text_config", config)
 
 
@@ -117,8 +131,127 @@ def _muse_glimmer_has_vision(config) -> bool:
     return hasattr(config, "vision_config")
 
 
+def _has_size_hint(overrides: ImageDummyOptions | VideoDummyOptions | None) -> bool:
+    return overrides is not None and bool(overrides.width or overrides.height)
+
+
+def _get_canvas_with_most_tokens(
+    max_tokens: int,
+    factor: int,
+    overrides: ImageDummyOptions | VideoDummyOptions | None = None,
+    hint_max_tokens: int | None = None,
+) -> ImageSize:
+    if overrides is not None and (overrides.width or overrides.height):
+        side = math.isqrt(hint_max_tokens or max_tokens)
+        width = min(cdiv(overrides.width, factor), side) if overrides.width else side
+        height = min(cdiv(overrides.height, factor), side) if overrides.height else side
+        if width * height > max_tokens:
+            if not overrides.height and width <= max_tokens:
+                height = max_tokens // width
+            elif not overrides.width and height <= max_tokens:
+                width = max_tokens // height
+            else:
+                width = height = math.isqrt(max_tokens)
+        return ImageSize(width=factor * width, height=factor * height)
+    height = next(
+        h for h in range(math.isqrt(max_tokens), 0, -1) if max_tokens % h == 0
+    )
+    return ImageSize(width=factor * (max_tokens // height), height=factor * height)
+
+
 IMAGE_TOKEN = "<|patch|>"
 VIDEO_TOKEN = "<|video|>"
+_VISION_MAX_PATCHES_PER_CHUNK = 16384
+
+
+def _video_timestamp_text(group_idx: int, temporal_patch_size: int, fps: float) -> str:
+    return f"Time: {group_idx * temporal_patch_size / fps:.1f}s"
+
+
+def _validate_video_compression_ratio(ratio: int) -> tuple[int, int]:
+    ratio = int(ratio)
+    pool_factor = math.isqrt(ratio) if ratio >= 1 else 0
+    if ratio < 1 or pool_factor * pool_factor != ratio:
+        raise ValueError(
+            f"MuseGlimmer video_compression_ratio must be a positive perfect square "
+            f"(e.g. 1, 4, 16), got {ratio}."
+        )
+    return ratio, pool_factor
+
+
+def _smart_resize(
+    height: int, width: int, patch_size: int, max_tokens: int
+) -> tuple[int, int]:
+    ideal_h = height / patch_size
+    ideal_w = width / patch_size
+    ratio = ideal_w / ideal_h if ideal_h > 0 else 1.0
+    if ideal_h * ideal_w > max_tokens:
+        ideal_h = (max_tokens / ratio) ** 0.5
+        ideal_w = ideal_h * ratio
+    candidates = [
+        (ph, pw)
+        for ph, pw in set(
+            itertools.product(
+                (math.floor(ideal_h), math.ceil(ideal_h)),
+                (math.floor(ideal_w), math.ceil(ideal_w)),
+            )
+        )
+        if ph >= 1 and pw >= 1 and ph * pw <= max_tokens
+    ]
+    if not candidates:
+        candidates = [(max(1, round(ideal_h)), max(1, round(ideal_w)))]
+    best_h, best_w = min(candidates, key=lambda g: abs(g[0] / g[1] - height / width))
+    return best_h * patch_size, best_w * patch_size
+
+
+def _sample_video_indices(
+    total_frames: int,
+    avg_fps: float,
+    sampling_fps: float,
+    max_frames: int,
+    temporal_patch_size: int,
+) -> list[int]:
+    n = int(total_frames * sampling_fps / avg_fps)
+    n = min(max(temporal_patch_size, n), max_frames, total_frames)
+    n = max(temporal_patch_size, (n // temporal_patch_size) * temporal_patch_size)
+    return torch.linspace(0, total_frames - 1, n, dtype=torch.float64).long().tolist()
+
+
+def _resize_video_frames(
+    frames: Any, target_h: int, target_w: int
+) -> np.ndarray | torch.Tensor:
+    if isinstance(frames, torch.Tensor):
+        if frames.ndim == 4 and frames.shape[1] in (1, 3, 4) and frames.shape[-1] not in (1, 3, 4):
+            # TCHW -> THWC
+            frames_hwc = frames.permute(0, 2, 3, 1)
+        else:
+            frames_hwc = frames
+        if frames_hwc.is_cuda:
+            tchw = frames_hwc.permute(0, 3, 1, 2).float()
+            resized = F.interpolate(
+                tchw,
+                size=(target_h, target_w),
+                mode="bicubic",
+                align_corners=False,
+                antialias=True,
+            ).clamp(0, 255)
+            return resized.to(frames.dtype).permute(0, 2, 3, 1)
+        frames_np = frames_hwc.cpu().numpy()
+    elif isinstance(frames, np.ndarray):
+        if frames.ndim == 4 and frames.shape[1] in (1, 3, 4) and frames.shape[-1] not in (1, 3, 4):
+            frames_np = np.transpose(frames, (0, 2, 3, 1))
+        else:
+            frames_np = frames
+    else:
+        frames_np = np.stack([np.asarray(f) for f in frames], axis=0)
+
+    if frames_np.shape[1] == target_h and frames_np.shape[2] == target_w:
+        return frames_np
+    out = np.empty((len(frames_np), target_h, target_w, frames_np.shape[-1]), dtype=np.uint8)
+    for i, f in enumerate(frames_np):
+        pil = PILImage.fromarray(f.astype(np.uint8, copy=False))
+        out[i] = np.asarray(pil.resize((target_w, target_h), PILImage.Resampling.LANCZOS))
+    return out
 
 
 class MuseGlimmerImagePixelInputs(TensorSchema):
@@ -157,46 +290,187 @@ class MuseGlimmerProcessingInfo(BaseProcessingInfo):
     def get_hf_processor(self, **kwargs: object) -> MuseGlimmerProcessor:
         return self.ctx.get_hf_processor(MuseGlimmerProcessor, **kwargs)
 
+    def get_mm_processor_defaults(self) -> dict[str, dict[str, Any]]:
+        processor = self.get_hf_processor()
+        sub_processors: dict[str, Any] = {
+            "images_kwargs": getattr(processor, "image_processor", None),
+            "videos_kwargs": getattr(processor, "video_processor", None),
+        }
+        processor_defaults = getattr(
+            getattr(processor, "valid_processor_kwargs", None), "_defaults", {}
+        )
+        return {
+            scope: {
+                key: getattr(sub_processor, key, None)
+                for key in sub_processor.valid_kwargs.__annotations__
+            }
+            | getattr(processor, scope, {})
+            | processor_defaults.get(scope, {})
+            | processor_defaults.get("common_kwargs", {})
+            for scope, sub_processor in sub_processors.items()
+            if hasattr(sub_processor, "valid_kwargs")
+        }
+
+    @cached_property
+    def mm_processor_defaults(self) -> dict[str, dict[str, Any]]:
+        return self.get_mm_processor_defaults()
+
+    def _get_effective_mm_processor_kwargs(
+        self,
+        mm_kwargs: Mapping[str, object],
+    ) -> dict[str, Any]:
+        merged = dict(self._merge_and_resolve_mm_processor_kwargs(mm_kwargs))
+        for scope, defaults in self.mm_processor_defaults.items():
+            merged[scope] = {**defaults, **merged.get(scope, {})}
+        return merged
+
+    def get_video_compression_ratio(self) -> tuple[int, int]:
+        hf_config = self.get_hf_config()
+        vision_config = getattr(hf_config, "vision_config", None)
+        ratio = getattr(vision_config, "video_compression_ratio", None)
+        if ratio is None:
+            video_processor = self.get_hf_processor().video_processor
+            ratio = getattr(video_processor, "video_compression_ratio", 1)
+        return _validate_video_compression_ratio(ratio or 1)
+
     def get_mm_max_tokens_per_item(
         self,
         seq_len: int,
         mm_counts: Mapping[str, int],
     ) -> Mapping[str, int]:
-        processor = self.get_hf_processor()
-        image_processor = processor.image_processor
-        video_processor = processor.video_processor
-        num_frames = self.get_num_frames_with_most_features(seq_len, mm_counts)
+        mm_kwargs = self._get_effective_mm_processor_kwargs({})
+        video_kwargs = mm_kwargs["videos_kwargs"]
+        num_videos = mm_counts.get("video", 0)
+        num_groups, tokens_per_group = self._get_video_groups(
+            seq_len, num_videos, video_kwargs
+        )
+        budget, _, text_tokens = self._get_video_limits(
+            seq_len, num_videos, video_kwargs
+        )
+        max_group_tokens = int(video_kwargs["max_video_frame_tokens"])
+        processor_groups = int(
+            self.get_hf_processor().video_processor.num_frames
+        ) // int(video_kwargs["temporal_patch_size"])
+        whole_groups = max(1, min(processor_groups, budget // max_group_tokens))
         return {
-            "image": int(image_processor.max_image_tokens),
-            "video": (
-                num_frames
-                // int(video_processor.temporal_patch_size)
-                * int(video_processor.max_video_frame_tokens)
+            "image": int(mm_kwargs["images_kwargs"]["max_image_tokens"]),
+            "video": max(
+                num_groups * tokens_per_group,
+                min(whole_groups * max_group_tokens, budget - text_tokens[1]),
             ),
         }
 
     def get_image_size_with_most_features(self) -> ImageSize:
-        image_processor = self.get_hf_processor().image_processor
-        grid_size = math.isqrt(int(image_processor.max_image_tokens))
-        side = (
-            int(image_processor.patch_size)
-            * int(image_processor.merge_size)
-            * grid_size
+        image_kwargs = self._get_effective_mm_processor_kwargs({})["images_kwargs"]
+        return _get_canvas_with_most_tokens(
+            int(image_kwargs["max_image_tokens"]),
+            int(image_kwargs["patch_size"]) * int(image_kwargs["merge_size"]),
         )
-        return ImageSize(width=side, height=side)
 
-    def get_num_frames_with_most_features(
-        self, seq_len: int, mm_counts: Mapping[str, int]
+    def get_num_frames_with_most_features(self, seq_len: int, num_videos: int) -> int:
+        video_kwargs = self._get_effective_mm_processor_kwargs({})["videos_kwargs"]
+        num_groups, _ = self._get_video_groups(seq_len, num_videos, video_kwargs)
+        return num_groups * int(video_kwargs["temporal_patch_size"])
+
+    def get_dummy_seq_len(
+        self,
+        seq_len: int,
+        max_encoder_tokens: int | None = None,
     ) -> int:
+        max_tokens = self.get_mm_max_tokens_per_item(seq_len, {"video": 1})["video"]
+        if max_encoder_tokens is None or max_encoder_tokens >= max_tokens:
+            return seq_len
+        video_kwargs = self._get_effective_mm_processor_kwargs({})["videos_kwargs"]
+        _, _, text_tokens = self._get_video_limits(seq_len, 1, video_kwargs)
+        max_group_tokens = int(video_kwargs["max_video_frame_tokens"])
+        overrides = self.ctx.get_mm_config().limit_per_prompt.get("video")
+        num_groups = -(-max_encoder_tokens // max_group_tokens)
+        if not (video_kwargs["do_resize"] or _has_size_hint(overrides)):
+            num_groups = 1
+        if num_groups >= len(text_tokens):
+            return seq_len
+        num_text_tokens = text_tokens[num_groups]
+        return min(seq_len, max_encoder_tokens + num_text_tokens)
+
+    @cached_property
+    def _video_text_tokens(self) -> list[int]:
+        return [1]
+
+    def _get_video_limits(
+        self,
+        seq_len: int,
+        num_videos: int,
+        video_kwargs: Mapping[str, Any],
+    ) -> tuple[int, int, list[int]]:
         video_processor = self.get_hf_processor().video_processor
-        num_videos = max(mm_counts.get("video", 0), 1)
-        groups = max(
-            1,
-            seq_len // num_videos // int(video_processor.max_video_frame_tokens),
+        temporal_patch_size = int(video_kwargs["temporal_patch_size"])
+        max_group_tokens = int(video_kwargs["max_video_frame_tokens"])
+        budget = seq_len // max(num_videos, 1)
+        max_groups = budget
+        media_io_kwargs = self.ctx.get_mm_config().media_io_kwargs
+        loader_frames = int(media_io_kwargs.get("video", {}).get("num_frames") or 0)
+        if loader_frames >= 0:
+            frames = max(int(video_processor.num_frames), loader_frames)
+            max_groups = round_up(frames, temporal_patch_size) // temporal_patch_size
+        tokenizer = self.get_tokenizer()
+        fps = float(video_processor.fps)
+        text_tokens = self._video_text_tokens
+        while len(text_tokens) < 2 or (
+            len(text_tokens) <= max_groups * max_group_tokens
+            and text_tokens[-1] + len(text_tokens) <= budget
+        ):
+            timestamp = _video_timestamp_text(
+                len(text_tokens) - 1, temporal_patch_size, fps
+            )
+            text_tokens.append(
+                text_tokens[-1]
+                + len(tokenizer.encode(timestamp, add_special_tokens=False))
+                + 1
+            )
+        return budget, max_groups, text_tokens
+
+    @staticmethod
+    def _get_fitting_groups(budget: int, text_tokens: list[int], tokens: int) -> int:
+        fits = bisect.bisect_right(
+            range(len(text_tokens)),
+            budget,
+            key=lambda groups: text_tokens[groups] + groups * tokens,
         )
-        temporal_patch_size = int(video_processor.temporal_patch_size)
-        max_groups = max(1, int(video_processor.num_frames) // temporal_patch_size)
-        return min(groups, max_groups) * temporal_patch_size
+        return fits - 1
+
+    def _get_video_groups(
+        self,
+        seq_len: int,
+        num_videos: int,
+        video_kwargs: Mapping[str, Any],
+        overrides: VideoDummyOptions | None = None,
+    ) -> tuple[int, int]:
+        temporal_patch_size = int(video_kwargs["temporal_patch_size"])
+        max_group_tokens = int(video_kwargs["max_video_frame_tokens"])
+        budget, max_groups, text_tokens = self._get_video_limits(
+            seq_len, num_videos, video_kwargs
+        )
+        if budget <= text_tokens[1]:
+            return 1, max_group_tokens
+        max_tokens = max_groups * max_group_tokens
+        max_frames = getattr(overrides, "num_frames", None)
+        frame_groups = (
+            max_tokens if max_frames is None else -(-max_frames // temporal_patch_size)
+        )
+        layouts = [
+            (
+                min(
+                    frame_groups,
+                    max_tokens // tokens,
+                    self._get_fitting_groups(budget, text_tokens, tokens),
+                ),
+                tokens,
+            )
+            for tokens in range(max_group_tokens, 0, -1)
+        ]
+        if not (video_kwargs["do_resize"] or _has_size_hint(overrides)):
+            layouts.append((1, min(max_tokens, budget - text_tokens[1])))
+        return max(layouts, key=math.prod)
 
 
 class MuseGlimmerDummyInputsBuilder(BaseDummyInputsBuilder[MuseGlimmerProcessingInfo]):
@@ -211,30 +485,43 @@ class MuseGlimmerDummyInputsBuilder(BaseDummyInputsBuilder[MuseGlimmerProcessing
         mm_counts: Mapping[str, int],
         mm_options: MultiModalDummyOptions,
     ) -> MultiModalDataDict:
-        processor = self.info.get_hf_processor()
-        video_processor = processor.video_processor
-        image_width, image_height = self.info.get_image_size_with_most_features()
-        video_grid = math.isqrt(int(video_processor.max_video_frame_tokens))
-        video_size = (
-            int(video_processor.patch_size)
-            * int(video_processor.merge_size)
-            * video_grid
+        mm_kwargs = self.info._get_effective_mm_processor_kwargs({})
+        image_kwargs = mm_kwargs["images_kwargs"]
+        video_kwargs = mm_kwargs["videos_kwargs"]
+        image_size = _get_canvas_with_most_tokens(
+            int(image_kwargs["max_image_tokens"]),
+            int(image_kwargs["patch_size"]) * int(image_kwargs["merge_size"]),
+            mm_options.get("image"),
+        )
+        video_options = mm_options.get("video")
+        num_groups, tokens_per_group = self.info._get_video_groups(
+            seq_len,
+            mm_counts.get("video", 0),
+            video_kwargs,
+            video_options,
+        )
+        _, video_pool_factor = self.info.get_video_compression_ratio()
+        video_size = _get_canvas_with_most_tokens(
+            tokens_per_group,
+            int(video_kwargs["patch_size"])
+            * int(video_kwargs["merge_size"])
+            * video_pool_factor,
+            video_options,
+            int(video_kwargs["max_video_frame_tokens"]),
         )
         return {
             "image": self._get_dummy_images(
-                width=image_width,
-                height=image_height,
+                width=image_size.width,
+                height=image_size.height,
                 num_images=mm_counts.get("image", 0),
                 overrides=mm_options.get("image"),
             ),
             "video": self._get_dummy_videos(
-                width=video_size,
-                height=video_size,
-                num_frames=self.info.get_num_frames_with_most_features(
-                    seq_len, mm_counts
-                ),
+                width=video_size.width,
+                height=video_size.height,
+                num_frames=num_groups * int(video_kwargs["temporal_patch_size"]),
                 num_videos=mm_counts.get("video", 0),
-                overrides=mm_options.get("video"),
+                overrides=video_options,
             ),
         }
 
@@ -247,9 +534,139 @@ class MuseGlimmerMultiModalProcessor(
         hf_data: Mapping[str, object],
         hf_kwargs: Mapping[str, object],
     ) -> BatchFeature:
-        # vLLM samples video frames before processing
+        hf_data = dict(hf_data)
         hf_kwargs = {**hf_kwargs, "do_sample_frames": False}
-        return super()._call_hf_processor(hf_data, hf_kwargs)
+        videos = hf_data.get("videos")
+        group_timestamps: list[float] | None = None
+        if videos:
+            processor = self.info.get_hf_processor(**hf_kwargs)
+            video_processor = processor.video_processor
+            compression_ratio, pool_factor = self.info.get_video_compression_ratio()
+            patch_size = int(
+                hf_kwargs.get("patch_size", video_processor.patch_size)
+            )
+            merge_size = int(
+                hf_kwargs.get("merge_size", video_processor.merge_size)
+            )
+            temporal_patch_size = int(
+                hf_kwargs.get(
+                    "temporal_patch_size", video_processor.temporal_patch_size
+                )
+            )
+            max_tokens = int(
+                hf_kwargs.get(
+                    "max_video_frame_tokens", video_processor.max_video_frame_tokens
+                )
+            )
+            sampling_fps = float(hf_kwargs.get("fps", video_processor.fps))
+            max_frames = int(hf_kwargs.get("num_frames", video_processor.num_frames))
+            do_resize = bool(hf_kwargs.get("do_resize", video_processor.do_resize))
+            has_native_vcr = (
+                "video_compression_ratio"
+                in inspect.signature(video_processor.resize).parameters
+            )
+
+            processed_videos = []
+            group_timestamps = []
+            for item in videos:
+                if isinstance(item, tuple) and len(item) == 2 and isinstance(item[1], Mapping):
+                    frames, meta = item
+                else:
+                    frames, meta = item, {}
+
+                n_frames = len(frames)
+                orig_fps = float(meta.get("fps") or 0.0)
+                frame_indices = meta.get("frames_indices")
+                if frame_indices is not None and len(frame_indices) == n_frames:
+                    frame_indices = [int(i) for i in frame_indices]
+                else:
+                    frame_indices = None
+
+                # If the video loader returned all unsampled frames, apply 1.5 sampling.
+                if (
+                    meta.get("do_sample_frames")
+                    and orig_fps > 0
+                    and sampling_fps > 0
+                    and n_frames > temporal_patch_size
+                ):
+                    sel = _sample_video_indices(
+                        n_frames, orig_fps, sampling_fps, max_frames, temporal_patch_size
+                    )
+                    if isinstance(frames, (np.ndarray, torch.Tensor)):
+                        frames = frames[sel]
+                    else:
+                        frames = [frames[i] for i in sel]
+                    if frame_indices is not None:
+                        frame_indices = [frame_indices[i] for i in sel]
+                    else:
+                        frame_indices = sel
+                    n_frames = len(frames)
+
+                # Pad to a multiple of temporal_patch_size (repeating last frame).
+                rem = n_frames % temporal_patch_size
+                if rem != 0:
+                    pad = temporal_patch_size - rem
+                    if isinstance(frames, torch.Tensor):
+                        frames = torch.cat([frames, frames[-1:].repeat(pad, 1, 1, 1)], dim=0)
+                    elif isinstance(frames, np.ndarray):
+                        frames = np.concatenate(
+                            [frames, np.repeat(frames[-1:], pad, axis=0)], axis=0
+                        )
+                    else:
+                        frames = list(frames) + [frames[-1]] * pad
+                    if frame_indices is not None:
+                        frame_indices = frame_indices + [frame_indices[-1]] * pad
+                    n_frames = len(frames)
+
+                num_groups = n_frames // temporal_patch_size
+                if frame_indices is not None and orig_fps > 0:
+                    for g in range(num_groups):
+                        group_timestamps.append(
+                            float(frame_indices[g * temporal_patch_size]) / orig_fps
+                        )
+                else:
+                    fps_fallback = sampling_fps if sampling_fps > 0 else 2.0
+                    for g in range(num_groups):
+                        group_timestamps.append(
+                            float(g * temporal_patch_size) / fps_fallback
+                        )
+
+                if do_resize and pool_factor > 1 and not has_native_vcr:
+                    if isinstance(frames, (np.ndarray, torch.Tensor)):
+                        if (
+                            frames.ndim == 4
+                            and frames.shape[1] in (1, 3, 4)
+                            and frames.shape[-1] not in (1, 3, 4)
+                        ):
+                            h, w = int(frames.shape[2]), int(frames.shape[3])
+                        else:
+                            h, w = int(frames.shape[1]), int(frames.shape[2])
+                    else:
+                        w, h = frames[0].size
+                    target_h, target_w = _smart_resize(
+                        h, w, patch_size * merge_size * pool_factor, max_tokens
+                    )
+                    frames = _resize_video_frames(frames, target_h, target_w)
+                processed_videos.append(frames)
+
+            hf_data["videos"] = processed_videos
+            if has_native_vcr:
+                hf_kwargs["video_compression_ratio"] = compression_ratio
+            elif do_resize and pool_factor > 1:
+                if "images" not in hf_data:
+                    hf_kwargs["do_resize"] = False
+                else:
+                    hf_kwargs["videos_kwargs"] = {
+                        **dict(hf_kwargs.get("videos_kwargs") or {}),
+                        "do_resize": False,
+                    }
+
+        out = super()._call_hf_processor(hf_data, hf_kwargs)
+        if group_timestamps is not None and "video_grid_thw" in out:
+            out["video_group_timestamps"] = torch.tensor(
+                group_timestamps, dtype=torch.float32
+            )
+        return out
 
     def _get_mm_fields_config(
         self,
@@ -258,7 +675,7 @@ class MuseGlimmerMultiModalProcessor(
     ) -> Mapping[str, MultiModalFieldConfig]:
         image_grid_thw = hf_inputs.get("image_grid_thw", torch.empty((0, 3)))
         video_grid_thw = hf_inputs.get("video_grid_thw", torch.empty((0, 3)))
-        return dict(
+        fields = dict(
             pixel_values=MultiModalFieldConfig.flat_from_sizes(
                 "image", image_grid_thw.prod(-1)
             ),
@@ -268,6 +685,11 @@ class MuseGlimmerMultiModalProcessor(
             ),
             video_grid_thw=MultiModalFieldConfig.batched("video", keep_on_cpu=True),
         )
+        if "video_group_timestamps" in hf_inputs:
+            fields["video_group_timestamps"] = MultiModalFieldConfig.flat_from_sizes(
+                "video", video_grid_thw[:, 0], keep_on_cpu=True
+            )
+        return fields
 
     def _get_prompt_updates(
         self,
@@ -278,6 +700,8 @@ class MuseGlimmerMultiModalProcessor(
         processor = self.info.get_hf_processor(**hf_processor_mm_kwargs)
         config = self.info.get_hf_config()
         merge_length = config.vision_config.merge_size**2
+        video_compression_ratio, _ = self.info.get_video_compression_ratio()
+        video_merge_length = merge_length * video_compression_ratio
         tokenizer = self.info.get_tokenizer()
         vocab = tokenizer.get_vocab()
 
@@ -303,10 +727,18 @@ class MuseGlimmerMultiModalProcessor(
             )
 
         def video_replacement(item_idx: int) -> PromptUpdateDetails:
-            grid_thw = out_mm_kwargs["video"][item_idx]["video_grid_thw"].data
+            out_item = out_mm_kwargs["video"][item_idx]
+            grid_thw = out_item["video_grid_thw"].data
             assert isinstance(grid_thw, torch.Tensor)
             num_groups = int(grid_thw[0])
-            tokens_per_group = int(grid_thw[1:].prod()) // merge_length
+            tokens_per_group = int(grid_thw[1:].prod()) // video_merge_length
+
+            ts_field = out_item.get("video_group_timestamps")
+            group_ts = (
+                ts_field.data.tolist()
+                if ts_field is not None and isinstance(ts_field.data, torch.Tensor)
+                else None
+            )
 
             video_processor = processor.video_processor
             temporal_patch_size = int(video_processor.temporal_patch_size)
@@ -316,11 +748,14 @@ class MuseGlimmerMultiModalProcessor(
 
             replacement = [video_start_id]
             for group_idx in range(num_groups):
-                timestamp = group_idx * temporal_patch_size / sampling_fps
-                replacement.extend(
-                    tokenizer.encode(
-                        f"Time: {timestamp:.1f}s", add_special_tokens=False
+                if group_ts is not None and group_idx < len(group_ts):
+                    timestamp = f"Time: {float(group_ts[group_idx]):.1f}s"
+                else:
+                    timestamp = _video_timestamp_text(
+                        group_idx, temporal_patch_size, sampling_fps
                     )
+                replacement.extend(
+                    tokenizer.encode(timestamp, add_special_tokens=False)
                 )
                 replacement.extend([config.video_token_id] * tokens_per_group)
                 replacement.append(
@@ -349,6 +784,7 @@ class MuseGlimmerVisionAttention(nn.Module):
         self,
         hidden_size: int,
         num_heads: int,
+        quant_config: QuantizationConfig | None = None,
         prefix: str = "",
     ) -> None:
         super().__init__()
@@ -369,6 +805,7 @@ class MuseGlimmerVisionAttention(nn.Module):
             total_num_heads=num_heads,
             total_num_kv_heads=num_heads,
             bias=True,
+            quant_config=quant_config,
             prefix=f"{prefix}.qkv_proj",
             disable_tp=self.use_data_parallel,
         )
@@ -376,6 +813,7 @@ class MuseGlimmerVisionAttention(nn.Module):
             input_size=hidden_size,
             output_size=hidden_size,
             bias=True,
+            quant_config=quant_config,
             prefix=f"{prefix}.o_proj",
             disable_tp=self.use_data_parallel,
         )
@@ -431,13 +869,36 @@ class MuseGlimmerVisionAttention(nn.Module):
 
 
 class MuseGlimmerVisionMLP(nn.Module):
-    def __init__(self, hidden_size: int, intermediate_size: int) -> None:
+    def __init__(
+        self,
+        hidden_size: int,
+        intermediate_size: int,
+        quant_config: QuantizationConfig | None = None,
+        prefix: str = "",
+        disable_tp: bool = False,
+    ) -> None:
         super().__init__()
-        self.c_fc = nn.Linear(hidden_size, intermediate_size, bias=True)
-        self.c_proj = nn.Linear(intermediate_size, hidden_size, bias=True)
+        self.c_fc = ColumnParallelLinear(
+            hidden_size,
+            intermediate_size,
+            bias=True,
+            quant_config=quant_config,
+            prefix=f"{prefix}.c_fc",
+            disable_tp=disable_tp,
+        )
+        self.c_proj = RowParallelLinear(
+            intermediate_size,
+            hidden_size,
+            bias=True,
+            quant_config=quant_config,
+            prefix=f"{prefix}.c_proj",
+            disable_tp=disable_tp,
+        )
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        return self.c_proj(F.gelu(self.c_fc(hidden_states)))
+        hidden_states, _ = self.c_fc(hidden_states)
+        hidden_states, _ = self.c_proj(F.gelu(hidden_states))
+        return hidden_states
 
 
 class MuseGlimmerVisionBlock(nn.Module):
@@ -446,6 +907,7 @@ class MuseGlimmerVisionBlock(nn.Module):
         hidden_size: int,
         num_heads: int,
         intermediate_size: int,
+        quant_config: QuantizationConfig | None = None,
         prefix: str = "",
     ) -> None:
         super().__init__()
@@ -453,10 +915,17 @@ class MuseGlimmerVisionBlock(nn.Module):
         self.attn = MuseGlimmerVisionAttention(
             hidden_size,
             num_heads,
+            quant_config=quant_config,
             prefix=f"{prefix}.attn",
         )
         self.ln_2 = nn.LayerNorm(hidden_size)
-        self.mlp = MuseGlimmerVisionMLP(hidden_size, intermediate_size)
+        self.mlp = MuseGlimmerVisionMLP(
+            hidden_size,
+            intermediate_size,
+            quant_config=quant_config,
+            prefix=f"{prefix}.mlp",
+            disable_tp=self.attn.use_data_parallel,
+        )
 
     def forward(
         self,
@@ -482,7 +951,12 @@ class MuseGlimmerVisionBlock(nn.Module):
 
 
 class MuseGlimmerVisionEncoder(nn.Module):
-    def __init__(self, config: MuseGlimmerConfig, prefix: str = "") -> None:
+    def __init__(
+        self,
+        config: MuseGlimmerConfig,
+        quant_config: QuantizationConfig | None = None,
+        prefix: str = "",
+    ) -> None:
         super().__init__()
         out_hidden_size = config.out_hidden_size
         config = config.vision_config
@@ -494,6 +968,12 @@ class MuseGlimmerVisionEncoder(nn.Module):
         self.merge_size = config.merge_size
         self.pos_emb_height = config.pos_emb_height
         self.pos_emb_width = config.pos_emb_width
+        self.use_ij_pos_encoding = bool(getattr(config, "use_ij_pos_encoding", False))
+        self.video_compression_ratio, self.video_pool_factor = (
+            _validate_video_compression_ratio(
+                getattr(config, "video_compression_ratio", 1)
+            )
+        )
         self.head_dim = hidden_size // config.num_attention_heads
         self.layer_types = list(config.layer_types)
         if len(self.layer_types) != config.num_hidden_layers:
@@ -514,6 +994,7 @@ class MuseGlimmerVisionEncoder(nn.Module):
                     hidden_size,
                     config.num_attention_heads,
                     config.intermediate_size,
+                    quant_config=quant_config,
                     prefix=f"{prefix}.transformer.{layer_idx}",
                 )
                 for layer_idx in range(config.num_hidden_layers)
@@ -535,132 +1016,138 @@ class MuseGlimmerVisionEncoder(nn.Module):
             )
 
     def _make_2d_rope(
-        self, grid_height: int, grid_width: int, device: torch.device
+        self, height: torch.Tensor, width: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
         spatial_dim = self.head_dim // 2
         inv_freq = 1.0 / (
             10000.0
             ** (
-                torch.arange(0, spatial_dim, 2, dtype=torch.float32, device=device)
+                torch.arange(
+                    0, spatial_dim, 2, dtype=torch.float32, device=height.device
+                )
                 / spatial_dim
             )
         )
-        height = torch.arange(1, grid_height + 1, dtype=torch.float32, device=device)
-        width = torch.arange(1, grid_width + 1, dtype=torch.float32, device=device)
-        height = height.unsqueeze(1).expand(-1, grid_width).reshape(-1)
-        width = width.unsqueeze(0).expand(grid_height, -1).reshape(-1)
         freq_w = torch.outer(width, inv_freq)
         freq_h = torch.outer(height, inv_freq)
         freqs = torch.cat([freq_w, freq_h], dim=-1)
         return torch.cos(freqs), torch.sin(freqs)
 
-    def _get_pos_emb(
-        self, grid_height: int, grid_width: int, device: torch.device
-    ) -> torch.Tensor:
-        h_grid = (
-            torch.arange(grid_height, device=device, dtype=torch.float32) + 0.5
-        ) * (self.pos_emb_height / grid_height) - 0.5
-        w_grid = (
-            torch.arange(grid_width, device=device, dtype=torch.float32) + 0.5
-        ) * (self.pos_emb_width / grid_width) - 0.5
-        h_floor = torch.floor(h_grid).long()
-        w_floor = torch.floor(w_grid).long()
+    def _get_pos_emb_layout(
+        self, grid_height: int, grid_width: int
+    ) -> tuple[np.ndarray, np.ndarray]:
+        # 1.0 samples the position grid with `meshgrid(pos_h, pos_w, indexing="xy")`
+        # (swapping height and width); 1.5+ (`use_ij_pos_encoding=True`) uses `indexing="ij"`.
+        if not self.use_ij_pos_encoding:
+            grid_height, grid_width = grid_width, grid_height
+        h_grid = (np.arange(grid_height, dtype=np.float32) + np.float32(0.5)) * (
+            np.float32(self.pos_emb_height / grid_height)
+        ) - np.float32(0.5)
+        w_grid = (np.arange(grid_width, dtype=np.float32) + np.float32(0.5)) * (
+            np.float32(self.pos_emb_width / grid_width)
+        ) - np.float32(0.5)
+        h_floor = np.floor(h_grid).astype(np.int64)
+        w_floor = np.floor(w_grid).astype(np.int64)
         h_ceil = h_floor + 1
         w_ceil = w_floor + 1
-        h_frac = h_grid - h_floor.float()
-        w_frac = w_grid - w_floor.float()
+        h_frac = h_grid - h_floor.astype(np.float32)
+        w_frac = w_grid - w_floor.astype(np.float32)
 
         h_floor_valid = (h_floor >= 0) & (h_floor < self.pos_emb_height)
         h_ceil_valid = (h_ceil >= 0) & (h_ceil < self.pos_emb_height)
         w_floor_valid = (w_floor >= 0) & (w_floor < self.pos_emb_width)
         w_ceil_valid = (w_ceil >= 0) & (w_ceil < self.pos_emb_width)
-        h_floor = h_floor.clamp(0, self.pos_emb_height - 1)
-        h_ceil = h_ceil.clamp(0, self.pos_emb_height - 1)
-        w_floor = w_floor.clamp(0, self.pos_emb_width - 1)
-        w_ceil = w_ceil.clamp(0, self.pos_emb_width - 1)
+        h_floor = h_floor.clip(0, self.pos_emb_height - 1)
+        h_ceil = h_ceil.clip(0, self.pos_emb_height - 1)
+        w_floor = w_floor.clip(0, self.pos_emb_width - 1)
+        w_ceil = w_ceil.clip(0, self.pos_emb_width - 1)
 
         h_floor_offset = h_floor * self.pos_emb_width
         h_ceil_offset = h_ceil * self.pos_emb_width
-        indices = torch.stack(
+        indices = np.stack(
             [
-                (h_floor_offset[:, None] + w_floor[None, :]).flatten(),
-                (h_floor_offset[:, None] + w_ceil[None, :]).flatten(),
-                (h_ceil_offset[:, None] + w_floor[None, :]).flatten(),
-                (h_ceil_offset[:, None] + w_ceil[None, :]).flatten(),
+                (h_floor_offset[:, None] + w_floor[None, :]).reshape(-1),
+                (h_floor_offset[:, None] + w_ceil[None, :]).reshape(-1),
+                (h_ceil_offset[:, None] + w_floor[None, :]).reshape(-1),
+                (h_ceil_offset[:, None] + w_ceil[None, :]).reshape(-1),
             ]
         )
-        weights = torch.stack(
+        weights = np.stack(
             [
                 (
                     (1 - h_frac)[:, None]
                     * (1 - w_frac)[None, :]
                     * (h_floor_valid[:, None] & w_floor_valid[None, :])
-                ).flatten(),
+                ).reshape(-1),
                 (
                     (1 - h_frac)[:, None]
                     * w_frac[None, :]
                     * (h_floor_valid[:, None] & w_ceil_valid[None, :])
-                ).flatten(),
+                ).reshape(-1),
                 (
                     h_frac[:, None]
                     * (1 - w_frac)[None, :]
                     * (h_ceil_valid[:, None] & w_floor_valid[None, :])
-                ).flatten(),
+                ).reshape(-1),
                 (
                     h_frac[:, None]
                     * w_frac[None, :]
                     * (h_ceil_valid[:, None] & w_ceil_valid[None, :])
-                ).flatten(),
+                ).reshape(-1),
             ]
         )
-        return (self.positional_embedding_vlm[indices] * weights[..., None]).sum(0)
+        return indices, weights
 
-    def _pixel_shuffle_downsample(
-        self, hidden_states: torch.Tensor, grid_height: int, grid_width: int
+    def _get_pos_emb(
+        self, grid_height: int, grid_width: int, device: torch.device
     ) -> torch.Tensor:
+        indices, weights = self._get_pos_emb_layout(grid_height, grid_width)
+        return (
+            self.positional_embedding_vlm[async_tensor_h2d(indices, device=device)]
+            * async_tensor_h2d(weights, device=device)[..., None]
+        ).sum(0)
+
+    def _get_pixel_shuffle_order(self, grid_height: int, grid_width: int) -> np.ndarray:
         factor = self.merge_size
-        output_tokens = (grid_height // factor) * (grid_width // factor)
-        permutation = torch.arange(
-            grid_height * grid_width, device=hidden_states.device
-        )
-        permutation = permutation.view(
+        order = np.arange(grid_height * grid_width).reshape(
             grid_height // factor, factor, grid_width // factor, factor
         )
-        permutation = permutation.permute(0, 2, 1, 3).reshape(-1)
-        hidden_states = hidden_states.squeeze(0)[permutation]
-        hidden_size = hidden_states.shape[-1]
-        hidden_states = (
-            hidden_states.view(output_tokens, factor * factor, hidden_size)
+        return order.transpose(0, 2, 1, 3).reshape(-1)
+
+    def _pixel_shuffle_downsample(
+        self, hidden_states: torch.Tensor, order: torch.Tensor
+    ) -> torch.Tensor:
+        factor_sq = self.merge_size**2
+        return (
+            hidden_states[order]
+            .view(-1, factor_sq, self.hidden_size)
             .permute(0, 2, 1)
             .contiguous()
-            .view(output_tokens, hidden_size * factor * factor)
+            .view(-1, self.hidden_size * factor_sq)
         )
-        return hidden_states.unsqueeze(0)
 
     def _get_sparse_permutation(
-        self, grid_height: int, grid_width: int, device: torch.device
-    ) -> tuple[torch.Tensor, list[int]]:
+        self, grid_height: int, grid_width: int
+    ) -> tuple[np.ndarray, list[int]]:
         block_height = self.pos_emb_height
         block_width = self.pos_emb_width
         padded_height = math.ceil(grid_height / block_height) * block_height
         padded_width = math.ceil(grid_width / block_width) * block_width
-        indices = torch.arange(grid_height * grid_width, device=device).view(
-            grid_height, grid_width
-        )
-        indices = F.pad(
+        indices = np.arange(grid_height * grid_width).reshape(grid_height, grid_width)
+        indices = np.pad(
             indices,
-            (0, padded_width - grid_width, 0, padded_height - grid_height),
-            value=-1,
-        ).flatten()
-        indices = indices.view(
+            ((0, padded_height - grid_height), (0, padded_width - grid_width)),
+            constant_values=-1,
+        )
+        indices = indices.reshape(
             padded_height // block_height,
             block_height,
             padded_width // block_width,
             block_width,
         )
-        indices = indices.permute(0, 2, 1, 3).reshape(-1)
-        valid = (indices != -1).view(-1, block_height * block_width)
-        return indices[indices != -1], valid.sum(dim=1).tolist()
+        indices = indices.transpose(0, 2, 1, 3).reshape(-1)
+        valid = (indices != -1).reshape(-1, block_height * block_width)
+        return indices[indices != -1], valid.sum(axis=1).tolist()
 
     def _get_attention_metadata(
         self,
@@ -695,67 +1182,117 @@ class MuseGlimmerVisionEncoder(nn.Module):
         )
         return cu_seqlens, max_seqlen, sequence_lengths
 
-    def forward(
-        self, pixel_values: torch.Tensor, grid_thw: torch.Tensor
-    ) -> torch.Tensor:
-        device = self.conv1_linear.weight.device
-        dtype = self.conv1_linear.weight.dtype
-        has_sparse_layers = any(
-            layer_type != "full_attention" for layer_type in self.layer_types
-        )
-
-        # Each temporal group of an image or video is encoded independently
-        grids = [
-            (grid_height, grid_width)
-            for num_groups, grid_height, grid_width in grid_thw.tolist()
-            for _ in range(num_groups)
-        ]
-        patch_groups = pixel_values.to(device=device, dtype=dtype).split(
-            [grid_height * grid_width for grid_height, grid_width in grids]
-        )
-
-        all_hidden_states = []
-        all_rotary_pos_emb_cos = []
-        all_rotary_pos_emb_sin = []
-        sparse_seq_lens: list[int] = []
-        global_seq_lens: list[int] = []
-        metadata = []
-        for patches, (grid_height, grid_width) in zip(patch_groups, grids):
-            if grid_height % self.merge_size or grid_width % self.merge_size:
+    def _pool_video_features(
+        self,
+        hidden_states: torch.Tensor,
+        grids: Sequence[tuple[int, int]],
+        pool_factor: int,
+    ) -> tuple[torch.Tensor, list[tuple[int, int]]]:
+        """Average contiguous `pool_factor x pool_factor` patch blocks before pixel shuffle."""
+        dim = hidden_states.shape[-1]
+        pooled_chunks: list[torch.Tensor] = []
+        pooled_grids: list[tuple[int, int]] = []
+        offset = 0
+        for grid_height, grid_width in grids:
+            if grid_height % pool_factor or grid_width % pool_factor:
                 raise ValueError(
-                    "MuseGlimmer vision grid must be divisible by the merge size"
+                    f"MuseGlimmer video patch grid ({grid_height}, {grid_width}) must be "
+                    f"divisible by pool_factor={pool_factor}"
                 )
-            num_tokens = grid_height * grid_width
-            hidden_states = self.conv1_linear(patches.unsqueeze(0))
-            hidden_states = hidden_states + self._get_pos_emb(
-                grid_height, grid_width, device
-            ).unsqueeze(0).to(dtype)
-            hidden_states = self.ln_pre(hidden_states.view(-1, self.hidden_size)).view(
-                1, -1, self.hidden_size
+            n = grid_height * grid_width
+            ph = grid_height // pool_factor
+            pw = grid_width // pool_factor
+            chunk = (
+                hidden_states[offset : offset + n]
+                .view(ph, pool_factor, pw, pool_factor, dim)
+                .float()
+                .mean(dim=(1, 3))
+                .to(hidden_states.dtype)
+                .reshape(-1, dim)
             )
-            rotary_pos_emb_cos, rotary_pos_emb_sin = self._make_2d_rope(
-                grid_height, grid_width, device
-            )
+            pooled_chunks.append(chunk)
+            pooled_grids.append((ph, pw))
+            offset += n
+        return torch.cat(pooled_chunks, dim=0), pooled_grids
 
-            permutation = None
-            if has_sparse_layers:
-                permutation, seq_lens = self._get_sparse_permutation(
-                    grid_height, grid_width, device
+    def _forward_chunk(
+        self,
+        pixel_values: torch.Tensor,
+        grids: Sequence[tuple[int, int]],
+        pool_factor: int,
+        has_sparse_layers: bool,
+        device: torch.device,
+        dtype: torch.dtype,
+    ) -> torch.Tensor:
+        global_seq_lens = [
+            grid_height * grid_width for grid_height, grid_width in grids
+        ]
+        layouts: dict[
+            tuple[int, int],
+            tuple[np.ndarray, np.ndarray, tuple[np.ndarray, list[int]] | None],
+        ] = {}
+        heights: list[np.ndarray] = []
+        widths: list[np.ndarray] = []
+        window_orders: list[np.ndarray] = []
+        sparse_seq_lens: list[int] = []
+        offset = 0
+        min_div = self.merge_size * pool_factor
+        for grid in grids:
+            grid_height, grid_width = grid
+            if grid_height % min_div or grid_width % min_div:
+                raise ValueError(
+                    f"MuseGlimmer vision grid ({grid_height}, {grid_width}) must be "
+                    f"divisible by merge_size * pool_factor ({min_div})"
                 )
-                hidden_states = hidden_states[:, permutation]
-                rotary_pos_emb_cos = rotary_pos_emb_cos[permutation]
-                rotary_pos_emb_sin = rotary_pos_emb_sin[permutation]
+            if grid not in layouts:
+                rows, cols = np.divmod(np.arange(grid_height * grid_width), grid_width)
+                layouts[grid] = (
+                    rows + 1,
+                    cols + 1,
+                    self._get_sparse_permutation(grid_height, grid_width)
+                    if has_sparse_layers
+                    else None,
+                )
+            height, width, sparse_layout = layouts[grid]
+            heights.append(height)
+            widths.append(width)
+            if sparse_layout is not None:
+                window_order, seq_lens = sparse_layout
+                window_orders.append(offset + window_order)
                 sparse_seq_lens.extend(seq_lens)
+            offset += grid_height * grid_width
 
-            all_hidden_states.append(hidden_states.squeeze(0))
-            all_rotary_pos_emb_cos.append(rotary_pos_emb_cos)
-            all_rotary_pos_emb_sin.append(rotary_pos_emb_sin)
-            global_seq_lens.append(num_tokens)
-            metadata.append((grid_height, grid_width, num_tokens, permutation))
+        pixel_values = pixel_values.to(device=device, dtype=dtype)
+        # Per group: one matmul over the whole call is not bit-identical on all GPUs.
+        hidden_states = torch.cat(
+            [
+                self.conv1_linear(patches)
+                for patches in pixel_values.split(global_seq_lens)
+            ]
+        )
+        pos_embs = {
+            grid: self._get_pos_emb(*grid, device).to(dtype) for grid in layouts
+        }
+        hidden_states = self.ln_pre(
+            hidden_states + torch.cat([pos_embs[grid] for grid in grids])
+        )
+        rotary_pos_emb_cos, rotary_pos_emb_sin = self._make_2d_rope(
+            async_tensor_h2d(np.concatenate(heights).astype(np.float32), device=device),
+            async_tensor_h2d(np.concatenate(widths).astype(np.float32), device=device),
+        )
 
-        hidden_states = torch.cat(all_hidden_states).unsqueeze(0)
-        rotary_pos_emb_cos = torch.cat(all_rotary_pos_emb_cos)
-        rotary_pos_emb_sin = torch.cat(all_rotary_pos_emb_sin)
+        inverse = None
+        if has_sparse_layers:
+            window_order = np.concatenate(window_orders)
+            permutation = async_tensor_h2d(window_order, device=device)
+            inverse_order = np.empty_like(window_order)
+            inverse_order[window_order] = np.arange(len(window_order))
+            inverse = async_tensor_h2d(inverse_order, device=device)
+            hidden_states = hidden_states[permutation]
+            rotary_pos_emb_cos = rotary_pos_emb_cos[permutation]
+            rotary_pos_emb_sin = rotary_pos_emb_sin[permutation]
+
+        hidden_states = hidden_states.unsqueeze(0)
         global_attention_metadata = self._get_attention_metadata(
             global_seq_lens,
             device,
@@ -780,22 +1317,88 @@ class MuseGlimmerVisionEncoder(nn.Module):
                 *attention_metadata,
             )
 
-        features = []
-        offset = 0
-        for grid_height, grid_width, num_tokens, permutation in metadata:
-            item = hidden_states[:, offset : offset + num_tokens]
-            offset += num_tokens
-            if permutation is not None:
-                inverse = torch.empty_like(permutation)
-                inverse[permutation] = torch.arange(len(permutation), device=device)
-                item = item[:, inverse]
-            item = self.ln_post(item.view(-1, self.hidden_size)).view(
-                1, -1, self.hidden_size
+        hidden_states = hidden_states.squeeze(0)
+        if inverse is not None:
+            hidden_states = hidden_states[inverse]
+        hidden_states = self.ln_post(hidden_states)
+
+        if pool_factor > 1:
+            hidden_states, post_grids = self._pool_video_features(
+                hidden_states, grids, pool_factor
             )
-            features.append(
-                self._pixel_shuffle_downsample(item, grid_height, grid_width).squeeze(0)
+        else:
+            post_grids = list(grids)
+
+        shuffle_cache: dict[tuple[int, int], np.ndarray] = {}
+        shuffle_orders: list[np.ndarray] = []
+        post_offset = 0
+        for grid_height, grid_width in post_grids:
+            order = shuffle_cache.get((grid_height, grid_width))
+            if order is None:
+                order = self._get_pixel_shuffle_order(grid_height, grid_width)
+                shuffle_cache[(grid_height, grid_width)] = order
+            shuffle_orders.append(post_offset + order)
+            post_offset += grid_height * grid_width
+
+        return self._pixel_shuffle_downsample(
+            hidden_states,
+            async_tensor_h2d(np.concatenate(shuffle_orders), device=device),
+        )
+
+    def forward(
+        self,
+        pixel_values: torch.Tensor,
+        grid_thw: torch.Tensor,
+        pool_factor: int = 1,
+    ) -> torch.Tensor:
+        device = self.conv1_linear.weight.device
+        dtype = self.conv1_linear.weight.dtype
+        has_sparse_layers = any(
+            layer_type != "full_attention" for layer_type in self.layer_types
+        )
+
+        # Each temporal group of an image or video is encoded independently;
+        # chunk long videos along temporal-group boundaries to bound peak VRAM
+        # and kernel launch sizes without changing attention math.
+        grids = [
+            (int(grid_height), int(grid_width))
+            for num_groups, grid_height, grid_width in grid_thw.tolist()
+            for _ in range(int(num_groups))
+        ]
+        outputs: list[torch.Tensor] = []
+        chunk_grids: list[tuple[int, int]] = []
+        chunk_patches = 0
+        patch_offset = 0
+        for grid in grids:
+            g_patches = grid[0] * grid[1]
+            if chunk_grids and chunk_patches + g_patches > _VISION_MAX_PATCHES_PER_CHUNK:
+                outputs.append(
+                    self._forward_chunk(
+                        pixel_values[patch_offset : patch_offset + chunk_patches],
+                        chunk_grids,
+                        pool_factor,
+                        has_sparse_layers,
+                        device,
+                        dtype,
+                    )
+                )
+                patch_offset += chunk_patches
+                chunk_grids = []
+                chunk_patches = 0
+            chunk_grids.append(grid)
+            chunk_patches += g_patches
+        if chunk_grids:
+            outputs.append(
+                self._forward_chunk(
+                    pixel_values[patch_offset : patch_offset + chunk_patches],
+                    chunk_grids,
+                    pool_factor,
+                    has_sparse_layers,
+                    device,
+                    dtype,
+                )
             )
-        return torch.cat(features)
+        return outputs[0] if len(outputs) == 1 else torch.cat(outputs, dim=0)
 
 
 class MuseGlimmerVisionAdapter(nn.Module):
@@ -848,6 +1451,118 @@ class MuseGlimmerMLP(nn.Module):
         x = self.act_fn(gate_up)
         x, _ = self.down_proj(x)
         return x
+
+
+@triton.jit
+def _fused_gemma_sandwich_norm_kernel(
+    x_ptr,
+    res_ptr,
+    post_w_ptr,
+    pre_w_ptr,
+    out_pre_ptr,
+    out_res_ptr,
+    stride_x,
+    stride_res,
+    stride_out_pre,
+    stride_out_res,
+    H: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+    post_eps,
+    pre_eps,
+):
+    """Fused Gemma-style sandwich norm:
+    post_norm = rmsnorm(x, 1 + post_w, post_eps)
+    out_res   = res + post_norm
+    out_pre   = rmsnorm(out_res, 1 + pre_w, pre_eps)
+    All reductions & +1 weight offsets stay in FP32 registers (1 kernel vs 3).
+    """
+    row = tl.program_id(0)
+    cols = tl.arange(0, BLOCK_H)
+    mask = cols < H
+
+    x = tl.load(x_ptr + row * stride_x + cols, mask=mask, other=0.0).to(tl.float32)
+    res = tl.load(res_ptr + row * stride_res + cols, mask=mask, other=0.0).to(
+        tl.float32
+    )
+    pw = tl.load(post_w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+    nw = tl.load(pre_w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+
+    # 1. Post-norm with baked +1 offset (GemmaRMSNorm semantics)
+    var1 = tl.sum(x * x, axis=0) / H
+    rstd1 = tl.rsqrt(var1 + post_eps)
+    post_norm = (x * rstd1) * (1.0 + pw)
+
+    # 2. Residual add (stored back in model dtype to match exact BF16 residual)
+    res_out_f32 = res + post_norm
+    res_out = res_out_f32.to(out_res_ptr.dtype.element_ty)
+    tl.store(out_res_ptr + row * stride_out_res + cols, res_out, mask=mask)
+
+    # 3. Pre-norm of the stored residual with baked +1 offset
+    res_q = res_out.to(tl.float32)
+    var2 = tl.sum(res_q * res_q, axis=0) / H
+    rstd2 = tl.rsqrt(var2 + pre_eps)
+    pre_norm = (res_q * rstd2) * (1.0 + nw)
+    tl.store(
+        out_pre_ptr + row * stride_out_pre + cols,
+        pre_norm.to(out_pre_ptr.dtype.element_ty),
+        mask=mask,
+    )
+
+
+def _fused_gemma_sandwich_norm_impl(
+    x: torch.Tensor,
+    residual: torch.Tensor,
+    post_weight: torch.Tensor,
+    pre_weight: torch.Tensor,
+    post_eps: float,
+    pre_eps: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    orig_shape = x.shape
+    H = orig_shape[-1]
+    x_2d = x.reshape(-1, H)
+    r_2d = residual.reshape(-1, H)
+    M = x_2d.shape[0]
+    out_pre = torch.empty_like(x_2d)
+    out_res = torch.empty_like(r_2d)
+    if M > 0:
+        block_h = triton.next_power_of_2(H)
+        num_warps = 8 if block_h >= 4096 else 4
+        _fused_gemma_sandwich_norm_kernel[(M,)](
+            x_2d,
+            r_2d,
+            post_weight,
+            pre_weight,
+            out_pre,
+            out_res,
+            x_2d.stride(0),
+            r_2d.stride(0),
+            out_pre.stride(0),
+            out_res.stride(0),
+            H=H,
+            BLOCK_H=block_h,
+            post_eps=post_eps,
+            pre_eps=pre_eps,
+            num_warps=num_warps,
+        )
+    return out_pre.view(orig_shape), out_res.view(orig_shape)
+
+
+def _fused_gemma_sandwich_norm_fake(
+    x: torch.Tensor,
+    residual: torch.Tensor,
+    post_weight: torch.Tensor,
+    pre_weight: torch.Tensor,
+    post_eps: float,
+    pre_eps: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    return torch.empty_like(x), torch.empty_like(residual)
+
+
+direct_register_custom_op(
+    op_name="muse_gemma_sandwich_norm",
+    op_func=_fused_gemma_sandwich_norm_impl,
+    fake_impl=_fused_gemma_sandwich_norm_fake,
+)
 
 
 class MuseGlimmerAttention(nn.Module):
@@ -913,6 +1628,12 @@ class MuseGlimmerAttention(nn.Module):
             quant_config=quant_config,
             prefix=f"{prefix}.output_gate_proj",
         )
+        self._can_fuse_qkv_gate = (
+            quant_config is None
+            and tp_size == 1
+            and os.getenv("VLLM_WIN_FUSE_MUSE_QKV_GATE", "1") != "0"
+        )
+        self._fused_qkv_gate_w: torch.Tensor | None = None
 
         self.rotary_emb = (
             get_rope(
@@ -941,13 +1662,40 @@ class MuseGlimmerAttention(nn.Module):
             prefix=f"{prefix}.attn",
         )
 
+    def _get_fused_qkv_gate_weight(self) -> torch.Tensor | None:
+        if not self._can_fuse_qkv_gate:
+            return None
+        w = self._fused_qkv_gate_w
+        if w is not None:
+            return w
+        if (
+            torch.cuda.is_current_stream_capturing()
+            or not hasattr(self.qkv_proj, "weight")
+            or not hasattr(self.output_gate_proj, "weight")
+            or not self.qkv_proj.weight.is_cuda
+        ):
+            return None
+        w = torch.cat(
+            (self.qkv_proj.weight, self.output_gate_proj.weight), dim=0
+        ).contiguous()
+        self._fused_qkv_gate_w = w
+        return w
+
     def forward(
         self,
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
     ) -> torch.Tensor:
-        qkv, _ = self.qkv_proj(hidden_states)
-        q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
+        fused_w = self._get_fused_qkv_gate_weight()
+        if fused_w is not None:
+            qkv_gate = F.linear(hidden_states, fused_w)
+            q, k, v, gate = qkv_gate.split(
+                [self.q_size, self.kv_size, self.kv_size, self.q_size], dim=-1
+            )
+        else:
+            qkv, _ = self.qkv_proj(hidden_states)
+            q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
+            gate = None
 
         # QK-norm over head_dim, fp32, applied BEFORE RoPE; then pre-scale q.
         q = q.reshape(-1, self.head_dim)
@@ -963,7 +1711,8 @@ class MuseGlimmerAttention(nn.Module):
         attn_output = self.attn(q, k, v)
 
         # Gate reads the layer input hidden states (not the attn output).
-        gate, _ = self.output_gate_proj(hidden_states)
+        if gate is None:
+            gate, _ = self.output_gate_proj(hidden_states)
         attn_output = torch.sigmoid(gate) * attn_output
 
         output, _ = self.o_proj(attn_output)
@@ -1004,6 +1753,12 @@ class MuseGlimmerDecoderLayer(nn.Module):
         self.post_feedforward_layernorm = GemmaRMSNorm(
             config.hidden_size, eps=config.post_norm_eps
         )
+        self._use_fused_sandwich = (
+            os.getenv("VLLM_WIN_FUSE_MUSE_SANDWICH_NORM", "1") != "0"
+            and config.hidden_size <= 16384
+        )
+        self._post_norm_eps = float(config.post_norm_eps)
+        self._pre_norm_eps = float(config.rms_norm_eps)
 
     def forward(
         self,
@@ -1015,11 +1770,20 @@ class MuseGlimmerDecoderLayer(nn.Module):
         residual = hidden_states
         hidden_states = self.input_layernorm(hidden_states)
         hidden_states = self.self_attn(positions=positions, hidden_states=hidden_states)
-        hidden_states = self.post_attention_layernorm(hidden_states)
-        hidden_states = residual + hidden_states
-
-        residual = hidden_states
-        hidden_states = self.pre_feedforward_layernorm(hidden_states)
+        if self._use_fused_sandwich and hidden_states.is_cuda:
+            hidden_states, residual = torch.ops.vllm.muse_gemma_sandwich_norm(
+                hidden_states,
+                residual,
+                self.post_attention_layernorm.weight,
+                self.pre_feedforward_layernorm.weight,
+                self._post_norm_eps,
+                self._pre_norm_eps,
+            )
+        else:
+            hidden_states = self.post_attention_layernorm(hidden_states)
+            hidden_states = residual + hidden_states
+            residual = hidden_states
+            hidden_states = self.pre_feedforward_layernorm(hidden_states)
         hidden_states = self.mlp(hidden_states)
         hidden_states = self.post_feedforward_layernorm(hidden_states)
         hidden_states = residual + hidden_states
@@ -1039,6 +1803,8 @@ class MuseGlimmerModel(nn.Module, EagleModelMixin):
         self.embed_tokens = VocabParallelEmbedding(
             config.vocab_size,
             config.hidden_size,
+            quant_config=quant_config,
+            prefix=maybe_prefix(prefix, "embed_tokens"),
         )
         # MuseGlimmer normalizes token embeddings with a weightless RMSNorm instead of
         # Gemma's sqrt(hidden_size) multiplier.
@@ -1150,6 +1916,11 @@ class MuseGlimmerForCausalLM(
     # rule so the latter's output is not re-captured by the former (regex rules
     # apply as a single forward pass).
     hf_to_vllm_mapper = WeightsMapper(
+        orig_to_new_regex={
+            re.compile(r"\.attn\.proj(?=\.|$)"): ".attn.o_proj",
+            re.compile(r"\.mlp\.fc1(?=\.|$)"): ".mlp.c_fc",
+            re.compile(r"\.mlp\.fc2(?=\.|$)"): ".mlp.c_proj",
+        },
         orig_to_new_substr={
             "model.vision_tower.patch_embedder.position_embedding_table.weight": (
                 "model.vision_tower.positional_embedding_vlm"
@@ -1157,10 +1928,8 @@ class MuseGlimmerForCausalLM(
             "model.vision_tower.layers.": "model.vision_tower.transformer.",
             ".norm1.": ".ln_1.",
             ".norm2.": ".ln_2.",
-            ".attn.proj.": ".attn.o_proj.",
-            ".mlp.fc1.": ".mlp.c_fc.",
-            ".mlp.fc2.": ".mlp.c_proj.",
             ".self_attn.gate_proj": ".self_attn.output_gate_proj",
+            ".weight_scale_inv": ".weight_scale",
         },
         orig_to_new_prefix={
             "model.rotary_emb.": None,
@@ -1223,6 +1992,7 @@ class MuseGlimmerForCausalLM(
             with self._mark_tower_model(vllm_config, {"image", "video"}):
                 self.vision_encoder = MuseGlimmerVisionEncoder(
                     config,
+                    quant_config=quant_config,
                     prefix=maybe_prefix(prefix, "vision_encoder"),
                 )
                 self.vision_adapter = MuseGlimmerVisionAdapter(config)
@@ -1279,6 +2049,7 @@ class MuseGlimmerForCausalLM(
         self,
         **kwargs: object,
     ) -> MuseGlimmerVideoPixelInputs | None:
+        kwargs.pop("video_group_timestamps", None)
         pixel_values_videos = kwargs.pop("pixel_values_videos", None)
         if pixel_values_videos is None:
             return None
@@ -1292,6 +2063,7 @@ class MuseGlimmerForCausalLM(
         self,
         pixel_values: torch.Tensor,
         grid_thw: torch.Tensor,
+        pool_factor: int = 1,
     ) -> tuple[torch.Tensor, ...]:
         if (
             self.vision_encoder is None
@@ -1300,11 +2072,11 @@ class MuseGlimmerForCausalLM(
             or self.perception_emb_norm is None
         ):
             raise ValueError("This MuseGlimmer checkpoint has no vision tower")
-        features = self.vision_encoder(pixel_values, grid_thw)
+        features = self.vision_encoder(pixel_values, grid_thw, pool_factor=pool_factor)
         features = self.vision_adapter(features)
         features = self.vision_projection(features)
         features = self.perception_emb_norm(features)
-        merge_length = self.vision_encoder.merge_size**2
+        merge_length = (self.vision_encoder.merge_size * pool_factor) ** 2
         return features.split((grid_thw.prod(-1) // merge_length).tolist())
 
     def embed_multimodal(self, **kwargs: object) -> MultiModalEmbeddings:
@@ -1320,10 +2092,16 @@ class MuseGlimmerForCausalLM(
                     )
                 )
             elif key == "pixel_values_videos" and video_input is not None:
+                pool_factor = (
+                    self.vision_encoder.video_pool_factor
+                    if self.vision_encoder is not None
+                    else 1
+                )
                 embeddings.extend(
                     self._encode_pixel_values(
                         video_input["pixel_values_videos"],
                         video_input["video_grid_thw"],
+                        pool_factor=pool_factor,
                     )
                 )
         return embeddings
@@ -1342,10 +2120,15 @@ class MuseGlimmerForCausalLM(
         logits = self.logits_processor(self.lm_head, hidden_states)
         if logits is None:
             return None
-        logits = logits * self.output_multiplier
         if self.final_logit_softcapping is not None:
-            cap = self.final_logit_softcapping
-            logits = cap * torch.tanh(logits / cap)
+            cap = float(self.final_logit_softcapping)
+            logits = fused_scale_softcap_inplace(
+                logits,
+                pre_scale=float(self.output_multiplier) / cap,
+                post_scale=cap,
+            )
+        elif self.output_multiplier != 1.0:
+            logits.mul_(self.output_multiplier)
         return logits
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:

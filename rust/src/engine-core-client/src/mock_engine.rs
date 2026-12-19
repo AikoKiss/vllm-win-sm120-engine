@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+use std::path::Path;
 use std::time::Duration;
 
 use tokio::time::{sleep, timeout};
@@ -146,7 +147,10 @@ fn peer_identity(engine_id: impl Into<EngineId>) -> Result<PeerIdentity> {
 async fn wait_for_endpoint(endpoint: &str, connect_timeout: Duration) -> Result<()> {
     if let Some(socket_path) = endpoint.strip_prefix("ipc://") {
         timeout(connect_timeout, async {
-            while tokio::net::UnixStream::connect(socket_path).await.is_err() {
+            // Tokio's UnixStream is unavailable on Windows. ZeroMQ creates
+            // the IPC endpoint path before accepting connections, so waiting
+            // for the path preserves the same startup guard portably.
+            while !Path::new(socket_path).exists() {
                 sleep(Duration::from_millis(20)).await;
             }
         })

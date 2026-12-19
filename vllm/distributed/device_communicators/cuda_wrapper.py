@@ -6,6 +6,9 @@ convenient for use when we just need to call a few functions.
 """
 
 import ctypes
+import glob
+import os
+import sys
 from dataclasses import dataclass
 from typing import Any
 
@@ -18,6 +21,16 @@ from vllm.platforms import current_platform
 from vllm.utils.system_utils import find_loaded_library
 
 logger = init_logger(__name__)
+
+
+def _find_windows_cudart() -> str | None:
+    """Return the CUDA runtime DLL that torch ships and has already loaded.
+
+    Windows has no /proc/self/maps for find_loaded_library().
+    """
+    torch_lib = os.path.join(os.path.dirname(torch.__file__), "lib")
+    matches = sorted(glob.glob(os.path.join(torch_lib, "cudart64_*.dll")))
+    return matches[0] if matches else None
 
 # === export types and functions from cudart to Python ===
 # for the original cudart definition, please check
@@ -119,6 +132,8 @@ class CudaRTLibrary:
     path_to_dict_mapping: dict[str, dict[str, Any]] = {}
 
     def __init__(self, so_file: str | None = None):
+        if so_file is None and sys.platform == "win32":
+            so_file = envs.VLLM_CUDART_SO_PATH or _find_windows_cudart()
         if so_file is None:
             so_file = (
                 find_loaded_library(

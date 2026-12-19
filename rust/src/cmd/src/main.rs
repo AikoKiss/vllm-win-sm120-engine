@@ -15,6 +15,7 @@ use vllm_managed_engine::ManagedEngineHandle;
 
 use crate::cli::{BenchCommand, Cli, Command, frontend_ipc_handshake_address};
 
+#[cfg(not(windows))]
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
@@ -60,26 +61,37 @@ fn shutdown_signal() -> CancellationToken {
     let shutdown = token.clone();
 
     tokio::spawn(async move {
-        let ctrl_c = async {
-            tokio::signal::ctrl_c().await.expect("failed to install Ctrl-C signal handler");
-        };
-
-        let sigterm = async {
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-                .expect("failed to install SIGTERM signal handler")
-                .recv()
-                .await;
-        };
-
-        tokio::select! {
-            _ = ctrl_c => info!("received shutdown signal (Ctrl-C), shutting down..."),
-            _ = sigterm => info!("received shutdown signal (SIGTERM), shutting down..."),
-        }
-
+        let signal = wait_for_shutdown_signal().await;
+        info!(%signal, "received shutdown signal, shutting down...");
         shutdown.cancel();
     });
 
     token
+}
+
+#[cfg(unix)]
+async fn wait_for_shutdown_signal() -> &'static str {
+    let ctrl_c = async {
+        tokio::signal::ctrl_c().await.expect("failed to install Ctrl-C signal handler");
+    };
+
+    let sigterm = async {
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            .expect("failed to install SIGTERM signal handler")
+            .recv()
+            .await;
+    };
+
+    tokio::select! {
+        _ = ctrl_c => "Ctrl-C",
+        _ = sigterm => "SIGTERM",
+    }
+}
+
+#[cfg(windows)]
+async fn wait_for_shutdown_signal() -> &'static str {
+    tokio::signal::ctrl_c().await.expect("failed to install Ctrl-C signal handler");
+    "Ctrl-C"
 }
 
 fn main() -> ExitCode {

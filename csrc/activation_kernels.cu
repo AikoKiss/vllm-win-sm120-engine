@@ -183,7 +183,7 @@ __device__ __forceinline__ T gelu_kernel(const T& x, const float /*alpha*/) {
   // Refer to:
   // https://github.com/pytorch/pytorch/blob/8ac9b20d4b090c213799e81acf48a55ea8d437d6/aten/src/ATen/native/cuda/ActivationGeluKernel.cu#L36-L38
   const float f = (float)x;
-  constexpr float ALPHA = M_SQRT1_2;
+  constexpr float ALPHA = 0.70710678118654752440f;
   return (T)(f * 0.5f * (1.0f + ::erf(f * ALPHA)));
 }
 
@@ -193,7 +193,7 @@ __device__ __forceinline__ packed_t packed_gelu_kernel(const packed_t& val,
   // Equivalent to PyTorch GELU with 'none' approximation.
   // Refer to:
   // https://github.com/pytorch/pytorch/blob/8ac9b20d4b090c213799e81acf48a55ea8d437d6/aten/src/ATen/native/cuda/ActivationGeluKernel.cu#L36-L38
-  constexpr float ALPHA = M_SQRT1_2;
+  constexpr float ALPHA = 0.70710678118654752440f;
   float2 fval = cast_to_float2(val);
   fval.x = fval.x * 0.5f * (1.0f + ::erf(fval.x * ALPHA));
   fval.y = fval.y * 0.5f * (1.0f + ::erf(fval.y * ALPHA));
@@ -207,7 +207,7 @@ __device__ __forceinline__ T gelu_tanh_kernel(const T& x,
   // Refer to:
   // https://github.com/pytorch/pytorch/blob/8ac9b20d4b090c213799e81acf48a55ea8d437d6/aten/src/ATen/native/cuda/ActivationGeluKernel.cu#L25-L30
   const float f = (float)x;
-  constexpr float BETA = M_SQRT2 * M_2_SQRTPI * 0.5f;
+  constexpr float BETA = 0.79788456080286535588f;
   constexpr float KAPPA = 0.044715;
   float x_cube = f * f * f;
   float inner = BETA * (f + KAPPA * x_cube);
@@ -221,7 +221,7 @@ packed_gelu_tanh_kernel(const packed_t& val, const float /*alpha*/) {
   // Refer to:
   // https://github.com/pytorch/pytorch/blob/8ac9b20d4b090c213799e81acf48a55ea8d437d6/aten/src/ATen/native/cuda/ActivationGeluKernel.cu#L25-L30
   float2 fval = cast_to_float2(val);
-  constexpr float BETA = M_SQRT2 * M_2_SQRTPI * 0.5f;
+  constexpr float BETA = 0.79788456080286535588f;
   constexpr float KAPPA = 0.044715;
 
   float x_cube = fval.x * fval.x * fval.x;
@@ -1227,47 +1227,53 @@ void situ_and_mul_quant(torch::stable::Tensor& out,    // [..., d]  (fp8)
                     "situ_and_mul_quant: scale shape must be "
                     "[num_tokens, d/group_size]");
     dim3 grid(GRID_DIM);
+    // Keep preprocessor directives outside dispatch macro arguments for MSVC.
+    auto launch_kernel = [&](auto scalar_type, auto fp8_type) {
+      using scalar_t = decltype(scalar_type);
+      using fp8_t = decltype(fp8_type);
+#ifndef USE_ROCM
+      // The pipelined kernel's float2-per-lane geometry assumes a
+      // 32-lane warp (GROUP_SIZE == 4 * WARP_SIZE); on HIP (64-lane)
+      // fall back to the WARP_SIZE-generic scalar kernel.
+      constexpr int THREADS = 256;
+      constexpr int SITU_D = 3072;  // Kimi-K3 fused w2 input dim
+      if constexpr (sizeof(scalar_t) == 2) {
+        if (d == SITU_D && (float)beta == vllm::SITU_BETA &&
+            (float)linear_beta == vllm::SITU_LINEAR_BETA) {
+          constexpr int D = SITU_D;
+          constexpr int GROUP_STAGES = 4;
+          constexpr int NUM_WARPS = THREADS / 32;
+          constexpr int STAGE_ELTS = 2 * 128;
+          dim3 block(THREADS);
+          size_t smem_bytes = (size_t)NUM_WARPS * GROUP_STAGES *
+                              STAGE_ELTS * sizeof(scalar_t);
+          vllm::situ_and_mul_quant_group_pipelined_kernel<
+              scalar_t, fp8_t, THREADS, GROUP_STAGES, 128, GRID_DIM,
+              D><<<grid, block, smem_bytes, stream>>>(
+              out.mutable_data_ptr<fp8_t>(),
+              scale.mutable_data_ptr<float>(),
+              input.const_data_ptr<scalar_t>(), num_tokens,
+              num_valid_tokens_ptr, topk);
+          return;
+        }
+      }
+#endif
+      const int num_warps = std::min(num_groups, 1024 / WARP_SIZE);
+      dim3 block(num_warps * WARP_SIZE);
+      vllm::situ_and_mul_quant_group_scalar_kernel<scalar_t, fp8_t,
+                                                   128>
+          <<<grid, block, 0, stream>>>(
+              out.mutable_data_ptr<fp8_t>(),
+              scale.mutable_data_ptr<float>(),
+              input.const_data_ptr<scalar_t>(), d, num_groups,
+              (float)beta, (float)linear_beta, num_tokens,
+              num_valid_tokens_ptr, topk);
+    };
     VLLM_STABLE_DISPATCH_FLOATING_TYPES(
         input.scalar_type(), "situ_and_mul_quant_group_kernel", [&] {
           VLLM_STABLE_DISPATCH_FP8_TYPES(
               out.scalar_type(), "situ_and_mul_quant_group_kernel_fp8", [&] {
-#ifndef USE_ROCM
-                // The pipelined kernel's float2-per-lane geometry assumes a
-                // 32-lane warp (GROUP_SIZE == 4 * WARP_SIZE); on HIP (64-lane)
-                // fall back to the WARP_SIZE-generic scalar kernel.
-                constexpr int THREADS = 256;
-                constexpr int SITU_D = 3072;  // Kimi-K3 fused w2 input dim
-                if constexpr (sizeof(scalar_t) == 2) {
-                  if (d == SITU_D && (float)beta == vllm::SITU_BETA &&
-                      (float)linear_beta == vllm::SITU_LINEAR_BETA) {
-                    constexpr int D = SITU_D;
-                    constexpr int GROUP_STAGES = 4;
-                    constexpr int NUM_WARPS = THREADS / 32;
-                    constexpr int STAGE_ELTS = 2 * 128;
-                    dim3 block(THREADS);
-                    size_t smem_bytes = (size_t)NUM_WARPS * GROUP_STAGES *
-                                        STAGE_ELTS * sizeof(scalar_t);
-                    vllm::situ_and_mul_quant_group_pipelined_kernel<
-                        scalar_t, fp8_t, THREADS, GROUP_STAGES, 128, GRID_DIM,
-                        D><<<grid, block, smem_bytes, stream>>>(
-                        out.mutable_data_ptr<fp8_t>(),
-                        scale.mutable_data_ptr<float>(),
-                        input.const_data_ptr<scalar_t>(), num_tokens,
-                        num_valid_tokens_ptr, topk);
-                    return;
-                  }
-                }
-#endif
-                const int num_warps = std::min(num_groups, 1024 / WARP_SIZE);
-                dim3 block(num_warps * WARP_SIZE);
-                vllm::situ_and_mul_quant_group_scalar_kernel<scalar_t, fp8_t,
-                                                             128>
-                    <<<grid, block, 0, stream>>>(
-                        out.mutable_data_ptr<fp8_t>(),
-                        scale.mutable_data_ptr<float>(),
-                        input.const_data_ptr<scalar_t>(), d, num_groups,
-                        (float)beta, (float)linear_beta, num_tokens,
-                        num_valid_tokens_ptr, topk);
+                launch_kernel(scalar_t{}, fp8_t{});
               });
         });
   }

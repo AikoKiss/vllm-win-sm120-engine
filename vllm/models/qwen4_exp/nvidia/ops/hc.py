@@ -184,13 +184,22 @@ def hc_gate_mix(x: torch.Tensor, gate: torch.Tensor, hc_count: int) -> torch.Ten
     return out
 
 
-# On B300 the fused kernel beats the GEMM + hc_gate_mix chain from M ~ 32.
-# Decode-sized batches keep the unfused path until they are benchmarked
-# end to end with the fused kernel.
-MIN_FUSED_UP_M = 512
+# On B300 the SM100 tcgen05 fused kernel beats the GEMM + hc_gate_mix chain from M ~ 512.
+# On SM120 our Basalt-style PDL fused kernel beats unfused from M = 1!
+MIN_FUSED_UP_M = 1 if current_platform.is_device_capability_family(120) else 512
 
 
 def hc_up_gate_mix_supported(w_up: torch.Tensor, hc_count: int) -> bool:
+    if (
+        hasattr(torch.ops._C, "qwen4_exp_hc_up_gate_mix_sm120")
+        and current_platform.is_device_capability_family(120)
+        and hc_count == 4
+        and w_up.dtype == torch.bfloat16
+        and w_up.ndim == 2
+        and w_up.shape[0] % 4 == 0
+        and w_up.shape[1] % 8 == 0
+    ):
+        return True
     return (
         hasattr(torch.ops._C, "qwen4_exp_hc_up_gate_mix")
         and current_platform.is_device_capability_family(100)
@@ -203,14 +212,20 @@ def hc_up_gate_mix_supported(w_up: torch.Tensor, hc_count: int) -> bool:
 def hc_up_gate_mix(
     lowrank: torch.Tensor, xn: torch.Tensor, w_up: torch.Tensor
 ) -> torch.Tensor:
-    """``hc_gate_mix(xn, F.linear(lowrank, w_up), 4)`` in one SM100 kernel.
+    """``hc_gate_mix(xn, F.linear(lowrank, w_up), 4)`` in one fused kernel.
 
-    The gate stays on chip in fp32 (the chain rounds it to bf16) and the
-    sigmoid uses ``tanh.approx``; results are within one bf16 ULP of an fp32
-    reference.
-    Only hc_count 4, hidden size 2560 and rank 320 are supported.
+    Uses SM120 PDL fused kernel on Blackwell SM120 (any H, R%8==0, M>=1) or
+    SM100 tcgen05 kernel on Blackwell SM100.
     """
     out = xn.new_empty(xn.shape[0], xn.shape[1] // 4)
+    if (
+        current_platform.is_device_capability_family(120)
+        and hasattr(torch.ops._C, "qwen4_exp_hc_up_gate_mix_sm120")
+    ):
+        torch.ops._C.qwen4_exp_hc_up_gate_mix_sm120(
+            out, lowrank.contiguous(), xn.contiguous(), w_up.contiguous()
+        )
+        return out
     torch.ops._C.qwen4_exp_hc_up_gate_mix(out, lowrank, xn, w_up)
     return out
 

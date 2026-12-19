@@ -4,6 +4,7 @@
 
 import mmap
 import os
+import sys
 from collections.abc import Iterable
 
 import torch
@@ -49,7 +50,11 @@ __all__ = [
 
 
 def _maps_entry(ptr: int) -> tuple[str, int]:
-    """Return the path and file offset of `ptr` from `/proc/self/maps`."""
+    """Return the path and file offset of `ptr` (`/proc/self/maps` on Linux, VirtualQuery on Windows)."""
+    if sys.platform == "win32":
+        from .ple_direct_storage import get_windows_mapped_file
+
+        return get_windows_mapped_file(ptr)
     with open("/proc/self/maps") as maps:
         for line in maps:
             fields = line.split(maxsplit=5)
@@ -123,6 +128,14 @@ class Qwen4ExpPLEDiskOffloadEmbedding(Qwen4ExpPLEEmbedding):
         self._bound = False
         self._fds: dict[str, int] = {}
         self._sources: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
+        self._win_direct: object | None = None
+        self._win_async_prefetch: bool = (
+            sys.platform == "win32"
+            and os.environ.get("VLLM_PLE_ASYNC_PREFETCH", "0").strip().lower()
+            in ("1", "true", "yes", "on")
+        )
+        self._win_pending_async: tuple[int, int, torch.Tensor, torch.Tensor | None] | None = None
+        self._win_async_scratch: torch.Tensor | None = None
 
     def allocate_embedding_weight(
         self,
@@ -159,6 +172,46 @@ class Qwen4ExpPLEDiskOffloadEmbedding(Qwen4ExpPLEEmbedding):
         if self._bound or self._dummy:
             self._bound = True
             return
+        if sys.platform == "win32":
+            from .ple_direct_storage import DirectStoragePLEBackend
+
+            cuda_idx = (
+                self.weight.device.index
+                if self.weight.is_cuda and self.weight.device.index is not None
+                else torch.cuda.current_device()
+            )
+            direct = DirectStoragePLEBackend(cuda_device=cuda_idx)
+            slab_dir = (
+                os.environ.get("VLLM_PLE_DIRECT_SLAB_DIRS", "").strip()
+                or os.environ.get("VLLM_PLE_DIRECT_SLAB_DIR", "").strip()
+            )
+            if slab_dir and direct.attach_slab(slab_dir, self.org_vocab_size):
+                self._win_direct = direct
+                self._shards.clear()
+                self._bound = True
+                return
+            for name, shards in self._shards.items():
+                rows = sum(shard.shape[0] for shard in shards.values())
+                if rows != self.org_vocab_size:
+                    raise ValueError(
+                        f"PLE {name} shards cover {rows} of {self.org_vocab_size} rows"
+                    )
+                fds, bases = torch.zeros(2, len(shards)).long()
+                for index, shard in shards.items():
+                    path, offset = _maps_entry(shard.data_ptr())
+                    if not path or not os.path.isfile(path):
+                        raise ValueError(
+                            f"PLE embedding shard {index} {name} is not a "
+                            f"file-backed view ({path or 'anonymous'})"
+                        )
+                    fid = direct.open_file(path)
+                    self._fds[path] = fid
+                    fds[index], bases[index] = fid, offset
+                self._sources[name] = (fds, bases)
+            self._win_direct = direct
+            self._shards.clear()
+            self._bound = True
+            return
         for name, shards in self._shards.items():
             rows = sum(shard.shape[0] for shard in shards.values())
             if rows != self.org_vocab_size:
@@ -184,9 +237,169 @@ class Qwen4ExpPLEDiskOffloadEmbedding(Qwen4ExpPLEEmbedding):
     def copy_ids_to_host(self, ids: torch.Tensor) -> None:
         self._host_ids[: ids.shape[0]].copy_(ids, non_blocking=True)
 
+    def _scatter_gpu_slab_to_planes(
+        self,
+        num_tokens: int,
+        inverse: torch.Tensor,
+        gpu_slab: torch.Tensor,
+        w_bytes: int,
+        s_off: int,
+        s_bytes: int,
+    ) -> None:
+        """GPU-direct gather from zero-copy NVMe staging tensor straight into fixed
+        CUDA-graph-safe plane buffers (zero CPU memcpy, zero CPU index_select, zero H2D).
+        """
+        w_staging = self._planes["weight"][0]
+        inv_gpu = inverse.to(device=w_staging.device, non_blocking=True)
+        w_out = w_staging[:num_tokens].flatten(0, 1).view(torch.uint8)
+        torch.index_select(gpu_slab[:, :w_bytes], 0, inv_gpu, out=w_out)
+        s_plane = self._planes.get("weight_scale")
+        if s_plane is not None and s_bytes > 0:
+            s_out = s_plane[0][:num_tokens].flatten(0, 1).view(torch.uint8)
+            torch.index_select(
+                gpu_slab[:, s_off : s_off + s_bytes], 0, inv_gpu, out=s_out
+            )
+
+    def _finish_win_async_stage(self) -> None:
+        """Complete any in-flight background multi-SSD slab read before Layer 2 consumes it."""
+        pending = self._win_pending_async
+        if pending is None:
+            return
+        self._win_pending_async = None
+        assert self._win_direct is not None
+        self._win_direct.wait_async_slab_read()
+        if len(pending) == 6 and pending[0] == "zerocopy":
+            _, num_tokens, inverse, gpu_slab, w_bytes, s_spec = pending
+            s_off, s_bytes = s_spec
+            self._scatter_gpu_slab_to_planes(
+                num_tokens, inverse, gpu_slab, w_bytes, s_off, s_bytes
+            )
+            return
+        num_tokens, num_unique, inverse, scratch = pending
+        if scratch is not None:
+            w_plane = self._planes["weight"]
+            s_plane = self._planes.get("weight_scale")
+            _, w_bytes, s_off, s_bytes, _ = self._win_direct._slab_record_spec()
+            w_plane[2][:num_unique].copy_(scratch[:num_unique, :w_bytes])
+            if s_plane is not None and s_bytes > 0:
+                s_plane[2][:num_unique].copy_(
+                    scratch[:num_unique, s_off : s_off + s_bytes]
+                )
+        for _, (_, host, rows) in self._planes.items():
+            out = host[:num_tokens].flatten(0, 1).view(torch.uint8)
+            torch.index_select(rows[:num_unique], 0, inverse, out=out)
+        for staging, host, _ in self._planes.values():
+            staging[:num_tokens].copy_(host[:num_tokens], non_blocking=True)
+
     def stage_rows(self, num_tokens: int) -> None:
         """Read the rows of `_host_ids[:num_tokens]` and copy them to staging."""
+        if self._win_pending_async is not None:
+            self._finish_win_async_stage()
         ids = self._host_ids[:num_tokens].flatten()
+        if self._win_direct is not None and getattr(self._win_direct, "has_slab", False):
+            w_plane = self._planes["weight"]
+            s_plane = self._planes.get("weight_scale")
+            n_ids = int(ids.numel())
+            # Low-latency decode fast path: for small batches (<=256 rows, e.g.
+            # 1-16 tokens with 16 n-gram heads) on single-plane BF16/FP8 slabs,
+            # skip CPU unique/sort, GPU inverse alloc, and PCIe index_select —
+            # read straight via hot-cache + single-syscall IoRing + one H2D DMA.
+            if (
+                s_plane is None
+                and not self._win_async_prefetch
+                and w_plane[0].is_cuda
+                and 0 < n_ids <= 256
+            ):
+                cur_stream = torch.cuda.current_stream(w_plane[0].device).cuda_stream
+                w_out = w_plane[0][:num_tokens].flatten(0, 1).view(torch.uint8)
+                self._win_direct.read_slab_rows_direct_to_gpu(
+                    ids.numpy(), w_out, cuda_stream=cur_stream
+                )
+                return
+            ids, inverse = ids.unique(return_inverse=True)
+            if ids.numel() and not 0 <= ids[0] <= ids[-1] < self.org_vocab_size:
+                raise IndexError(f"PLE id out of range for {self.org_vocab_size} rows")
+            num_unique = int(ids.numel())
+            use_gpu_direct = (
+                getattr(self._win_direct, "has_gpu_direct", False)
+                and w_plane[0].is_cuda
+            )
+            use_async = (
+                self._win_async_prefetch
+                and num_unique > 0
+                and not (torch.cuda.is_available() and torch.cuda.is_current_stream_capturing())
+            )
+            cur_stream = (
+                torch.cuda.current_stream(w_plane[0].device).cuda_stream
+                if w_plane[0].is_cuda
+                else 0
+            )
+            if use_gpu_direct:
+                if use_async:
+                    stride = int(self._win_direct._slab_meta["slot_stride_bytes"])
+                    if num_unique * stride <= self._win_direct.staging_bytes:
+                        gpu_slab, w_bytes, s_off, s_bytes = (
+                            self._win_direct.start_async_slab_read_zerocopy(
+                                ids.numpy(), cuda_stream=cur_stream
+                            )
+                        )
+                        self._win_pending_async = (
+                            "zerocopy",
+                            num_tokens,
+                            inverse,
+                            gpu_slab,
+                            w_bytes,
+                            (s_off, s_bytes),
+                        )
+                        return
+                gpu_slab, w_bytes, s_off, s_bytes = (
+                    self._win_direct.read_slab_rows_zerocopy(
+                        ids.numpy(), cuda_stream=cur_stream
+                    )
+                )
+                self._scatter_gpu_slab_to_planes(
+                    num_tokens, inverse, gpu_slab, w_bytes, s_off, s_bytes
+                )
+                return
+            if use_async:
+                _, w_bytes, s_off, s_bytes, rec_bytes = (
+                    self._win_direct._slab_record_spec()
+                )
+                if s_bytes == 0 or s_plane is None:
+                    self._win_direct.start_async_slab_read(
+                        ids.numpy(),
+                        dst_host_u8=w_plane[2][:num_unique],
+                    )
+                    self._win_pending_async = (num_tokens, num_unique, inverse, None)
+                else:
+                    if (
+                        self._win_async_scratch is None
+                        or self._win_async_scratch.shape[0] < num_unique
+                        or self._win_async_scratch.shape[1] != rec_bytes
+                    ):
+                        self._win_async_scratch = torch.empty(
+                            (max(num_unique, 64), rec_bytes),
+                            dtype=torch.uint8,
+                            pin_memory=True,
+                        )
+                    scratch = self._win_async_scratch[:num_unique]
+                    self._win_direct.start_async_slab_read(
+                        ids.numpy(),
+                        dst_host_u8=scratch,
+                    )
+                    self._win_pending_async = (num_tokens, num_unique, inverse, scratch)
+                return
+            self._win_direct.read_slab_rows_to_planes(
+                ids.numpy(),
+                w_plane[2][:num_unique],
+                s_plane[2][:num_unique] if s_plane is not None else None,
+            )
+            for name, (_, host, rows) in self._planes.items():
+                out = host[:num_tokens].flatten(0, 1).view(torch.uint8)
+                torch.index_select(rows[:num_unique], 0, inverse, out=out)
+            for staging, host, _ in self._planes.values():
+                staging[:num_tokens].copy_(host[:num_tokens], non_blocking=True)
+            return
         if not self._fds:
             for _, host, _ in self._planes.values():
                 host[:num_tokens].view(torch.uint8).zero_()
@@ -196,6 +409,36 @@ class Qwen4ExpPLEDiskOffloadEmbedding(Qwen4ExpPLEEmbedding):
                 raise IndexError(f"PLE id out of range for {self.org_vocab_size} rows")
             shard = ids // self._shard_size
             local = ids - shard * self._shard_size
+            # Direct-to-GPU zero-copy path even for unconverted raw safetensors shards!
+            if (
+                self._win_direct is not None
+                and getattr(self._win_direct, "has_gpu_direct", False)
+                and self._planes["weight"][0].is_cuda
+            ):
+                dev = self._planes["weight"][0].device
+                cur_stream = torch.cuda.current_stream(dev).cuda_stream
+                inv_gpu = inverse.to(device=dev, non_blocking=True)
+                plane_items = list(self._planes.items())
+                all_fit = all(
+                    int(ids.numel()) * rows.shape[1] <= self._win_direct.staging_bytes
+                    for _, (_, _, rows) in plane_items
+                )
+                if all_fit:
+                    for p_idx, (name, (staging, _, rows)) in enumerate(plane_items):
+                        fds, bases = self._sources[name]
+                        row_bytes = rows.shape[1]
+                        start = bases[shard] + local * row_bytes
+                        gpu_rows = self._win_direct.read_shard_rows_zerocopy(
+                            fds[shard].numpy(),
+                            start.numpy(),
+                            row_bytes,
+                            cuda_stream=cur_stream,
+                        )
+                        out = staging[:num_tokens].flatten(0, 1).view(torch.uint8)
+                        torch.index_select(gpu_rows, 0, inv_gpu, out=out)
+                        if p_idx + 1 < len(plane_items):
+                            torch.cuda.current_stream(dev).synchronize()
+                    return
             for name, (_, host, rows) in self._planes.items():
                 out = host[:num_tokens].flatten(0, 1).view(torch.uint8)
                 self._read_rows(name, shard, local, rows[: ids.numel()])
@@ -212,6 +455,13 @@ class Qwen4ExpPLEDiskOffloadEmbedding(Qwen4ExpPLEEmbedding):
     ) -> None:
         """Read one plane's rows for sorted distinct ids into `rows`."""
         fds, bases = self._sources[name]
+        if self._win_direct is not None:
+            row_bytes = rows.shape[1]
+            start = bases[shard] + local * row_bytes
+            self._win_direct.read_shard_rows(
+                fds[shard].numpy(), start.numpy(), row_bytes, rows
+            )
+            return
         page, row_bytes = mmap.PAGESIZE, rows.shape[1]
         start = bases[shard] + local * row_bytes
         first, last = start // page, (start + row_bytes - 1) // page
@@ -235,6 +485,8 @@ class Qwen4ExpPLEDiskOffloadEmbedding(Qwen4ExpPLEEmbedding):
 
     def staged_rows(self, num_tokens: int) -> torch.Tensor:
         """Return this step's staged rows, decoded if they are NVFP4."""
+        if self._win_pending_async is not None:
+            self._finish_win_async_stage()
         weight, *scale = (
             staging[:num_tokens] for staging, _, _ in self._planes.values()
         )

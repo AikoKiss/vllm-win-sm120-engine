@@ -317,17 +317,19 @@ def test_store_then_load_roundtrip(fs_tier):
     ]
 
 
-def test_invalid_path_raises_at_construction():
+def test_invalid_path_raises_at_construction(tmp_path):
     """Construction must fail immediately when the config file cannot be written."""
     tensor = _page_aligned_zero_tensor(32, _BLOCK_ELEMENTS)
     mock_view = memoryview(tensor.numpy())
+    not_a_directory = tmp_path / "not_a_directory"
+    not_a_directory.write_bytes(b"file")
 
     with pytest.raises(OSError):
         FileSystemTierManager(
             offloading_spec=_MOCK_OFFLOADING_SPEC,
             primary_kv_view=mock_view,
             tier_type="fs",
-            root_dir="/dev/null/invalid_path",
+            root_dir=str(not_a_directory / "invalid_path"),
         )
 
 

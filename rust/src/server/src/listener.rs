@@ -8,17 +8,26 @@
 //! `axum::serve(...)` through a single type.
 
 use std::io::Result;
-use std::net::{SocketAddr, TcpListener as StdTcpListener};
+#[cfg(windows)]
+use std::io::{Error, ErrorKind};
+use std::net::SocketAddr;
+#[cfg(unix)]
+use std::net::TcpListener as StdTcpListener;
+#[cfg(unix)]
 use std::os::fd::{FromRawFd, IntoRawFd, OwnedFd};
+#[cfg(unix)]
 use std::os::unix::net::UnixListener as StdUnixListener;
 use std::pin::Pin;
 use std::task::{Context, Poll, ready};
 
 use auto_enums::enum_derive;
 use openssl::ssl::SslContext;
+#[cfg(unix)]
 use socket2::Socket;
 use tls_listener::{AsyncAccept, AsyncListener};
-use tokio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
+use tokio::net::{TcpListener, TcpStream};
+#[cfg(unix)]
+use tokio::net::{UnixListener, UnixStream};
 use tonic::transport::server::{Connected, TcpConnectInfo};
 use tracing::trace;
 
@@ -29,15 +38,25 @@ use crate::{HttpListenerMode, tls};
 #[derive(Debug)]
 pub enum Listener {
     Tcp(TcpListener),
+    #[cfg(unix)]
     Unix(UnixListener),
 }
 
 /// Runtime listener I/O type which is either a TCP stream or a Unix-domain stream.
 #[derive(Debug)]
+#[cfg(unix)]
 #[enum_derive(tokio1::AsyncRead, tokio1::AsyncWrite)]
 pub enum ListenerIo {
     Tcp(TcpStream),
     Unix(UnixStream),
+}
+
+/// Runtime listener I/O type for Windows, where only TCP streams are supported.
+#[derive(Debug)]
+#[cfg(windows)]
+#[enum_derive(tokio1::AsyncRead, tokio1::AsyncWrite)]
+pub enum ListenerIo {
+    Tcp(TcpStream),
 }
 
 /// Runtime listener address type which is either a TCP address or a Unix-domain address.
@@ -45,6 +64,7 @@ pub enum ListenerIo {
 #[allow(dead_code)]
 pub enum ListenerAddr {
     Tcp(SocketAddr),
+    #[cfg(unix)]
     Unix(tokio::net::unix::SocketAddr),
 }
 
@@ -58,7 +78,7 @@ impl Listener {
             HttpListenerMode::BindTcp { host, port } => {
                 Ok(Self::Tcp(TcpListener::bind((host.as_str(), *port)).await?))
             }
-            HttpListenerMode::BindUnix { path } => Ok(Self::Unix(UnixListener::bind(path)?)),
+            HttpListenerMode::BindUnix { path } => Self::bind_unix(path),
             HttpListenerMode::InheritedFd { fd } => Self::from_inherited_fd(*fd),
         }
     }
@@ -68,6 +88,7 @@ impl Listener {
     pub fn local_addr_display(&self) -> Result<String> {
         match self {
             Self::Tcp(listener) => Ok(listener.local_addr()?.to_string()),
+            #[cfg(unix)]
             Self::Unix(listener) => Ok(match listener.local_addr()?.as_pathname() {
                 Some(path) => format!("unix:{}", path.display()),
                 None => "unix:<unnamed>".to_string(),
@@ -75,6 +96,20 @@ impl Listener {
         }
     }
 
+    #[cfg(unix)]
+    fn bind_unix(path: &str) -> Result<Self> {
+        Ok(Self::Unix(UnixListener::bind(path)?))
+    }
+
+    #[cfg(windows)]
+    fn bind_unix(_path: &str) -> Result<Self> {
+        Err(Error::new(
+            ErrorKind::Unsupported,
+            "Unix domain sockets are not supported by the Rust frontend on Windows",
+        ))
+    }
+
+    #[cfg(unix)]
     fn from_inherited_fd(fd: i32) -> Result<Self> {
         // SAFETY: We trust the caller to only pass valid listener fds, and we only use
         // this fd once to create a single listener.
@@ -96,9 +131,18 @@ impl Listener {
         }
     }
 
+    #[cfg(windows)]
+    fn from_inherited_fd(_fd: i32) -> Result<Self> {
+        Err(Error::new(
+            ErrorKind::Unsupported,
+            "inherited listener file descriptors are not supported by the Rust frontend on Windows",
+        ))
+    }
+
     fn local_addr(&self) -> Result<ListenerAddr> {
         match self {
             Self::Tcp(listener) => listener.local_addr().map(ListenerAddr::Tcp),
+            #[cfg(unix)]
             Self::Unix(listener) => listener.local_addr().map(ListenerAddr::Unix),
         }
     }
@@ -111,6 +155,7 @@ impl Connected for ListenerIo {
     fn connect_info(&self) -> TcpConnectInfo {
         match self {
             Self::Tcp(stream) => stream.connect_info(),
+            #[cfg(unix)]
             Self::Unix(_) => TcpConnectInfo {
                 local_addr: None,
                 remote_addr: None,
@@ -141,6 +186,7 @@ impl axum::serve::Listener for Listener {
                     ListenerAddr::Tcp(addr),
                 )
             }
+            #[cfg(unix)]
             Self::Unix(listener) => {
                 let (io, addr) = axum::serve::Listener::accept(listener).await;
                 (ListenerIo::Unix(io), ListenerAddr::Unix(addr))
@@ -171,6 +217,7 @@ impl AsyncAccept for Listener {
                     ListenerAddr::Tcp(addr),
                 )))
             }
+            #[cfg(unix)]
             Self::Unix(listener) => {
                 let (io, addr) = ready!(listener.poll_accept(cx))?;
                 Poll::Ready(Ok((ListenerIo::Unix(io), ListenerAddr::Unix(addr))))
@@ -273,7 +320,7 @@ impl futures::Stream for MaybeTlsListener {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use std::net::{Ipv4Addr, SocketAddrV4};
     use std::os::fd::IntoRawFd;

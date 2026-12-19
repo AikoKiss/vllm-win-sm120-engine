@@ -24,6 +24,21 @@ namespace {
 constexpr int kWarpSize = 32;
 constexpr int kThreadsPerBlock = 128;
 
+// Host-side count of trailing zero bits. MSVC has no __builtin_ctz, and the
+// value is a small power of two computed once per launch.
+inline int count_trailing_zeros_u32(unsigned int value) {
+#if defined(_MSC_VER) && !defined(__clang__)
+  int count = 0;
+  while (value != 0 && (value & 1u) == 0) {
+    value >>= 1;
+    ++count;
+  }
+  return count;
+#else
+  return __builtin_ctz(value);
+#endif
+}
+
 template <typename scalar_t, typename weight_t, typename rope_t, int HEAD_DIM,
           bool WIDE_192_ROTARY = false, bool FP8_CACHE = false>
 __global__ void qknorm_rope_cache_kernel(
@@ -313,7 +328,7 @@ void launch_qknorm_rope_cache(
   const int block_size = static_cast<int>(k_cache.size(1));
   const int block_size_shift =
       (block_size & (block_size - 1)) == 0
-          ? __builtin_ctz(static_cast<unsigned int>(block_size))
+          ? count_trailing_zeros_u32(static_cast<unsigned int>(block_size))
           : -1;
 
 #define LAUNCH_QKNORM_ROPE_CACHE(HEAD_DIM, WIDE_192_ROTARY)                    \

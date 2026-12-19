@@ -4,7 +4,15 @@
 import argparse
 import inspect
 
-import uvloop
+try:
+    import uvloop
+except ImportError:  # Windows: uvloop is Unix-only; asyncio.run has same signature
+    import asyncio as uvloop
+
+    # pyzmq's async sockets require loop.add_reader, absent from the Windows
+    # Proactor loop; the Selector loop implements it (no tornado needed).
+    if hasattr(uvloop, "WindowsSelectorEventLoopPolicy"):
+        uvloop.set_event_loop_policy(uvloop.WindowsSelectorEventLoopPolicy())
 
 from vllm.entrypoints.cli.types import CLISubcommand
 from vllm.entrypoints.common.cli_args import (

@@ -307,6 +307,9 @@ class SparseIndexerTopk(torch.nn.Module):
             failures.append(
                 "requires SM90+ and is not supported on the SM11x/SM12x families"
             )
+        # Native Windows builds omit the cooperative_topk extension.
+        if self._is_cuda and not hasattr(torch.ops._C, "cooperative_topk"):
+            failures.append("cooperative_topk was not compiled into this build")
         return failures
 
     @staticmethod

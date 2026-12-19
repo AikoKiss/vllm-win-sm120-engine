@@ -12,6 +12,7 @@
 
 #include "../torch_utils.h"
 #include "core/cuda_compat.h"
+#include "core/pdl.cuh"
 
 namespace {
 
@@ -220,8 +221,12 @@ __global__ __launch_bounds__(kThreads, 2) void gdn_decode_post_conv_mtp_kernel(
   StateT* source_state =
       state + static_cast<int64_t>(source_slot) * strides.state_slot +
       value_head * kDimV * kDimK;
+  // PDL2 early prefetch: begin streaming previous step's GDN state chunk 0
+  // before waiting for the preceding conv1d/projection to finish writing
+  // mixed_qkv, a, b, and output_gate.
   copy_state_chunk<StateT, kChunkV, kDimK, 2>(
       &shared_state[0][0][0], source_state, first_chunk, tid, kThreads);
+  vllm::pdl::pdl_wait();
 
   // One warp per token. kMaxMtpTokens exceeds kWarps, so warps stride.
   // kTokenPasses bounds the trip count, so the compiler unrolls the passes.
@@ -362,6 +367,7 @@ __global__ __launch_bounds__(kThreads, 2) void gdn_decode_post_conv_mtp_kernel(
     }
   }
   __syncthreads();
+  vllm::pdl::pdl_launch_dependents();
 
   constexpr int kValuesPerLane = kSliceV / 32;
   const auto write_token = [&](int t, float sum_square) {
@@ -447,15 +453,23 @@ cudaError_t launch_split(dim3 grid, cudaStream_t stream, Args... args) {
   const auto kernel =
       gdn_decode_post_conv_mtp_kernel<StateT, ValueHeadsPerKeyHead, SigmoidGate,
                                       SplitV>;
-  cudaLaunchAttribute attribute{};
-  attribute.id = cudaLaunchAttributeClusterDimension;
-  attribute.val.clusterDim = {1, 1, SplitV};
+  cudaLaunchAttribute attributes[2]{};
+  int num_attrs = 0;
+  if constexpr (SplitV > 1) {
+    attributes[num_attrs].id = cudaLaunchAttributeClusterDimension;
+    attributes[num_attrs].val.clusterDim = {1, 1, SplitV};
+    num_attrs++;
+  }
+  attributes[num_attrs].id =
+      cudaLaunchAttributeProgrammaticStreamSerialization;
+  attributes[num_attrs].val.programmaticStreamSerializationAllowed = 1;
+  num_attrs++;
   cudaLaunchConfig_t config{};
   config.gridDim = grid;
   config.blockDim = dim3(kThreads);
   config.stream = stream;
-  config.attrs = SplitV > 1 ? &attribute : nullptr;
-  config.numAttrs = SplitV > 1 ? 1 : 0;
+  config.attrs = attributes;
+  config.numAttrs = num_attrs;
   return cudaLaunchKernelEx(&config, kernel, args...);
 }
 

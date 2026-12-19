@@ -8,11 +8,17 @@ the previous torch.compile implementation in ``vllm/model_executor/models/``
 so their behavior is unchanged.
 """
 
+import sys
 from typing import TYPE_CHECKING
 
 from vllm.platforms import current_platform
+from vllm.utils.flashinfer import has_flashinfer
 
-if TYPE_CHECKING or current_platform.is_cuda():
+# The NVIDIA implementation requires FlashInfer for Gemma RMSNorm. Windows
+# wheels keep FlashInfer optional and can use the portable Qwen implementation.
+if TYPE_CHECKING or (
+    current_platform.is_cuda() and (sys.platform != "win32" or has_flashinfer())
+):
     from .nvidia.model import (
         Qwen3_5ForCausalLM,
         Qwen3_5ForCausalLMBase,

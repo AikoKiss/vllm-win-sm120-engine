@@ -146,34 +146,27 @@ void cutlass_scaled_mm_azp_sm90(
 #endif
 
 bool cutlass_scaled_mm_supports_fp8(int64_t cuda_device_capability) {
-  // CUTLASS FP8 kernels need at least
-  //   CUDA 12.0 on SM90 systems (Hopper)
-  //   CUDA 12.4 on SM89 systems (Lovelace)
-
-#if defined CUDA_VERSION
-  if (cuda_device_capability >= 90) {
-    return CUDA_VERSION >= 12000;
-  } else if (cuda_device_capability >= 89) {
-    return CUDA_VERSION >= 12040;
-  }
+  // Match the compiled dispatch branches, not just the toolkit version.
+#if defined(ENABLE_SCALED_MM_SM120) && ENABLE_SCALED_MM_SM120
+  if (cuda_device_capability >= 120 && cuda_device_capability < 130) return true;
+#endif
+#if defined(ENABLE_SCALED_MM_SM100) && ENABLE_SCALED_MM_SM100
+  if (cuda_device_capability >= 100 && cuda_device_capability < 120) return true;
+#endif
+#if defined(ENABLE_SCALED_MM_SM90) && ENABLE_SCALED_MM_SM90
+  if (cuda_device_capability >= 90 && cuda_device_capability < 100) return true;
+#endif
+#if defined(ENABLE_SCALED_MM_C2X) && ENABLE_SCALED_MM_C2X && CUDA_VERSION >= 12040
+  if (cuda_device_capability == 89) return true;
 #endif
 
   return false;
 }
 
 bool cutlass_scaled_mm_supports_block_fp8(int64_t cuda_device_capability) {
-  // CUTLASS block-quantized FP8 kernels need at least CUDA 12.0
-  // and at least SM90 (Hopper)
-
-#if defined CUDA_VERSION
-  if (cuda_device_capability >= 100) {
-    return CUDA_VERSION >= 12080;
-  } else if (cuda_device_capability >= 90) {
-    return CUDA_VERSION >= 12000;
-  }
-#endif
-
-  return false;
+  // C2X supports tensor/channel scales, but not block scales.
+  return cuda_device_capability >= 90 &&
+         cutlass_scaled_mm_supports_fp8(cuda_device_capability);
 }
 
 bool cutlass_group_gemm_supported(int64_t cuda_device_capability) {

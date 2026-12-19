@@ -1,7 +1,3 @@
-// SPDX-License-Identifier: Apache-2.0
-// SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-
-use std::io;
 use std::net::TcpListener;
 use std::process::{Command as StdCommand, ExitStatus, Stdio};
 use std::sync::Arc;
@@ -154,11 +150,7 @@ impl ManagedEngineHandle {
         let shutdown_timeout = std::cmp::max(timeout, MIN_SHUTDOWN_TIMEOUT);
 
         // First, try to gracefully terminate.
-        info!(
-            pid,
-            ?shutdown_timeout,
-            "shutting down managed engine with SIGTERM"
-        );
+        info!(pid, ?shutdown_timeout, "requesting managed engine shutdown");
         process_group::terminate(pid)?;
 
         // Wait for the process to exit on its own.
@@ -169,7 +161,7 @@ impl ManagedEngineHandle {
         // If it doesn't exit within the timeout, force kill it.
         info!(
             pid,
-            "managed engine did not exit within timeout, sending SIGKILL"
+            "managed engine did not exit within timeout, forcing shutdown"
         );
         process_group::kill(pid)?;
 
@@ -180,7 +172,10 @@ impl ManagedEngineHandle {
 
 /// Process group helper functions for managing the Python subprocess and its
 /// potential children in a platform-aware way.
+#[cfg(unix)]
 mod process_group {
+    use std::io;
+
     use super::*;
 
     /// Place the Python child into its own process group so `serve` can tear
@@ -218,6 +213,52 @@ mod process_group {
             return Ok(());
         }
         Err(error).context("failed to signal managed engine process group")
+    }
+}
+
+/// Process group helper functions for managing the Python subprocess and its
+/// potential children in a platform-aware way.
+#[cfg(windows)]
+mod process_group {
+    use super::*;
+
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+
+    /// Place the Python child into its own process group. Windows does not have
+    /// POSIX signals, so shutdown uses taskkill to terminate the process tree.
+    pub fn configure(command: &mut Command) {
+        command.creation_flags(CREATE_NEW_PROCESS_GROUP);
+    }
+
+    /// Ask taskkill to terminate the managed Python process tree. This can fail
+    /// for console subprocesses that require forceful termination, so shutdown
+    /// continues to the force-kill path if the process is still alive.
+    pub fn terminate(pid: u32) -> Result<()> {
+        let _ = taskkill(pid, false);
+        Ok(())
+    }
+
+    /// Force-kill the managed Python process tree.
+    pub fn kill(pid: u32) -> Result<()> {
+        taskkill(pid, true)
+    }
+
+    fn taskkill(pid: u32, force: bool) -> Result<()> {
+        let pid_arg = pid.to_string();
+        let mut command = StdCommand::new("taskkill");
+        command.args(["/PID", &pid_arg, "/T"]);
+        if force {
+            command.arg("/F");
+        }
+
+        let status = command
+            .status()
+            .context("failed to invoke taskkill for managed engine process tree")?;
+        if status.success() {
+            return Ok(());
+        }
+
+        anyhow::bail!("taskkill failed for managed engine process tree with status {status}");
     }
 }
 

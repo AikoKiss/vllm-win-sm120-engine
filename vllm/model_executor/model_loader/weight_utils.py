@@ -15,7 +15,9 @@ import sys
 import tempfile
 import threading
 import time
+import warnings
 from collections.abc import Callable, Generator, Iterable
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import IO, TYPE_CHECKING, Any
@@ -1121,6 +1123,209 @@ def _prefetch_all_checkpoints(
     threading.Thread(target=_run_prefetch, daemon=True).start()
 
 
+# Mapping from safetensors dtype strings to torch dtypes. Used by the
+# custom Windows loader which bypasses safetensors' mmap-based reader.
+_ST_DTYPE_TO_TORCH: dict[str, "torch.dtype"] = {
+    "F64": torch.float64,
+    "F32": torch.float32,
+    "F16": torch.float16,
+    "BF16": torch.bfloat16,
+    "F8_E4M3": torch.float8_e4m3fn,
+    "F8_E5M2": torch.float8_e5m2,
+    "I64": torch.int64,
+    "I32": torch.int32,
+    "I16": torch.int16,
+    "I8": torch.int8,
+    "U8": torch.uint8,
+    "BOOL": torch.bool,
+}
+
+
+def _windows_safetensors_iterator(
+    st_file: str,
+    local_expert_ids: set[int] | None,
+) -> Generator[tuple[str, torch.Tensor], None, None]:
+    """Read a safetensors file using numpy memory mapping (Windows).
+
+    Windows uses *commit charge* (RAM + pagefile) to back any process
+    allocation. On systems where the pagefile is small or disabled,
+    safetensors' default mmap path and even plain ``torch.empty(nbytes)``
+    allocations fail when fragmentation eats commit budget.
+
+    Strategy:
+        1. ``numpy.memmap`` the safetensors file. This uses the file
+           itself as backing storage — no process commit charge.
+        2. For each tensor: build a zero-copy ``torch.from_numpy`` view
+           over the mmap'd bytes (uint8). Reinterpret as the target
+           dtype/shape.
+        3. Copy that view directly to GPU memory before yielding. The
+           downstream weight loader sees a GPU tensor, so its
+           ``.copy_(loaded_weight)`` becomes a GPU→GPU copy and never
+           needs a large CPU staging buffer.
+
+    The temporary GPU buffer is released after the model loader copies
+    it into the persistent param tensor (the next iteration overwrites
+    the reference, Python GC + torch's caching allocator reclaim it).
+    """
+    import struct
+    import numpy as np
+
+    # Map safetensors dtype string -> (torch dtype, numpy dtype if any, item bytes)
+    dtype_table: dict[str, tuple[torch.dtype, np.dtype | None, int]] = {
+        "F64":     (torch.float64, np.dtype(np.float64), 8),
+        "F32":     (torch.float32, np.dtype(np.float32), 4),
+        "F16":     (torch.float16, np.dtype(np.float16), 2),
+        "BF16":    (torch.bfloat16, None,                2),
+        "F8_E4M3": (torch.float8_e4m3fn, None,           1),
+        "F8_E5M2": (torch.float8_e5m2,   None,           1),
+        "I64":     (torch.int64, np.dtype(np.int64), 8),
+        "I32":     (torch.int32, np.dtype(np.int32), 4),
+        "I16":     (torch.int16, np.dtype(np.int16), 2),
+        "I8":      (torch.int8,  np.dtype(np.int8),  1),
+        "U8":      (torch.uint8, np.dtype(np.uint8), 1),
+        "BOOL":    (torch.bool,  np.dtype(np.bool_), 1),
+    }
+
+    # Pick a target device. CUDA_VISIBLE_DEVICES has already filtered
+    # devices, so cuda:0 is the desired GPU.
+    target_device = (
+        torch.device("cuda", 0) if torch.cuda.is_available()
+        else torch.device("cpu")
+    )
+
+    file_size = os.path.getsize(st_file)
+    with open(st_file, "rb") as fp:
+        header_size_bytes = fp.read(8)
+        if len(header_size_bytes) != 8:
+            raise ValueError(
+                f"{st_file}: unable to read safetensors header size")
+        header_size = struct.unpack("<Q", header_size_bytes)[0]
+        header_bytes = fp.read(header_size)
+        header = json.loads(header_bytes)
+    data_offset = 8 + header_size
+    data_bytes = file_size - data_offset
+
+    mapped = np.memmap(
+        st_file, dtype=np.uint8, mode="r", offset=data_offset,
+        shape=(data_bytes,),
+    )
+
+    items = [
+        (k, v) for k, v in header.items()
+        if k != "__metadata__" and isinstance(v, dict)
+    ]
+    items.sort(key=lambda kv: kv[1]["data_offsets"][0])
+
+    # Threshold above which we copy to GPU directly (to avoid the
+    # CPU staging buffer that PyTorch's CPU->GPU copy_() allocates).
+    # Below the threshold we keep the CPU mmap view (zero copy).
+    LARGE_TENSOR_BYTES = 256 * 1024 * 1024  # 256 MiB
+    chunk_bytes = 64 * 1024 * 1024  # 64 MiB
+    pinned_stages: list[torch.Tensor] | None = None
+    stage_events: list[torch.cuda.Event] | None = None
+
+    try:
+        for name, meta in items:
+            if should_skip_weight(name, local_expert_ids):
+                continue
+            start, end = meta["data_offsets"]
+            nbytes = end - start
+            shape = tuple(meta["shape"])
+            dtype_str = meta["dtype"]
+            if dtype_str not in dtype_table:
+                raise ValueError(
+                    f"{st_file}: unsupported safetensors dtype "
+                    f"{dtype_str} for tensor {name}")
+            torch_dtype, np_dtype, _item_size = dtype_table[dtype_str]
+
+            # Zero-copy CPU view over the mmap'd byte slice (suppress benign
+            # PyTorch non-writable NumPy warning since weights are read-only).
+            byte_slice = mapped[start:start + nbytes]
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", UserWarning)
+                cpu_u8 = torch.from_numpy(byte_slice)
+
+            # Keep PLE n-gram shards as zero-copy file-backed CPU mmap views:
+            # disk_offload requires host file pointers (never GPU staging) and
+            # cpu_offload targets pinned CPU RAM (avoiding a CPU->GPU->CPU bounce).
+            is_ple_shard = "ngram_embedding.shard_" in name
+            if (
+                target_device.type == "cuda"
+                and nbytes >= LARGE_TENSOR_BYTES
+                and not is_ple_shard
+            ):
+                # Big tensor: stream to GPU in 64 MiB chunks via a reusable
+                # pinned buffer (avoids per-tensor empty_cache() stalls and
+                # enables async DMA).
+                try:
+                    gpu_u8 = torch.empty(
+                        nbytes, dtype=torch.uint8, device=target_device,
+                    )
+                except torch.OutOfMemoryError:
+                    torch.cuda.empty_cache()
+                    gpu_u8 = torch.empty(
+                        nbytes, dtype=torch.uint8, device=target_device,
+                    )
+                if pinned_stages is None:
+                    pinned_stages = [
+                        torch.empty(chunk_bytes, dtype=torch.uint8, pin_memory=True),
+                        torch.empty(chunk_bytes, dtype=torch.uint8, pin_memory=True),
+                    ]
+                    stage_events = [torch.cuda.Event(), torch.cuda.Event()]
+                assert stage_events is not None
+                cur_stream = torch.cuda.current_stream(target_device)
+                for idx_chunk, off in enumerate(range(0, nbytes, chunk_bytes)):
+                    slot = idx_chunk & 1
+                    if idx_chunk >= 2:
+                        stage_events[slot].synchronize()
+                    n = min(chunk_bytes, nbytes - off)
+                    stage = pinned_stages[slot][:n]
+                    stage.copy_(cpu_u8[off:off + n])
+                    gpu_u8[off:off + n].copy_(stage, non_blocking=True)
+                    stage_events[slot].record(cur_stream)
+                cur_stream.synchronize()
+                gpu_typed = gpu_u8.view(torch_dtype)
+                if shape:
+                    param = gpu_typed.view(*shape)
+                else:
+                    param = gpu_typed
+            else:
+                # Small tensor or CPU fallback: reinterpret the mmap'd
+                # view directly (zero copy).
+                if np_dtype is not None and shape:
+                    arr = byte_slice.view(np_dtype).reshape(shape)
+                    with warnings.catch_warnings():
+                        warnings.simplefilter("ignore", UserWarning)
+                        param = torch.from_numpy(arr)
+                else:
+                    param = cpu_u8.view(torch_dtype)
+                    if shape:
+                        param = param.view(*shape)
+
+            yield name, param
+            # Drop our local refs so the next iteration can reclaim.
+            del cpu_u8, param
+    finally:
+        del pinned_stages, stage_events, mapped
+
+
+def _windows_prefetch_shard(path: str) -> None:
+    """Warm Windows OS file cache sequentially in 64 MiB reads ahead of mmap."""
+    if (
+        os.environ.get("VLLM_PLE_DIRECT_SLAB_DIR")
+        or os.environ.get("VLLM_PLE_DIRECT_SLAB_DIRS")
+    ) and os.path.basename(path).lower().startswith("ple-"):
+        return
+    buf = bytearray(64 * 1024 * 1024)
+    mv = memoryview(buf)
+    try:
+        with open(path, "rb", buffering=0) as f:
+            while f.readinto(mv):
+                pass
+    except OSError:
+        pass
+
+
 def safetensors_weights_iterator(
     hf_weights_files: list[str],
     use_tqdm_on_load: bool,
@@ -1211,55 +1416,89 @@ def safetensors_weights_iterator(
         sorted_files = _shuffle_files(sorted_files)
 
     leftover_state_dict: dict[str, torch.Tensor] = {}
-    for st_file in tqdm(
-        sorted_files,
-        desc=loading_desc,
-        disable=not enable_tqdm(use_tqdm_on_load),
-        bar_format=_BAR_FORMAT,
+    win_prefetch_pool: ThreadPoolExecutor | None = None
+    win_prefetch_idx = 0
+    if (
+        sys.platform == "win32"
+        and safetensors_load_strategy not in ("eager", "torchao", "prefetch")
+        and len(sorted_files) > 1
+        and fits_in_ram
+        and os.getenv("VLLM_WIN_SAFETENSORS_PREFETCH", "1") != "0"
     ):
-        if safetensors_load_strategy == "eager":
-            with open(st_file, "rb") as f:
-                state_dict = load(f.read())
-            for name, param in state_dict.items():
-                if not should_skip_weight(name, local_expert_ids):
-                    yield name, param
-        elif safetensors_load_strategy == "torchao":
-            # we can't load flattened torchao tensor subclasses directly into the model
-            # instead we reconstruct the subclasses here before returning
-            if not torchao_version_at_least("0.15.0"):
-                raise ValueError(
-                    "Please use torchao version >= 0.15.0 "
-                    "to load torchao safetensors checkpoint"
+        win_prefetch_pool = ThreadPoolExecutor(max_workers=2)
+        for j in range(min(2, len(sorted_files))):
+            win_prefetch_pool.submit(_windows_prefetch_shard, sorted_files[j])
+            win_prefetch_idx = j + 1
+    try:
+        for st_file in tqdm(
+            sorted_files,
+            desc=loading_desc,
+            disable=not enable_tqdm(use_tqdm_on_load),
+            bar_format=_BAR_FORMAT,
+        ):
+            if win_prefetch_pool is not None and win_prefetch_idx < len(sorted_files):
+                win_prefetch_pool.submit(
+                    _windows_prefetch_shard, sorted_files[win_prefetch_idx]
                 )
-            from torchao.prototype.safetensors.safetensors_support import (
-                unflatten_tensor_state_dict,
-            )
-
-            with safe_open(st_file, framework="pt") as f:
-                state_dict = {}
-                for name in f.keys():  # noqa: SIM118
-                    if should_skip_weight(name, local_expert_ids):
-                        continue
-                    state_dict[name] = f.get_tensor(name)
-
-                # update with leftover tensor data from previous iteration, if any
-                state_dict.update(leftover_state_dict)
-                metadata = f.metadata()
-                # due to sharded checkpoints, we are not guaranteed that we have all
-                # tensor subclass data on one file
-                # state_dict has the leftover data from this step and we wait for
-                # missing information to be provided in a future iteration
-                unflattened_state_dict, leftover_state_dict = (
-                    unflatten_tensor_state_dict(state_dict, metadata)
+                win_prefetch_idx += 1
+            if safetensors_load_strategy == "eager":
+                with open(st_file, "rb") as f:
+                    state_dict = load(f.read())
+                for name, param in state_dict.items():
+                    if not should_skip_weight(name, local_expert_ids):
+                        yield name, param
+            elif safetensors_load_strategy == "torchao":
+                # we can't load flattened torchao tensor subclasses directly into the model
+                # instead we reconstruct the subclasses here before returning
+                if not torchao_version_at_least("0.15.0"):
+                    raise ValueError(
+                        "Please use torchao version >= 0.15.0 "
+                        "to load torchao safetensors checkpoint"
+                    )
+                from torchao.prototype.safetensors.safetensors_support import (
+                    unflatten_tensor_state_dict,
                 )
-            yield from unflattened_state_dict.items()
-        else:
-            with safe_open(st_file, framework="pt") as f:
-                for name in f.keys():  # noqa: SIM118
-                    if should_skip_weight(name, local_expert_ids):
-                        continue
-                    param = f.get_tensor(name)
-                    yield name, param
+
+                with safe_open(st_file, framework="pt") as f:
+                    state_dict = {}
+                    for name in f.keys():  # noqa: SIM118
+                        if should_skip_weight(name, local_expert_ids):
+                            continue
+                        state_dict[name] = f.get_tensor(name)
+
+                    # update with leftover tensor data from previous iteration, if any
+                    state_dict.update(leftover_state_dict)
+                    metadata = f.metadata()
+                    # due to sharded checkpoints, we are not guaranteed that we have all
+                    # tensor subclass data on one file
+                    # state_dict has the leftover data from this step and we wait for
+                    # missing information to be provided in a future iteration
+                    unflattened_state_dict, leftover_state_dict = (
+                        unflatten_tensor_state_dict(state_dict, metadata)
+                    )
+                yield from unflattened_state_dict.items()
+            else:
+                if sys.platform == "win32":
+                    # Windows has a virtual-memory commit limit that is
+                    # often much lower than installed RAM. After vLLM
+                    # creates the empty model shell (Marlin kernel tables
+                    # etc.), mmap'ing a multi-GB safetensors file via
+                    # safe_open() fails with "The paging file is too small"
+                    # (OSError 1455). Bypass mmap entirely by parsing the
+                    # safetensors header ourselves and reading tensors one
+                    # at a time via regular file I/O.
+                    yield from _windows_safetensors_iterator(
+                        st_file, local_expert_ids)
+                else:
+                    with safe_open(st_file, framework="pt") as f:
+                        for name in f.keys():  # noqa: SIM118
+                            if should_skip_weight(name, local_expert_ids):
+                                continue
+                            param = f.get_tensor(name)
+                            yield name, param
+    finally:
+        if win_prefetch_pool is not None:
+            win_prefetch_pool.shutdown(wait=False, cancel_futures=True)
 
 
 def multi_thread_safetensors_weights_iterator(

@@ -687,7 +687,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             layer_spec = (
                 spec.first_spec if isinstance(spec, UniformTypeKVCacheSpecs) else spec
             )
-            slot_mapping_enabled.append(layer_spec.uses_slot_mapping)
+            slot_mapping_enabled.append(spec.uses_slot_mapping)
             dcp_sharded.append(spec.dcp_sharded)
             sliding_window_reach.append(
                 layer_spec.num_retained_tokens

@@ -57,6 +57,57 @@ install(CODE "set(CMAKE_INSTALL_PREFIX \"\${CMAKE_INSTALL_PREFIX}/vllm/\")" ALL_
 FetchContent_MakeAvailable(vllm-flash-attn)
 message(STATUS "vllm-flash-attn is available at ${vllm-flash-attn_SOURCE_DIR}")
 
+# MSVC only exposes the non-standard M_* math constants used by
+# flash_api.cpp when this definition is present before its headers.
+if(MSVC)
+  foreach(_VFA_TARGET _vllm_fa2_C _vllm_fa3_C)
+    if(TARGET ${_VFA_TARGET})
+      target_compile_definitions(${_VFA_TARGET} PRIVATE _USE_MATH_DEFINES)
+      set_target_properties(${_VFA_TARGET} PROPERTIES CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON)
+    endif()
+  endforeach()
+endif()
+
+# Windows: patch vllm-flash-attn's vendored CUTLASS for MSVC compatibility.
+# Same kind of fix as cutlass-windows.patch but inside the vllm-flash-attn
+# submodule. No-op on Linux because of the MSVC guard.
+if(MSVC AND EXISTS "${CMAKE_SOURCE_DIR}/vllm-flash-attn-cutlass-windows.patch")
+  set(_vfa_cutlass_dir "${vllm-flash-attn_SOURCE_DIR}/csrc/cutlass")
+  if(EXISTS "${_vfa_cutlass_dir}")
+    execute_process(
+      COMMAND git apply --check
+              "${CMAKE_SOURCE_DIR}/vllm-flash-attn-cutlass-windows.patch"
+      WORKING_DIRECTORY "${_vfa_cutlass_dir}"
+      RESULT_VARIABLE _vfa_patch_check
+      OUTPUT_QUIET ERROR_QUIET
+    )
+    if(_vfa_patch_check EQUAL 0)
+      message(STATUS "Applying vllm-flash-attn-cutlass-windows.patch")
+      execute_process(
+        COMMAND git apply
+                "${CMAKE_SOURCE_DIR}/vllm-flash-attn-cutlass-windows.patch"
+        WORKING_DIRECTORY "${_vfa_cutlass_dir}"
+        RESULT_VARIABLE _vfa_patch_apply
+      )
+      if(NOT _vfa_patch_apply EQUAL 0)
+        message(FATAL_ERROR "Failed to apply vllm-flash-attn-cutlass-windows.patch")
+      endif()
+    else()
+      execute_process(
+        COMMAND git apply --reverse --check
+                "${CMAKE_SOURCE_DIR}/vllm-flash-attn-cutlass-windows.patch"
+        WORKING_DIRECTORY "${_vfa_cutlass_dir}"
+        RESULT_VARIABLE _vfa_patch_reverse
+        OUTPUT_QUIET ERROR_QUIET
+      )
+      if(NOT _vfa_patch_reverse EQUAL 0)
+        message(FATAL_ERROR "vllm-flash-attn-cutlass-windows.patch neither applies nor is already applied")
+      endif()
+      message(STATUS "vllm-flash-attn-cutlass-windows.patch already applied")
+    endif()
+  endif()
+endif()
+
 # Restore the install prefix after FA's install rules
 install(CODE "set(CMAKE_INSTALL_PREFIX \"\${OLD_CMAKE_INSTALL_PREFIX}\")" ALL_COMPONENTS)
 install(CODE "set(CMAKE_INSTALL_LOCAL_ONLY TRUE)" ALL_COMPONENTS)
@@ -92,7 +143,8 @@ add_custom_target(_vllm_fa4_cutedsl_C)
 # so edits to cute-dsl Python files take effect immediately without rebuilding.
 # Otherwise, copy files and transform flash_attn.cute imports to
 # vllm.vllm_flash_attn.cute to match our package structure.
-if(VLLM_FLASH_ATTN_SRC_DIR)
+# Windows wheels need real files with rewritten imports, including local builds.
+if(VLLM_FLASH_ATTN_SRC_DIR AND NOT WIN32)
   install(CODE "
     set(LINK_TARGET \"${vllm-flash-attn_SOURCE_DIR}/flash_attn/cute\")
     set(LINK_NAME \"\${CMAKE_INSTALL_PREFIX}/vllm/vllm_flash_attn/cute\")

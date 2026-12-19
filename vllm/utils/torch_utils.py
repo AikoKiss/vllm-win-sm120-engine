@@ -64,6 +64,16 @@ STR_DTYPE_TO_TORCH_DTYPE = {
     "ultraquant_4bit": torch.uint8,
     "nvfp4": torch.uint8,
     "nvfp4_4over6": torch.uint8,
+    # Multi-TurboQuant KV cache compression methods (Windows build).
+    # Stored as packed uint8 bytes — the KV cache buffer is half the size of
+    # fp16. The TritonAttention backend encodes K/V into these packed slots
+    # on cache-write and decodes them on attention-read.
+    "turboquant25": torch.uint8,
+    "turboquant35": torch.uint8,
+    "isoquant3": torch.uint8,
+    "isoquant4": torch.uint8,
+    "planarquant3": torch.uint8,
+    "planarquant4": torch.uint8,
 }
 
 TORCH_DTYPE_TO_NUMPY_DTYPE = {

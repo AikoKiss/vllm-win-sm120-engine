@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import functools
+import os
 import time
 from collections import deque
 from collections.abc import Iterator, Sequence
@@ -51,12 +52,20 @@ def _select_swap_blocks_fn(
     layer_refs_per_group: list[list[CanonicalKVCacheRef]],
     gpu_to_cpu: bool,
     host_memory_is_pinned: bool = True,
+    uses_shared_mmap: bool = False,
 ):
     """Resolve the swap_blocks function for a handler at init time."""
     # GPU->CPU is bandwidth-bound; the dedicated copy engine beats Triton.
     # The Triton kernel dereferences CPU pointers on the GPU, which is only
     # valid for pinned host memory.
     if gpu_to_cpu or not host_memory_is_pinned:
+        return ops.swap_blocks_batch
+    # Triton kernels dereference host pointers directly. On Windows, a pointer
+    # returned for cudaHostRegister'd file-backed mmap memory is not guaranteed
+    # to be a valid device virtual address, even though cudaMemcpyAsync can use
+    # it as registered host memory. Route mmap restores through native DMA to
+    # avoid an illegal device access for small payloads.
+    if os.name == "nt" and uses_shared_mmap:
         return ops.swap_blocks_batch
     # Fall back to the C++ DMA path on platforms where Triton isn't usable
     # (e.g. ROCm host mappings) or where GPU kernels cannot directly
@@ -308,6 +317,7 @@ class SingleDirectionOffloadingHandler:
         gpu_to_cpu: bool,
         canonical_layout: bool = False,
         host_memory_is_pinned: bool = True,
+        uses_shared_mmap: bool = False,
     ):
         """Initialize a SingleDirectionOffloadingHandler.
 
@@ -321,6 +331,8 @@ class SingleDirectionOffloadingHandler:
                 described by the refs' mappings.
             host_memory_is_pinned: whether the CPU tensors are pinned, so GPU
                 kernels may dereference them directly.
+            uses_shared_mmap: whether the CPU tensors are views of a
+                file-backed shared mmap region (native DMA restores on Windows).
 
         """
         assert len(cpu_tensors) > 0
@@ -334,7 +346,10 @@ class SingleDirectionOffloadingHandler:
         self.gpu_to_cpu: bool = gpu_to_cpu
         self.layer_refs_per_group = layer_refs_per_group
         self._swap_blocks_batch = _select_swap_blocks_fn(
-            layer_refs_per_group, gpu_to_cpu, host_memory_is_pinned
+            layer_refs_per_group,
+            gpu_to_cpu,
+            host_memory_is_pinned,
+            uses_shared_mmap=uses_shared_mmap,
         )
         self.blocks_per_chunk = blocks_per_chunk
 
@@ -842,6 +857,7 @@ class CPUOffloadingWorker(OffloadingWorker):
             layer_refs_per_group=kv_caches.group_data_refs,
             canonical_layout=canonical_layout,
             host_memory_is_pinned=host_memory_is_pinned,
+            uses_shared_mmap=mmap_region is not None,
         )
         self._store_handler = make_handler(gpu_to_cpu=True)
         self._load_handler = make_handler(gpu_to_cpu=False)

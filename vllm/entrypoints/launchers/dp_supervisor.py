@@ -19,8 +19,12 @@ from multiprocessing.process import BaseProcess
 import aiohttp
 import psutil
 import uvicorn
-import uvloop
 from fastapi import FastAPI, Response
+
+try:
+    import uvloop
+except ImportError:  # Windows: uvloop is Unix-only; asyncio.run has same signature
+    import asyncio as uvloop
 
 import vllm.envs as envs
 from vllm.logger import configure_logging_from_args, init_logger
@@ -33,6 +37,10 @@ from vllm.v1.engine.utils import get_engine_process_shutdown_timeout
 
 from .launcher import NoSignalServer
 from .utils.server_utils import get_uvicorn_log_config
+
+if os.name == "nt" and hasattr(uvloop, "WindowsSelectorEventLoopPolicy"):
+    # pyzmq relies on add_reader; ProactorEventLoop does not implement it.
+    uvloop.set_event_loop_policy(uvloop.WindowsSelectorEventLoopPolicy())
 
 logger = init_logger(__name__)
 

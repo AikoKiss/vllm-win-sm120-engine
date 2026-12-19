@@ -55,6 +55,16 @@ from vllm.v1.kv_offload.tiering.fs.io import (
     probe_o_direct,
 )
 from vllm.v1.kv_offload.tiering.fs.thread_pool import DualQueueThreadPool
+from vllm.v1.kv_offload.tiering.kv_codec import (
+    detect_sensitive_group_ids,
+    resolve_cold_codec_id,
+    select_chunk_codec,
+)
+
+try:
+    import vllm._net_kv_C as _net_kv_C
+except ImportError:
+    _net_kv_C = None  # type: ignore[assignment]
 
 if TYPE_CHECKING:
     from vllm.v1.kv_offload.base import OffloadingSpec
@@ -114,6 +124,9 @@ class FileSystemTierManager(SecondaryTierManager):
         root_dir: str,
         n_read_threads: int = 16,
         n_write_threads: int = 16,
+        codec: str = "raw",
+        cold_precision: str = "nvfp4",
+        sensitive_prefix_tokens: int = 1024,
         enable_kv_events: bool = False,
         locality: str | None = None,
         backpressure_detector: BackpressureDetector | None = None,
@@ -192,6 +205,21 @@ class FileSystemTierManager(SecondaryTierManager):
         # I/O on filesystems that reject it (e.g. overlayfs, some NFS mounts)
         # rather than failing every block.
         self._use_o_direct = probe_o_direct(os.path.dirname(config_path))
+        self.codec = str(codec)
+        self.cold_precision = str(cold_precision)
+        self.sensitive_prefix_tokens = int(sensitive_prefix_tokens)
+        self._sensitive_group_ids = detect_sensitive_group_ids(offloading_spec)
+        model_kv_dtype = getattr(
+            getattr(offloading_spec, "config", None), "model", None
+        )
+        dtype_str = getattr(model_kv_dtype, "dtype", "") if model_kv_dtype else ""
+        self._cold_codec_id = resolve_cold_codec_id(
+            dtype_str, self.codec, self.cold_precision
+        )
+        self._use_codec = (
+            self.codec.lower() not in ("raw", "none", "off")
+            and _net_kv_C is not None
+        )
         if not self._use_o_direct:
             logger.warning(
                 "O_DIRECT is not supported at '%s'; falling back to buffered "
@@ -223,14 +251,50 @@ class FileSystemTierManager(SecondaryTierManager):
     def submit_store(self, job_metadata: TransferJob) -> None:
         keys = list(job_metadata.keys)
         self._store_jobs[job_metadata.job_id] = job_metadata
-        task = functools.partial(
-            batch_store_block,
-            [self.file_mapper.get_file_name(key) for key in keys],
-            self._primary_kv_view,
-            [int(cid) * self._block_size for cid in job_metadata.chunk_ids],
-            self._block_size,
-            self._use_o_direct,
-        )
+        paths = [self.file_mapper.get_file_name(key) for key in keys]
+        offsets = [int(cid) * self._block_size for cid in job_metadata.chunk_ids]
+        if self._use_codec:
+            codecs = [
+                select_chunk_codec(
+                    k,
+                    job_metadata.req_context,
+                    cold_codec_id=self._cold_codec_id,
+                    sensitive_prefix_tokens=self.sensitive_prefix_tokens,
+                    sensitive_group_ids=self._sensitive_group_ids,
+                )
+                for k in keys
+            ]
+            flat = self._primary_kv_view.cast("B")
+            bs = self._block_size
+
+            def store_encoded_task() -> None:
+                assert _net_kv_C is not None
+                for path, off, cid in zip(paths, offsets, codecs):
+                    if os.path.exists(path):
+                        continue
+                    os.makedirs(os.path.dirname(path), exist_ok=True)
+                    enc = _net_kv_C.encode_kv_chunk(flat[off : off + bs], cid)
+                    tmp = f"{path}.{os.getpid()}.tmp"
+                    with open(tmp, "wb") as f:
+                        f.write(enc)
+                    try:
+                        os.replace(tmp, path)
+                    except OSError:
+                        if os.path.exists(tmp):
+                            os.remove(tmp)
+                        if not os.path.exists(path):
+                            raise
+
+            task = store_encoded_task
+        else:
+            task = functools.partial(
+                batch_store_block,
+                paths,
+                self._primary_kv_view,
+                offsets,
+                self._block_size,
+                self._use_o_direct,
+            )
         self._job_block_counts[job_metadata.job_id] = len(keys)
         self._pool.enqueue_store(job_metadata.job_id, 1, [task])
 
@@ -247,13 +311,27 @@ class FileSystemTierManager(SecondaryTierManager):
 
         def load_task() -> None:
             try:
-                batch_load_block(
-                    paths,
-                    self._primary_kv_view,
-                    offsets,
-                    self._block_size,
-                    self._use_o_direct,
-                )
+                if self._use_codec:
+                    assert _net_kv_C is not None
+                    flat = self._primary_kv_view.cast("B")
+                    bs = self._block_size
+                    for idx, (path, off) in enumerate(zip(paths, offsets)):
+                        try:
+                            with open(path, "rb") as f:
+                                data = f.read()
+                            _net_kv_C.decode_kv_chunk(data, flat[off : off + bs])
+                        except Exception as exc:
+                            err = OSError(str(exc))
+                            err.num_succeeded = idx  # type: ignore[attr-defined]
+                            raise err from exc
+                else:
+                    batch_load_block(
+                        paths,
+                        self._primary_kv_view,
+                        offsets,
+                        self._block_size,
+                        self._use_o_direct,
+                    )
             except OSError as exc:
                 # Runs on the pool worker thread. Record how many blocks loaded
                 # before the failure so get_finished_jobs can keep them; this

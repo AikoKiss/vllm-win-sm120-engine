@@ -3,6 +3,7 @@
 """Low-level CUDA/HIP batch DMA transfers."""
 
 import ctypes
+import sys
 from typing import Any, NamedTuple
 
 import numpy as np
@@ -172,6 +173,8 @@ class BatchMemcpyParams(NamedTuple):
     # cuMemcpyBatchAsync() with fail_idx for backward compatibility
     fail_idx: ctypes.c_size_t
     stream_handle: int  # raw cudaStream_t / CUstream
+    src_device_type: str
+    dst_device_type: str
 
 
 def build_params(
@@ -181,13 +184,20 @@ def build_params(
     src_access_order: int = CU_MEMCPY_SRC_ACCESS_ORDER_ANY,
 ) -> BatchMemcpyParams:
     global _batch_memcpy
-    if _batch_memcpy is None:
-        _batch_memcpy = _resolve_batch_memcpy()
-    _, num_attrs = _batch_memcpy
+    num_attrs = 0
+    if sys.platform != "win32":
+        if _batch_memcpy is None:
+            _batch_memcpy = _resolve_batch_memcpy()
+        _, num_attrs = _batch_memcpy
 
     assert list(src_caches.keys()) == list(dst_caches.keys())
     src_tensors = list(src_caches.values())
     dst_tensors = list(dst_caches.values())
+
+    src_device_types = {tensor.device.type for tensor in src_tensors}
+    dst_device_types = {tensor.device.type for tensor in dst_tensors}
+    assert len(src_device_types) == 1
+    assert len(dst_device_types) == 1
 
     src_bases, dst_bases, bpb = [], [], []
     for s, d in zip(src_tensors, dst_tensors):
@@ -209,7 +219,51 @@ def build_params(
         num_attrs=num_attrs,
         fail_idx=ctypes.c_size_t(0),
         stream_handle=stream.cuda_stream,
+        src_device_type=src_device_types.pop(),
+        dst_device_type=dst_device_types.pop(),
     )
+
+
+def _copy_blocks_windows(
+    src_all: np.ndarray,
+    dst_all: np.ndarray,
+    sz_all: np.ndarray,
+    params: BatchMemcpyParams,
+) -> None:
+    """Submit portable per-region DMA copies on Windows.
+
+    ``cuMemcpyBatchAsync`` currently faults on the native Windows driver path.
+    The ordinary CUDA runtime copy API accepts the same registered host memory
+    and stream, so use it as a correctness-first fallback until the batch API
+    can be enabled safely.
+    """
+    from cuda.bindings import runtime as cudart
+
+    copy_kinds = {
+        ("cpu", "cpu"): cudart.cudaMemcpyKind.cudaMemcpyHostToHost,
+        ("cpu", "cuda"): cudart.cudaMemcpyKind.cudaMemcpyHostToDevice,
+        ("cuda", "cpu"): cudart.cudaMemcpyKind.cudaMemcpyDeviceToHost,
+        ("cuda", "cuda"): cudart.cudaMemcpyKind.cudaMemcpyDeviceToDevice,
+    }
+    direction = (params.src_device_type, params.dst_device_type)
+    try:
+        copy_kind = copy_kinds[direction]
+    except KeyError as e:
+        raise RuntimeError(f"Unsupported Windows DMA direction: {direction}") from e
+
+    for copy_idx, (dst, src, size) in enumerate(zip(dst_all, src_all, sz_all)):
+        (err,) = cudart.cudaMemcpyAsync(
+            int(dst),
+            int(src),
+            int(size),
+            copy_kind,
+            params.stream_handle,
+        )
+        if err != cudart.cudaError_t.cudaSuccess:
+            raise RuntimeError(
+                "cudaMemcpyAsync failed: "
+                f"err={err} copy_idx={copy_idx} direction={direction}"
+            )
 
 
 def copy_blocks(
@@ -222,9 +276,6 @@ def copy_blocks(
     if n == 0:
         return
 
-    assert _batch_memcpy is not None, "build_params() must run before copy_blocks()"
-    fn, _ = _batch_memcpy
-
     src_ids = np.array(src_block_ids, dtype=np.uint64)
     dst_ids = np.array(dst_block_ids, dtype=np.uint64)
 
@@ -236,6 +287,13 @@ def copy_blocks(
     ).ravel()
     sz_all = np.repeat(params.bpb, n)
     total = n * params.num_layers
+
+    if sys.platform == "win32":
+        _copy_blocks_windows(src_all, dst_all, sz_all, params)
+        return
+
+    assert _batch_memcpy is not None, "build_params() must run before copy_blocks()"
+    fn, _ = _batch_memcpy
 
     # Chunk on ROCm: hipMemcpyBatchAsync faults above 8192 descriptors/call.
     # CUDA is uncapped (max_desc == 0) and issues a single call.

@@ -1347,9 +1347,9 @@ class SparseAttnIndexer(CustomOp):
             if workspace is not None:
                 self.dcp_direct_topk_max_rows = max_rows
         if current_platform.is_cuda() and not has_deep_gemm():
-            raise RuntimeError(
-                "Sparse Attention Indexer CUDA op requires DeepGEMM support in "
-                "the current vLLM environment."
+            logger.info_once(
+                "Sparse Attention Indexer using native SM120 Triton FP8 Tensor Core "
+                "MQA logits backend (DeepGEMM not present)."
             )
 
         if vllm_config.kernel_config.enable_jit_warmup:

@@ -23,7 +23,10 @@ from typing import (
 )
 
 import torch
-import uvloop
+try:
+    import uvloop
+except ImportError:  # Windows: uvloop is Unix-only; asyncio.run has same signature
+    import asyncio as uvloop
 from torch.autograd.profiler import record_function
 
 import vllm.envs as envs

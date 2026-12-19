@@ -202,7 +202,13 @@ async def run_server_worker(
 
 
 def main():
-    import uvloop
+    try:
+        import uvloop
+    except ImportError:
+        import asyncio as uvloop
+
+        if hasattr(uvloop, "WindowsSelectorEventLoopPolicy"):
+            uvloop.set_event_loop_policy(uvloop.WindowsSelectorEventLoopPolicy())
 
     from vllm.entrypoints.common.cli_args import (
         make_arg_parser,

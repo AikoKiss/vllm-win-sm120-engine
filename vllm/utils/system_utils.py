@@ -8,7 +8,6 @@ import ctypes
 import logging
 import multiprocessing
 import os
-import signal
 import sys
 from collections.abc import Callable, Iterator
 from pathlib import Path
@@ -198,6 +197,8 @@ def get_mp_context():
     # of whether spawn was already set.
     _sync_visible_devices_env_vars()
     mp_method = envs.VLLM_WORKER_MULTIPROC_METHOD
+    if sys.platform == "win32":
+        mp_method = "spawn"  # Windows only supports spawn
     if mp_method == "fork":
         _release_libgomp_threads()
     return multiprocessing.get_context(mp_method)
@@ -231,7 +232,9 @@ def decorate_logs(
 
 
 def kill_process_tree(pid: int):
-    """Kills all descendant processes of the given pid by sending SIGKILL.
+    """Kills all descendant processes of the given pid.
+
+    psutil sends SIGKILL on POSIX and uses TerminateProcess on Windows.
 
     Args:
         pid (int): Process ID of the parent process
@@ -245,19 +248,19 @@ def kill_process_tree(pid: int):
     # Get all children recursively
     children = parent.children(recursive=True)
 
-    # Send SIGKILL to all children first
+    # psutil uses TerminateProcess on Windows and SIGKILL on POSIX.
     for child in children:
-        with contextlib.suppress(ProcessLookupError, psutil.NoSuchProcess):
+        with contextlib.suppress(psutil.NoSuchProcess, psutil.AccessDenied):
             logger.warning(
                 "[shutdown] force killing sub process %s pid %d",
                 child.name(),
                 child.pid,
             )
-            os.kill(child.pid, signal.SIGKILL)
+            child.kill()
 
     # Finally kill the parent
-    with contextlib.suppress(ProcessLookupError):
-        os.kill(pid, signal.SIGKILL)
+    with contextlib.suppress(psutil.NoSuchProcess, psutil.AccessDenied):
+        parent.kill()
 
 
 # Resource utilities

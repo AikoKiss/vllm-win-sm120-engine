@@ -3,13 +3,28 @@
 
 #include <Python.h>
 
-#include <errno.h>
+#include <cerrno>
+#include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <system_error>
+#include <vector>
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <algorithm>
+#include <cstdint>
+#else
 #include <fcntl.h>
 #include <unistd.h>
-
-#include <filesystem>
-#include <string>
-#include <vector>
+#endif
 
 #if defined(O_DIRECT)
 constexpr int kODirectFlag = O_DIRECT;
@@ -24,7 +39,7 @@ namespace {
 // Returns 0 on success, or the std::error_code's POSIX-compatible value on
 // failure, mirroring the errno convention used by the syscalls below.
 inline int ensure_parent_dirs(const std::string& path) {
-  const auto parent = std::filesystem::path(path).parent_path();
+  const auto parent = std::filesystem::u8path(path).parent_path();
   if (parent.empty()) {
     return 0;
   }
@@ -33,12 +48,131 @@ inline int ensure_parent_dirs(const std::string& path) {
   return ec ? ec.value() : 0;
 }
 
+#ifdef _WIN32
+inline std::wstring utf8_to_wide(const char* s) {
+  if (!s || !*s) return L"";
+  int len = MultiByteToWideChar(CP_UTF8, 0, s, -1, nullptr, 0);
+  if (len <= 1) return L"";
+  std::wstring out(static_cast<size_t>(len - 1), L'\0');
+  MultiByteToWideChar(CP_UTF8, 0, s, -1, out.data(), len);
+  return out;
+}
+
+inline int win32_to_errno(DWORD err) {
+  switch (err) {
+    case ERROR_FILE_NOT_FOUND:
+    case ERROR_PATH_NOT_FOUND:
+      return ENOENT;
+    case ERROR_ACCESS_DENIED:
+    case ERROR_SHARING_VIOLATION:
+      return EACCES;
+    case ERROR_ALREADY_EXISTS:
+    case ERROR_FILE_EXISTS:
+      return EEXIST;
+    case ERROR_DISK_FULL:
+    case ERROR_HANDLE_DISK_FULL:
+      return ENOSPC;
+    case ERROR_TOO_MANY_OPEN_FILES:
+      return EMFILE;
+    case ERROR_INVALID_PARAMETER:
+      return EINVAL;
+    default:
+      return EIO;
+  }
+}
+
+inline bool win32_write_all(HANDLE h, const char* src, size_t size) {
+  constexpr size_t kChunk = 16ULL * 1024 * 1024;  // 16 MiB chunks (optimal for 100GbE SMB/iSCSI)
+  size_t done = 0;
+  while (done < size) {
+    DWORD to_write = static_cast<DWORD>(std::min<size_t>(kChunk, size - done));
+    DWORD written = 0;
+    if (!WriteFile(h, src + done, to_write, &written, nullptr) || written == 0) {
+      return false;
+    }
+    done += written;
+  }
+  return true;
+}
+
+inline bool win32_read_all(HANDLE h, char* dst, size_t size, size_t* out_read) {
+  constexpr size_t kChunk = 16ULL * 1024 * 1024;
+  size_t done = 0;
+  while (done < size) {
+    DWORD to_read = static_cast<DWORD>(std::min<size_t>(kChunk, size - done));
+    DWORD got = 0;
+    if (!ReadFile(h, dst + done, to_read, &got, nullptr)) {
+      *out_read = done;
+      return false;
+    }
+    if (got == 0) {
+      *out_read = done;
+      return true;  // EOF before size
+    }
+    done += got;
+  }
+  *out_read = done;
+  return true;
+}
+#endif
+
 // Core single-block store: src/size are raw pointer + byte count. Returns 0
 // on success, or the errno of the failing step on failure -- captured
 // before any subsequent cleanup call can overwrite it. On failure, the temp
 // file is removed.
 inline int _store_block(const char* tmp_path, const char* dest_path,
                         const char* src, size_t size, bool use_o_direct) {
+#ifdef _WIN32
+  const std::wstring wdest = utf8_to_wide(dest_path);
+  if (GetFileAttributesW(wdest.c_str()) != INVALID_FILE_ATTRIBUTES) {
+    return 0;  // Already present
+  }
+  if (const int err = ensure_parent_dirs(dest_path); err != 0) {
+    return err;
+  }
+  const std::wstring wtmp = utf8_to_wide(tmp_path);
+
+  const bool aligned =
+      use_o_direct && ((reinterpret_cast<uintptr_t>(src) & 4095ULL) == 0) &&
+      ((size & 4095ULL) == 0) && (size > 0);
+  DWORD flags = FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN;
+  if (aligned) {
+    flags |= FILE_FLAG_NO_BUFFERING;
+  }
+
+  HANDLE h = CreateFileW(wtmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
+                         flags, nullptr);
+  if (h == INVALID_HANDLE_VALUE && aligned) {
+    // Fallback if remote FS rejects FILE_FLAG_NO_BUFFERING
+    h = CreateFileW(wtmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
+                    FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+  }
+  if (h == INVALID_HANDLE_VALUE) {
+    return win32_to_errno(GetLastError());
+  }
+
+  if (!win32_write_all(h, src, size)) {
+    DWORD le = GetLastError();
+    CloseHandle(h);
+    DeleteFileW(wtmp.c_str());
+    return win32_to_errno(le);
+  }
+  if (!CloseHandle(h)) {
+    DWORD le = GetLastError();
+    DeleteFileW(wtmp.c_str());
+    return win32_to_errno(le);
+  }
+
+  if (!MoveFileExW(wtmp.c_str(), wdest.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+    DWORD le = GetLastError();
+    DeleteFileW(wtmp.c_str());
+    if (GetFileAttributesW(wdest.c_str()) != INVALID_FILE_ATTRIBUTES) {
+      return 0;  // Concurrent writer won
+    }
+    return win32_to_errno(le);
+  }
+  return 0;
+#else
   if (access(dest_path, F_OK) == 0) {
     return 0;  // Already present.
   }
@@ -79,6 +213,7 @@ inline int _store_block(const char* tmp_path, const char* dest_path,
   }
 
   return 0;
+#endif
 }
 
 // Core single-block load: dst/size are raw pointer + byte count. Returns 0
@@ -90,6 +225,44 @@ inline int _store_block(const char* tmp_path, const char* dest_path,
 // full read is harmless and does not fail the load.
 inline int _load_block(const char* source_path, char* dst, size_t size,
                        bool use_o_direct) {
+#ifdef _WIN32
+  const std::wstring wsrc = utf8_to_wide(source_path);
+  const bool aligned =
+      use_o_direct && ((reinterpret_cast<uintptr_t>(dst) & 4095ULL) == 0) &&
+      ((size & 4095ULL) == 0) && (size > 0);
+  DWORD flags = FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN;
+  if (aligned) {
+    flags |= FILE_FLAG_NO_BUFFERING;
+  }
+
+  HANDLE h = CreateFileW(wsrc.c_str(), GENERIC_READ,
+                         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                         nullptr, OPEN_EXISTING, flags, nullptr);
+  if (h == INVALID_HANDLE_VALUE && aligned) {
+    h = CreateFileW(wsrc.c_str(), GENERIC_READ,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                    nullptr, OPEN_EXISTING,
+                    FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+  }
+  if (h == INVALID_HANDLE_VALUE) {
+    return win32_to_errno(GetLastError());
+  }
+
+  size_t bytes_read = 0;
+  const bool ok = win32_read_all(h, dst, size, &bytes_read);
+  const DWORD le = ok ? 0 : GetLastError();
+  CloseHandle(h);
+
+  if (!ok) {
+    return win32_to_errno(le);
+  }
+  if (bytes_read < size) {
+    // Provable short read (EOF before size): remove corrupt block file.
+    DeleteFileW(wsrc.c_str());
+    return EIO;
+  }
+  return 0;
+#else
   const int o_direct_flag = use_o_direct ? kODirectFlag : 0;
   const int fd = open(source_path, O_RDONLY | o_direct_flag, 0);
   if (fd < 0) {
@@ -114,12 +287,21 @@ inline int _load_block(const char* source_path, char* dst, size_t size,
   // already in the destination buffer, so the load succeeds.
   close(fd);
   return 0;
+#endif
 }
 
 inline void _batch_lookup(const std::vector<const char*>& paths,
                           std::vector<int>& exists_flags) {
   for (size_t i = 0; i < paths.size(); i++) {
-    exists_flags[i] = (access(paths[i], F_OK) == 0) ? 1 : 0;
+#ifdef _WIN32
+    const std::wstring wp = utf8_to_wide(paths[i]);
+    exists_flags[i] =
+        (GetFileAttributesW(wp.c_str()) != INVALID_FILE_ATTRIBUTES) ? 1 : 0;
+#else
+    std::error_code error;
+    const auto path = std::filesystem::u8path(paths[i]);
+    exists_flags[i] = std::filesystem::exists(path, error) ? 1 : 0;
+#endif
   }
 }
 
@@ -164,7 +346,7 @@ inline void release_buffer_list(std::vector<Py_buffer>& buffers) {
 /// @brief Check file existence for a batch of paths.
 /// @param paths list[str] – absolute paths to check.
 /// @return list[bool] – True if the corresponding path exists, False otherwise.
-/// @note Releases the GIL for the entire batch. File existence via access(2).
+/// @note Releases the GIL for the entire batch.
 static PyObject* batch_lookup(PyObject* /*self*/, PyObject* args) {
   PyObject* path_list;
   if (!PyArg_ParseTuple(args, "O!", &PyList_Type, &path_list)) {
@@ -341,6 +523,43 @@ static PyObject* batch_load_block(PyObject* /*self*/, PyObject* args) {
   Py_RETURN_NONE;
 }
 
+static PyObject* probe_direct_io(PyObject* /*self*/, PyObject* args) {
+  const char* dir_path = nullptr;
+  if (!PyArg_ParseTuple(args, "s", &dir_path)) {
+    return nullptr;
+  }
+#ifdef _WIN32
+  bool ok = false;
+  Py_BEGIN_ALLOW_THREADS
+  std::string probe_file =
+      std::string(dir_path) + "\\.vllm_direct_probe_" +
+      std::to_string(GetCurrentProcessId()) + "_" +
+      std::to_string(GetCurrentThreadId()) + ".tmp";
+  std::wstring wp = utf8_to_wide(probe_file.c_str());
+  void* page = VirtualAlloc(nullptr, 4096, MEM_COMMIT | MEM_RESERVE,
+                            PAGE_READWRITE);
+  if (page != nullptr) {
+    HANDLE h = CreateFileW(
+        wp.c_str(), GENERIC_WRITE | GENERIC_READ, 0, nullptr, CREATE_ALWAYS,
+        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_NO_BUFFERING |
+            FILE_FLAG_DELETE_ON_CLOSE,
+        nullptr);
+    if (h != INVALID_HANDLE_VALUE) {
+      DWORD written = 0;
+      if (WriteFile(h, page, 4096, &written, nullptr) && written == 4096) {
+        ok = true;
+      }
+      CloseHandle(h);
+    }
+    VirtualFree(page, 0, MEM_RELEASE);
+  }
+  Py_END_ALLOW_THREADS
+  return PyBool_FromLong(ok ? 1 : 0);
+#else
+  Py_RETURN_FALSE;
+#endif
+}
+
 static PyMethodDef fs_io_C_methods[] = {
     {"batch_lookup", batch_lookup, METH_VARARGS,
      "batch_lookup(paths: list[str]) -> list[bool]\n"
@@ -360,6 +579,10 @@ static PyMethodDef fs_io_C_methods[] = {
      "\n"
      "Load a batch of blocks from disk into corresponding buffers. "
      "Raises on first error."},
+    {"probe_direct_io", probe_direct_io, METH_VARARGS,
+     "probe_direct_io(directory: str) -> bool\n"
+     "\n"
+     "Probe whether Windows FILE_FLAG_NO_BUFFERING works in directory."},
     {nullptr, nullptr, 0, nullptr},
 };
 

@@ -49,6 +49,7 @@ if TYPE_CHECKING:
     VLLM_LOG_STATS_INTERVAL: float = 10.0
     VLLM_TRACE_FUNCTION: int = 0
     VLLM_USE_FLASHINFER_SAMPLER: bool = True
+    VLLM_USE_FLASHINFER_TOPK: bool = True
     VLLM_PP_LAYER_PARTITION: str | None = None
     VLLM_CPU_KVCACHE_SPACE: int | None = None
     VLLM_CPU_OMP_THREADS_BIND: str = "auto"
@@ -637,13 +638,19 @@ def _resolve_rust_cli_path() -> str | None:
 
     if raw.lower() in ("auto", "1", "true"):
         pkg_dir = os.path.dirname(os.path.abspath(__file__))
-        candidate = os.path.join(pkg_dir, "vllm-rs")
-        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
-            return candidate
+        candidate_names = (
+            ["vllm-rs.exe", "vllm-rs"]
+            if sys.platform == "win32"
+            else ["vllm-rs"]
+        )
+        for name in candidate_names:
+            candidate = os.path.join(pkg_dir, name)
+            if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+                return candidate
 
         raise FileNotFoundError(
             "VLLM_RUST_FRONTEND_PATH=auto but the vllm-rs binary was "
-            f"not found at {candidate}. "
+            f"not found under {pkg_dir}. "
             "Build with setuptools-rust or set the path explicitly."
         )
     return raw
@@ -937,6 +944,20 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_USE_FLASHINFER_SAMPLER": lambda: (
         bool(int(os.environ["VLLM_USE_FLASHINFER_SAMPLER"]))
         if "VLLM_USE_FLASHINFER_SAMPLER" in os.environ
+        # Windows has no flashinfer wheel; the unconditional `import
+        # flashinfer` in vllm.v1.attention.backends.flashinfer (triggered
+        # by the default-True path) raises ModuleNotFoundError. Default
+        # to False on Windows so the Triton fallback is used instead.
+        else (False if sys.platform == "win32" else True)
+    ),
+    # Whether to use FlashInfer's radix top-k for the vocab-parallel top-k in
+    # LogitsProcessor, which speculative drafters call to pick candidates.
+    # Enabled by default; 0 forces torch.topk. FlashInfer's top-k JIT does not
+    # build under MSVC, so on Windows with flashinfer installed this has to be
+    # 0, otherwise the engine fails while it warms the drafter up.
+    "VLLM_USE_FLASHINFER_TOPK": lambda: (
+        bool(int(os.environ["VLLM_USE_FLASHINFER_TOPK"]))
+        if "VLLM_USE_FLASHINFER_TOPK" in os.environ
         else True
     ),
     # Pipeline stage partition strategy

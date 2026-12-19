@@ -173,6 +173,9 @@ def get_tcp_uri(ip: str, port: int) -> str:
 
 
 def get_open_zmq_ipc_path() -> str:
+    if sys.platform == "win32":
+        from vllm.utils.network_utils import get_open_port
+        return f"tcp://127.0.0.1:{get_open_port()}"
     base_rpc_path = envs.VLLM_RPC_BASE_PATH
     return f"ipc://{base_rpc_path}/{uuid4()}"
 

@@ -24,6 +24,8 @@ logger = logging.getLogger(__name__)
 
 # O_DIRECT is Linux-specific and not available on macOS
 O_DIRECT = getattr(os, "O_DIRECT", 0)
+# O_BINARY prevents Windows CRT text-mode translation and Ctrl-Z EOF handling.
+O_BINARY = getattr(os, "O_BINARY", 0)
 
 # Thread-local storage for unique temporary file suffixes
 _thread_local = threading.local()
@@ -48,6 +50,13 @@ def probe_o_direct(directory: str) -> bool:
     failing on every block.
     """
     if not O_DIRECT:
+        if os.name == "nt" and _HAS_FSIO_C:
+            try:
+                from vllm.fs_io_C import probe_direct_io as _probe_direct_io_C
+
+                return bool(_probe_direct_io_C(directory))
+            except Exception:
+                return False
         return False
     path = os.path.join(directory, f".o_direct_probe{_get_tmp_suffix()}")
     page = mmap.mmap(-1, mmap.PAGESIZE)
@@ -110,7 +119,7 @@ def _store_block(
     try:
         fd = os.open(
             tmp_path,
-            os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_TRUNC | o_direct,
+            os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_TRUNC | o_direct | O_BINARY,
             0o644,
         )
         try:
@@ -153,9 +162,21 @@ def _load_block(
     o_direct = O_DIRECT if use_o_direct else 0
 
     try:
-        fd = os.open(source_path, os.O_RDONLY | o_direct)
-        bytes_read = os.readv(fd, [view_slice])
+        fd = os.open(source_path, os.O_RDONLY | o_direct | O_BINARY)
+        if hasattr(os, "readv"):
+            bytes_read = os.readv(fd, [view_slice])
+        else:
+            bytes_read = 0
+            while bytes_read < block_size:
+                data = os.read(fd, block_size - bytes_read)
+                if not data:
+                    break
+                next_offset = bytes_read + len(data)
+                view_slice[bytes_read:next_offset] = data
+                bytes_read = next_offset
         if bytes_read < block_size:
+            os.close(fd)
+            fd = None
             # A failure to remove must not mask the short-read error below.
             try:
                 os.remove(source_path)

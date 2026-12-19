@@ -1,3 +1,4 @@
+#include <cmath>  // NAN for CUTLASS tensor_fill.h on MSVC
 /*
  * Copyright (c) 2025, NVIDIA CORPORATION.  All rights reserved.
  *

@@ -36,6 +36,7 @@ from vllm.v1.kv_cache_interface import KVCacheSpec, MambaSpec
 
 from ..common.ops.ple import ple_conv, ple_gate
 from .ngram_embedding import Qwen4ExpNGramEmbedding
+from .ops.hc import grouped_gemma_rmsnorm
 
 
 class Qwen4ExpPLEGroupedNorm(nn.Module):
@@ -57,6 +58,22 @@ class Qwen4ExpPLEGroupedNorm(nn.Module):
         self.weight = nn.Parameter(torch.zeros(hidden_size, dtype=dtype))
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        # Fused PDL-enabled Triton grouped Gemma RMSNorm on CUDA (replaces 6
+        # eager PyTorch ops per call while keeping identical FP32 math).
+        if (
+            hidden_states.is_cuda
+            and hidden_states.ndim == 2
+            and hidden_states.stride(1) == 1
+            and self.weight.is_contiguous()
+        ):
+            num_groups = (
+                1
+                if self.group_size is None
+                else hidden_states.shape[-1] // self.group_size
+            )
+            return grouped_gemma_rmsnorm(
+                hidden_states, self.weight, self.eps, num_groups
+            )
         input_dtype = hidden_states.dtype
         hidden_states = hidden_states.float()
         if self.group_size is None:

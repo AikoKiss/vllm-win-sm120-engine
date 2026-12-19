@@ -651,6 +651,30 @@ struct TopkConstants {
 };
 }  // namespace detail
 
+// The platform branch lives here, outside DISPATCH_HASH: a preprocessor
+// directive inside a macro argument list does not survive the conforming
+// preprocessor (MSVC /Zc:preprocessor expands _WIN32 to 1 inside it, so the
+// nested "#if !defined(_WIN32)" would become "#if !defined(1)").
+template <typename KernelFn, typename... Args>
+inline void topkSoftplusSqrtLaunch(KernelFn kernel, dim3 grid, dim3 block,
+                                   cudaStream_t stream, Args... args) {
+#if !defined(USE_ROCM) && !defined(_WIN32)
+  cudaLaunchConfig_t config = {};
+  config.gridDim = grid;
+  config.blockDim = block;
+  config.dynamicSmemBytes = 0;
+  config.stream = stream;
+  cudaLaunchAttribute attrs[1];
+  attrs[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+  attrs[0].val.programmaticStreamSerializationAllowed = 1;
+  config.numAttrs = 1;
+  config.attrs = attrs;
+  cudaLaunchKernelEx(&config, kernel, args...);
+#else
+  kernel<<<grid, block, 0, stream>>>(args...);
+#endif
+}
+
 #define DISPATCH_HASH(use_hash, USE_HASH, ...)                                 \
   if (use_hash) {                                                              \
     const bool USE_HASH = true;                                                \
@@ -688,28 +712,11 @@ void topkGatingSoftplusSqrtLauncherHelper(
         &topkGatingSoftplusSqrt<VPT, EXPERTS, WARPS_PER_TB, BYTES_PER_LDG,
                                 WARP_SIZE_PARAM, USE_HASH, IndType, HashIndType,
                                 InputType>;
-#ifndef USE_ROCM
-    cudaLaunchConfig_t config = {};
-    config.gridDim = num_blocks;
-    config.blockDim = block_dim;
-    config.dynamicSmemBytes = 0;
-    config.stream = stream;
-    cudaLaunchAttribute attrs[1];
-    attrs[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
-    attrs[0].val.programmaticStreamSerializationAllowed = 1;
-    config.numAttrs = 1;
-    config.attrs = attrs;
-    cudaLaunchKernelEx(&config, kernel, input, finished, output, num_rows,
-                       indices, source_row, k, start_expert, end_expert,
-                       renormalize, routed_scaling_factor, correction_bias,
-                       input_ids, tid2eid, is_padding, bias_vl,
-                       image_sentinel_lo);
-#else
-    kernel<<<num_blocks, block_dim, 0, stream>>>(
-        input, finished, output, num_rows, indices, source_row, k, start_expert,
-        end_expert, renormalize, routed_scaling_factor, correction_bias,
-        input_ids, tid2eid, is_padding, bias_vl, image_sentinel_lo);
-#endif
+    topkSoftplusSqrtLaunch(
+        kernel, dim3(num_blocks), block_dim, stream, input, finished, output,
+        num_rows, indices, source_row, k, start_expert, end_expert, renormalize,
+        routed_scaling_factor, correction_bias, input_ids, tid2eid, is_padding,
+        bias_vl, image_sentinel_lo);
   })
 }
 

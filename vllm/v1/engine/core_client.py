@@ -139,6 +139,10 @@ class EngineCoreClient(ABC):
             )
 
         if multiprocess_mode and not asyncio_mode:
+            if sys.platform == "win32":
+                # Windows doesn't support fork or IPC sockets reliably,
+                # fall back to in-process engine core
+                return InprocClient(vllm_config, executor_class, log_stats)
             return SyncMPClient(
                 vllm_config,
                 executor_class,

@@ -156,6 +156,12 @@ SecondaryTierFactory.register_tier(
 )
 
 SecondaryTierFactory.register_tier(
+    "netkv",
+    "vllm.v1.kv_offload.tiering.netkv.manager",
+    "NetworkKVTierManager",
+)
+
+SecondaryTierFactory.register_tier(
     "p2p",
     "vllm.v1.kv_offload.tiering.p2p.manager",
     "P2PSecondaryTierManager",

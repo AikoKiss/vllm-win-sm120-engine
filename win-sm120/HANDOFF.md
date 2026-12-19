@@ -1,0 +1,62 @@
+# Handoff — `vllm-win-sm120-engine` (Private Full-Source Fork)
+
+_Snapshot: 2026-12-18. See [README.md](README.md) for the full feature and benchmark summary._
+
+## Git Remotes & Branching
+
+- **`origin`:** `https://github.com/AikoKiss/vllm-win-sm120-engine.git` (private full-source engine repo, branch `main`)
+- **`upstream`:** `https://github.com/vllm-project/vllm.git` (base commit `62d4bc3`)
+- Inspect all custom engine changes vs upstream vLLM anytime with:
+  ```powershell
+  git diff 62d4bc3..HEAD --stat
+  ```
+
+## Where Things Live on the Workstation
+
+| Component | Path |
+|---|---|
+| Full-source engine git repo | `C:\Users\lenha\.gemini\antigravity\scratch\vllm-win-sm120\vllm-source` |
+| Python 3.13 venv (installed wheel/site-packages) | `C:\Users\lenha\.gemini\antigravity\scratch\vllm-win-sm120\.venv` |
+| Local-only build dependencies (not in git) | `..\directstorage\`, `..\tools\bin\protoc.exe`, `..\cuda-shim\cuda.h` |
+| Outer public patch repo (decoupled, Dec 15 snapshot) | `C:\Users\lenha\.gemini\antigravity\scratch\vllm-win-sm120` |
+
+> **Important:** Whenever editing Python files in `vllm-source\vllm\`, keep `.venv\Lib\site-packages\vllm\` synced (or rebuild & reinstall the wheel via `build_vllm_sm120.bat`).
+
+## Rebuilding Extensions / Wheel
+
+Prerequisites (local-only, outside git):
+- VS 2022 BuildTools (`vcvarsall.bat x64`), CUDA 13.4, Python 3.13 venv (`..\.venv`), `uv`, Rust (`~\.cargo\bin` optional).
+- `..\directstorage\`: extracted Microsoft.Direct3D.DirectStorage 1.4.0 NuGet package (`dstorage*.dll` copied into `vllm\` at build time, gitignored).
+- `..\tools\bin\protoc.exe`: protoc 37.0 win64.
+- `..\cuda-shim\cuda.h`: CUDA 13.4 `include\cuda.h` patched with `win-sm120\cuda-shim-cuda.h.patch` (`CUtensorMap` `alignas(128)` → `alignas(64)`).
+
+Build from the workspace root (`C:\Users\lenha\.gemini\antigravity\scratch\vllm-win-sm120`):
+```powershell
+.\build_vllm_sm120.bat
+uv pip install --python .\.venv\Scripts\python.exe --reinstall --no-deps .\dist\vllm-0.34.0-cp313-cp313-win_amd64.whl
+```
+
+## Key Custom Engine Files (beyond upstream `62d4bc3`)
+
+| Area | Files |
+|---|---|
+| Build & Windows patches | `CMakeLists.txt`, `cmake/utils.cmake`, `cutlass-windows.patch`, `cutlass-windows-sm120.patch`, `vllm-flash-attn-cutlass-windows.patch`, `build-034-win.bat` |
+| Mistral 5 Nano / SM120a MXFP4-MXFP8 & GDP | `csrc/quantization/fp4/mxfp4_mxfp8_sm120.cuh`, `vllm/models/mistral/mistral_large5/nvidia/*`, `vllm/utils/sm120_mqa_logits.py`, `vllm/v1/kv_cache_interface.py`, `vllm/v1/worker/gpu/model_runner.py`, `vllm/tokenizers/mistral.py` |
+| Basalt NVFP4 / Screened LM Head / HC | `csrc/quantization/fp4/nvfp4_basalt_sm120.cu`, `csrc/quantization/bf16_screened_lm_head.cu`, `csrc/qwen4_exp/hc_up_gate_mix_sm120.cu`, `csrc/core/pdl.cuh`, `vllm/model_executor/layers/fused_moe/experts/cutlass_moe.py` |
+| Glimmer 1.5 & Qwen4 + DFlash 2 | `vllm/model_executor/models/muse_glimmer.py`, `vllm/models/qwen4_exp/nvidia/*`, `vllm/v1/attention/ops/multi_turboquant_kv.py` |
+| DirectStorage / IoRing PLE | `csrc/ple_direct_win.cpp`, `vllm/models/qwen4_exp/nvidia/{ple_direct_storage,ngram_embedding}.py` |
+| 100GbE Network KV & Tiering | `csrc/fs_io.cpp`, `csrc/net_kv_win.cpp`, `vllm/v1/kv_offload/tiering/{kv_codec.py,netkv/manager.py}`, `vllm/v1/kv_offload/cpu/policies/sensitivity.py`, `win-sm120/truenas-kv-server/` |
+
+## Runtime Knobs
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `VLLM_WIN_NATIVE_SM120` | `1` (build) | Enable native SM120a CUTLASS & custom CUDA kernels on Windows. |
+| `VLLM_WIN_BASALT_NVFP4` | `1` | `0` falls back to stock W4A4 CUTLASS NVFP4 paths for A/B checks. |
+| `VLLM_PLE_IO_BACKEND` | — | `direct_gpu` (`dstorage_gpu` on WDDM, zero-copy `ioring_mt` on MCDM) or `auto`. |
+| `VLLM_PLE_DIRECT_SLAB_DIR(S)` | — | Slab dir or `;`-separated list for `striped` / `mirrored`. |
+| `VLLM_PLE_IO_THREADS_PER_DRIVE` | — | IoRing workers per NVMe drive (up to 8). |
+| `VLLM_PLE_HOT_CACHE_MB` | — | `VirtualLock`'d CLOCK hot-row cache size in MiB. |
+| `VLLM_PLE_HEDGE_US` / `VLLM_PLE_HEDGE_MAX_BATCH` | — / `64` | Mirrored straggler hedge; above cap uses 50/50 load balance. |
+| `VLLM_PLE_ASYNC_PREFETCH` | — | `1` overlaps PLE reads behind Layers 0–1. |
+| `VLLM_KV_TIER_SINK_TOKENS` / `_TAIL_TOKENS` / `_HOT_REUSE` | `1024` / `2048` / `2` | Sensitivity eviction bands. |

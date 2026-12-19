@@ -738,6 +738,18 @@ def fp8_fp4_mqa_logits(
     """
     _lazy_init()
     if _fp8_fp4_mqa_logits_impl is None:
+        if current_platform.is_cuda():
+            from vllm.utils.sm120_mqa_logits import triton_fp8_mqa_logits
+
+            return triton_fp8_mqa_logits(
+                q,
+                kv,
+                weights,
+                cu_seqlen_ks,
+                cu_seqlen_ke,
+                max_seqlen_k,
+                logits_dtype=logits_dtype,
+            )
         return _missing()
     return _fp8_fp4_mqa_logits_impl(
         q,
@@ -795,6 +807,8 @@ def get_paged_mqa_logits_metadata(
     """
     _lazy_init()
     if _get_paged_mqa_logits_metadata_impl is None:
+        if current_platform.is_cuda():
+            return torch.empty((0,), dtype=torch.int32, device=context_lens.device)
         return _missing()
     next_n = context_lens.shape[1] if context_lens.dim() == 2 else 1
     num_slots = _paged_mqa_logits_schedule_slots(num_sms, next_n)
@@ -849,6 +863,20 @@ def fp8_fp4_paged_mqa_logits(
     """
     _lazy_init()
     if _fp8_fp4_paged_mqa_logits_impl is None:
+        if current_platform.is_cuda():
+            from vllm.utils.sm120_mqa_logits import triton_fp8_paged_mqa_logits
+
+            return triton_fp8_paged_mqa_logits(
+                q,
+                kv_cache,
+                weights,
+                context_lens,
+                block_tables,
+                schedule_metadata,
+                max_model_len=max_model_len,
+                logits_dtype=logits_dtype,
+                indices=indices,
+            )
         return _missing()
     # DeepGEMM asserts block_tables.stride(-1)==1. A trailing size-1 dim
     # (e.g. block_table shape [B,1] for short seqs under a large block_size)

@@ -2,10 +2,13 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """CUTLASS based Fused MoE kernels."""
 
+import os
+
 import torch
 
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
 from vllm import _custom_ops as ops
+from vllm import envs
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.activation import (
     ApplyMoEActivationConfig,
@@ -598,6 +601,48 @@ def run_cutlass_moe_fp4(
     topk = topk_ids.size(1)
     out_dtype = a.dtype
     num_topk = topk_ids.size(1)
+
+    # Basalt-inspired SM120 W4A16 2-kernel PDL MoE decode fast path:
+    # avoids shuffle_rows, activation FP4 quantization, and CUTLASS 128x128x128
+    # tile padding for small decode batches (strictly lossless / higher
+    # precision than W4A4 decode).
+    if (
+        1 <= m <= 32
+        and is_gated
+        and activation == MoEActivation.SILU
+        and (activation_config is None or activation_config.clamp_limit is None)
+        and k % 64 == 0
+        and n % 64 == 0
+        and a.is_contiguous()
+        and w1_fp4.is_contiguous()
+        and w2_fp4.is_contiguous()
+        and w1_blockscale.is_contiguous()
+        and w2_blockscale.is_contiguous()
+        and current_platform.is_device_capability_family(120)
+        and not envs.VLLM_BATCH_INVARIANT
+        and os.getenv("VLLM_WIN_BASALT_NVFP4", "1") != "0"
+        and hasattr(torch.ops._C, "nvfp4_w4a16_moe_sm120")
+    ):
+        w1_gscale = (w1_alphas * a1_gscale).to(torch.float32).contiguous()
+        w2_gscale = (w2_alphas * a2_gscale).to(torch.float32).contiguous()
+        tw_f32 = topk_weights.to(torch.float32).contiguous()
+        tids = topk_ids.contiguous()
+        inter = _resize_cache(workspace2, (m * num_topk, n))
+        torch.ops._C.nvfp4_w4a16_moe_sm120(
+            output,
+            inter,
+            a,
+            w1_fp4,
+            w1_blockscale,
+            w1_gscale,
+            w2_fp4,
+            w2_blockscale,
+            w2_gscale,
+            tw_f32,
+            tids,
+            apply_router_weight_on_input,
+        )
+        return
 
     expert_offsets = torch.empty((e + 1), dtype=torch.int32, device=device)
     blockscale_offsets = torch.empty((e + 1), dtype=torch.int32, device=device)

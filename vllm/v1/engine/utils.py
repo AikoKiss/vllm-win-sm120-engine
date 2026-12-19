@@ -3,6 +3,7 @@
 
 import contextlib
 import os
+import sys
 import threading
 import weakref
 from collections.abc import Callable, Iterator, Sequence
@@ -1425,23 +1426,45 @@ def wait_for_engine_startup(
     # the other engines' hashes are compared with.
     reference_config_hash: tuple[int, str | None] | None = None
 
+    # Windows process HANDLEs cannot be registered as ZeroMQ sockets.
+    poll_sentinels = sys.platform != "win32"
     # 1. Engine processes
-    if isinstance(launch.engine_manager, CoreEngineProcManager):
+    if poll_sentinels and isinstance(launch.engine_manager, CoreEngineProcManager):
         for sentinel in launch.engine_manager.sentinels():
             poller.register(sentinel, zmq.POLLIN)
     # 2. DP Coordinator process, if present
     coord_process = launch.coordinator.proc if launch.coordinator else None
-    if coord_process is not None:
+    if poll_sentinels and coord_process is not None:
         poller.register(coord_process.sentinel, zmq.POLLIN)
     # 3. Watched frontend processes, if any
     frontend_process_by_fd: dict[int, FrontendProcess] = {}
     for proc in launch.watched_frontend_processes:
         fd = proc.sentinel if isinstance(proc.sentinel, int) else proc.sentinel.fileno()
         frontend_process_by_fd[fd] = proc
-        poller.register(fd, zmq.POLLIN)
+        if poll_sentinels:
+            poller.register(fd, zmq.POLLIN)
 
     while any(conn_pending) or any(start_pending):
         events = poller.poll(STARTUP_POLL_PERIOD_MS)
+        if not poll_sentinels:
+            finished = (
+                launch.engine_manager.finished_procs()
+                if isinstance(launch.engine_manager, CoreEngineProcManager)
+                else {}
+            )
+            if coord_process is not None and coord_process.exitcode is not None:
+                finished[coord_process.name] = coord_process.exitcode
+            failed_frontends = {
+                proc.name: proc.exitcode
+                for proc in launch.watched_frontend_processes
+                if proc.exitcode is not None
+            }
+            if finished or failed_frontends:
+                raise RuntimeError(
+                    "Engine core initialization failed. See root cause above. "
+                    f"Failed core proc(s): {finished}, "
+                    f"failed frontend proc(s): {failed_frontends}"
+                )
         if not events:
             if any(conn_pending):
                 logger.debug(
