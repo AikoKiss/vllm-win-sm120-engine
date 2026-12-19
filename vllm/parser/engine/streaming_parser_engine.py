@@ -37,10 +37,20 @@ class _DropInfo:
     extra_token_ids: dict[int, str]
 
 
+_DROP_INFO_CACHE: dict[tuple[int, int], _DropInfo | None] = {}
+
+
 def _build_drop_info(
     config: ParserEngineConfig,
     tokenizer,
 ) -> _DropInfo | None:
+    # Cache compiled special-token drop regexes per (config, tokenizer) pair.
+    # Large-vocab tokenizers (e.g. Mistral Tekken with ~1000 special tokens)
+    # otherwise re-compile ~1000 regex patterns (~245 ms CPU) on EVERY chat request.
+    cache_key = (id(config), id(tokenizer))
+    if cache_key in _DROP_INFO_CACHE:
+        return _DROP_INFO_CACHE[cache_key]
+
     try:
         special_tokens: list[str] = list(tokenizer.all_special_tokens)
         special_ids: list[int] = list(tokenizer.all_special_ids)
@@ -48,6 +58,8 @@ def _build_drop_info(
         return None
 
     if not special_tokens:
+        if len(_DROP_INFO_CACHE) < 128:
+            _DROP_INFO_CACHE[cache_key] = None
         return None
 
     configured_texts = (
@@ -64,6 +76,8 @@ def _build_drop_info(
             drop_texts.add(text)
 
     if not drop_texts:
+        if len(_DROP_INFO_CACHE) < 128:
+            _DROP_INFO_CACHE[cache_key] = None
         return None
 
     import regex as re
@@ -81,10 +95,13 @@ def _build_drop_info(
     all_terminal_defs = list(config.terminal_defs) + drop_terminal_defs
     lexer_shape = LexerShape(all_terminal_defs)
 
-    return _DropInfo(
+    info = _DropInfo(
         lexer_shape=lexer_shape,
         extra_token_ids=extra_token_ids,
     )
+    if len(_DROP_INFO_CACHE) < 128:
+        _DROP_INFO_CACHE[cache_key] = info
+    return info
 
 
 class StreamingParserEngine:

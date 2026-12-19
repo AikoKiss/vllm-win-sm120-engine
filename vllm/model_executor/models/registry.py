@@ -1188,10 +1188,18 @@ class _LazyRegisteredModel(_BaseRegisteredModel):
                     self.class_name,
                 )
 
-        # Performed in another process to avoid initializing CUDA
-        mi = _run_in_subprocess(
-            lambda: _ModelInfo.from_model_cls(self.load_model_cls())
-        )
+        # On Linux, inspect in another process to avoid initializing CUDA before
+        # fork(). Windows always uses spawn() (never fork()), so in-process
+        # inspection avoids 10s+ Python subprocess cold-start per model class.
+        if (
+            sys.platform == "win32"
+            and os.getenv("VLLM_WIN_INSPECT_IN_SUBPROCESS", "0") != "1"
+        ):
+            mi = _ModelInfo.from_model_cls(self.load_model_cls())
+        else:
+            mi = _run_in_subprocess(
+                lambda: _ModelInfo.from_model_cls(self.load_model_cls())
+            )
         logger.debug(
             "Loaded model info for class %s.%s", self.module_name, self.class_name
         )

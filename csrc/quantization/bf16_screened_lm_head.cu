@@ -139,7 +139,7 @@ __global__ void __launch_bounds__(256)
 //   ws_max_lb[M]       : uint32_t (ordered float, initialized to 0)
 //   ws_cand_count[M]   : uint32_t (initialized to 0)
 //   ws_cand_ids[M * MAX_CAND] : int32_t
-constexpr int kMaxCandPerRow = 4096;
+constexpr int kMaxCandPerRow = 16384;
 
 __global__ void __launch_bounds__(256)
     compute_x_norm_and_init_kernel(const __nv_bfloat16* __restrict__ x,
@@ -288,31 +288,48 @@ __global__ void __launch_bounds__(256)
   }
 }
 
-// Stage 3: Exact BF16 dot product on the tiny candidate set (< 20 rows!)
-// and bitwise-exact lowest-ID argmax reduction.
+// Stage 3a: Parallel exact BF16 dot product over candidates (or full vocab on
+// overflow) across `gridDim.x` CTAs per row (64 CTAs on SM120a).
+// Normal case (cand_count <= 16): CTAs 1..63 exit immediately in <0.5 us.
+// Overflow case (cand_count > kMaxCandPerRow): all 64 CTAs (512 warps) scan V
+// in parallel (~0.9 ms instead of ~30 ms on 1 SM), storing partials in dead ws_ub.
 __global__ void __launch_bounds__(256)
-    refine_exact_bf16_argmax_kernel(
+    refine_exact_bf16_argmax_parallel_kernel(
         const __nv_bfloat16* __restrict__ x,
         const __nv_bfloat16* __restrict__ w_bf16,
         const uint32_t* __restrict__ cand_count,
-        const int32_t* __restrict__ cand_ids, int64_t* __restrict__ out_ids,
-        float* __restrict__ out_vals, int M, int V, int H) {
-  // 1 CTA per batch row m (8 warps process candidates in parallel)
-  const int m = blockIdx.x;
+        const int32_t* __restrict__ cand_ids, float* __restrict__ partial_buf,
+        int M, int V, int H) {
+  const int cta = blockIdx.x;
+  const int m = blockIdx.y;
   if (m >= M) return;
+
+  const uint32_t raw_cnt = cand_count[m];
+  const bool overflow = (raw_cnt > kMaxCandPerRow);
+  const int total = overflow ? V : static_cast<int>(raw_cnt);
+
+  float* p_vals = partial_buf + static_cast<int64_t>(m) * V;
+  int32_t* p_ids = reinterpret_cast<int32_t*>(p_vals + gridDim.x);
+
+  // Fast exit for idle CTAs in the common small-candidate case.
+  if (cta * 8 >= total) {
+    if (threadIdx.x == 0) {
+      p_vals[cta] = -FLT_MAX;
+      p_ids[cta] = -1;
+    }
+    return;
+  }
 
   const int warp = threadIdx.x >> 5;
   const int lane = threadIdx.x & 31;
   const __nv_bfloat16* x_row = x + static_cast<int64_t>(m) * H;
-  const uint32_t raw_cnt = cand_count[m];
-  const bool overflow = (raw_cnt > kMaxCandPerRow);
-  const int total = overflow ? V : static_cast<int>(raw_cnt);
   const int32_t* ids = cand_ids + static_cast<int64_t>(m) * kMaxCandPerRow;
 
   float best_val = -FLT_MAX;
-  int best_id = 0;
+  int best_id = -1;
+  const int stride = gridDim.x * 8;
 
-  for (int c = warp; c < total; c += 8) {
+  for (int c = cta * 8 + warp; c < total; c += stride) {
     const int v = overflow ? c : ids[c];
     const __nv_bfloat16* w_row = w_bf16 + static_cast<int64_t>(v) * H;
     float dot = 0.0f;
@@ -333,7 +350,7 @@ __global__ void __launch_bounds__(256)
     }
     dot = warp_reduce_sum(dot);
     if (lane == 0) {
-      if (dot > best_val || (dot == best_val && v < best_id)) {
+      if (best_id < 0 || dot > best_val || (dot == best_val && v < best_id)) {
         best_val = dot;
         best_id = v;
       }
@@ -349,15 +366,67 @@ __global__ void __launch_bounds__(256)
   __syncthreads();
   if (threadIdx.x == 0) {
     float fv = -FLT_MAX;
-    int fid = 0;
+    int fid = -1;
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
-      if (s_val[i] > fv || (s_val[i] == fv && s_id[i] < fid)) {
+      if (s_id[i] >= 0 &&
+          (fid < 0 || s_val[i] > fv || (s_val[i] == fv && s_id[i] < fid))) {
         fv = s_val[i];
         fid = s_id[i];
       }
     }
-    out_ids[m] = static_cast<int64_t>(fid);
+    p_vals[cta] = fv;
+    p_ids[cta] = fid;
+  }
+}
+
+// Stage 3b: Reduce `num_ctas` (<= 64) partial (val, id) results per row with
+// bitwise-exact lowest-ID tie-breaking.
+__global__ void __launch_bounds__(64)
+    refine_exact_bf16_argmax_reduce_kernel(const float* __restrict__ partial_buf,
+                                           int64_t* __restrict__ out_ids,
+                                           float* __restrict__ out_vals, int M,
+                                           int V, int num_ctas) {
+  const int m = blockIdx.x;
+  if (m >= M) return;
+  const float* p_vals = partial_buf + static_cast<int64_t>(m) * V;
+  const int32_t* p_ids = reinterpret_cast<const int32_t*>(p_vals + num_ctas);
+
+  const int tid = threadIdx.x;
+  float v = -FLT_MAX;
+  int id = -1;
+  if (tid < num_ctas) {
+    v = p_vals[tid];
+    id = p_ids[tid];
+  }
+
+  // Warp-level reduce across 2 warps (64 threads)
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {
+    float ov = __shfl_xor_sync(0xffffffffu, v, off);
+    int oi = __shfl_xor_sync(0xffffffffu, id, off);
+    if (oi >= 0 && (id < 0 || ov > v || (ov == v && oi < id))) {
+      v = ov;
+      id = oi;
+    }
+  }
+
+  __shared__ float s_v[2];
+  __shared__ int s_i[2];
+  if ((tid & 31) == 0) {
+    s_v[tid >> 5] = v;
+    s_i[tid >> 5] = id;
+  }
+  __syncthreads();
+  if (tid == 0) {
+    float fv = s_v[0];
+    int fid = s_i[0];
+    if (s_i[1] >= 0 &&
+        (fid < 0 || s_v[1] > fv || (s_v[1] == fv && s_i[1] < fid))) {
+      fv = s_v[1];
+      fid = s_i[1];
+    }
+    out_ids[m] = static_cast<int64_t>(fid >= 0 ? fid : 0);
     if (out_vals != nullptr) out_vals[m] = fv;
   }
 }
@@ -1094,12 +1163,20 @@ void bf16_screened_lm_head_argmax(
       static_cast<const float*>(ws_ub.data_ptr()), max_lb_ptr, cand_cnt_ptr,
       static_cast<int32_t*>(ws_cand_ids.data_ptr()), M, V);
 
-  vllm::basalt_lmhead::refine_exact_bf16_argmax_kernel<<<M, 256, 0, stream>>>(
+  // Reuse dead ws_ub[m*V .. m*V + 2*refine_ctas - 1] for parallel partials
+  // (zero extra VRAM, zero ABI change; 64 CTAs -> ~0.9 ms on overflow vs ~30 ms).
+  int refine_ctas = min(64, max(1, V / 2));
+  vllm::basalt_lmhead::refine_exact_bf16_argmax_parallel_kernel<<<
+      dim3(refine_ctas, M), 256, 0, stream>>>(
       static_cast<const __nv_bfloat16*>(x.data_ptr()),
       static_cast<const __nv_bfloat16*>(w_bf16.data_ptr()), cand_cnt_ptr,
       static_cast<const int32_t*>(ws_cand_ids.data_ptr()),
-      static_cast<int64_t*>(out_ids.data_ptr()),
-      static_cast<float*>(out_vals.data_ptr()), M, V, H);
+      static_cast<float*>(ws_ub.data_ptr()), M, V, H);
+  vllm::basalt_lmhead::refine_exact_bf16_argmax_reduce_kernel<<<
+      M, 64, 0, stream>>>(static_cast<const float*>(ws_ub.data_ptr()),
+                          static_cast<int64_t*>(out_ids.data_ptr()),
+                          static_cast<float*>(out_vals.data_ptr()), M, V,
+                          refine_ctas);
 
   STD_TORCH_CHECK(cudaGetLastError() == cudaSuccess,
                   "bf16_screened_lm_head_argmax launch failed");

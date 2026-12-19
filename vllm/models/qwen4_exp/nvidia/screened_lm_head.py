@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import torch
 
-_MAX_CAND_PER_ROW = 4096
+_MAX_CAND_PER_ROW = 16384
 
 
 class ScreenedBF16LMHead:

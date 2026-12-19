@@ -12,6 +12,12 @@ def main() -> None:
     os.environ.setdefault("TORCHINDUCTOR_CACHE_DIR", r"D:\t")
     os.environ.setdefault("TRITON_CACHE_DIR", r"D:\tr")
     os.environ.setdefault("TRITON_DEFAULT_FP_FUSION", "1")
+    # Proactively reclaim PyTorch caching-allocator blocks before Windows MCDM
+    # hits free=0 and spills VRAM allocations to Shared System RAM over PCIe.
+    os.environ.setdefault(
+        "PYTORCH_CUDA_ALLOC_CONF",
+        "garbage_collection_threshold:0.8,max_split_size_mb:128",
+    )
 
     spec_config = {
         "method": "mtp",
@@ -20,6 +26,8 @@ def main() -> None:
     comp_config = {
         "mode": 0,
         "cudagraph_mode": "FULL_DECODE_ONLY",
+        "decode_cudagraph_capture_request_sizes": [1, 2, 4, 8, 12, 16],
+        "prefill_cudagraph_capture_token_sizes": [1, 2, 4, 8, 16, 32, 64],
     }
 
     sys.argv = [
@@ -41,9 +49,11 @@ def main() -> None:
         "--dtype",
         "bfloat16",
         "--gpu-memory-utilization",
-        "0.95",
+        "0.93",
         "--max-num-seqs",
-        "128",
+        "16",
+        "--max-num-batched-tokens",
+        "4096",
         "--max-model-len",
         "1048576",
         "--reasoning-parser",

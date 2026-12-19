@@ -1,0 +1,15 @@
+[package]
+name = "vllm-rust-serve"
+version = "0.1.0"
+edition = "2021"
+description = "Low-latency native Rust HTTP/1.1 + SSE serving frontend with live WDDM/NVML telemetry for vllm-win-sm120"
+
+[dependencies]
+vllm-cuda-rt = { path = "../vllm-cuda-rt" }
+bytes = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["full"] }
+hyper-util = { version = "0.1", features = ["full"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }

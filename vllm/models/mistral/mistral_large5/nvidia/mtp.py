@@ -45,8 +45,160 @@ from vllm.models.mistral.mistral_large5.nvidia.sparse_mqa import (
     MistralSparseMQAAttention,
 )
 from vllm.platforms import current_platform
+from vllm.triton_utils import tl, triton
 
 _MTP_LAYER_WEIGHT = re.compile(r"^mtp_layers\.(\d+)\.(.+)$")
+
+
+@triton.jit
+def _megatron_norm_concat_kernel(
+    embed_ptr,
+    hidden_ptr,
+    norm_e_ptr,
+    norm_h_ptr,
+    out_ptr,
+    embed_stride,
+    hidden_stride,
+    out_stride,
+    DIM: tl.constexpr,
+    COL_START: tl.constexpr,
+    COL_END: tl.constexpr,
+    EPS: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    """Hyperflare-ported fused Megatron RMSNorm(embed) || RMSNorm(hidden)."""
+    row = tl.program_id(0).to(tl.int64)
+    cols = tl.arange(0, BLOCK)
+    mask = cols < DIM
+
+    e = tl.load(embed_ptr + row * embed_stride + cols, mask=mask, other=0.0).to(
+        tl.float32
+    )
+    h = tl.load(hidden_ptr + row * hidden_stride + cols, mask=mask, other=0.0).to(
+        tl.float32
+    )
+    we = tl.load(norm_e_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+    wh = tl.load(norm_h_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+
+    e_var = tl.sum(e * e, axis=0) / DIM
+    h_var = tl.sum(h * h, axis=0) / DIM
+    e_out = (e * tl.rsqrt(e_var + EPS) * we).to(tl.bfloat16)
+    h_out = (h * tl.rsqrt(h_var + EPS) * wh).to(tl.bfloat16)
+
+    e_in_shard = mask & (cols >= COL_START) & (cols < COL_END)
+    tl.store(
+        out_ptr + row * out_stride + (cols - COL_START), e_out, mask=e_in_shard
+    )
+    h_col = cols + DIM
+    h_in_shard = mask & (h_col >= COL_START) & (h_col < COL_END)
+    tl.store(
+        out_ptr + row * out_stride + (h_col - COL_START), h_out, mask=h_in_shard
+    )
+
+
+@triton.jit
+def _residual_add_two_rms_norm_kernel(
+    residual_ptr,
+    routed_ptr,
+    shared_ptr,
+    w_ptr,
+    out_ptr,
+    res_stride,
+    routed_stride,
+    shared_stride,
+    out_stride,
+    DIM: tl.constexpr,
+    EPS: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    """Hyperflare-ported fused residual + (routed + shared) + RMSNorm."""
+    row = tl.program_id(0).to(tl.int64)
+    cols = tl.arange(0, BLOCK)
+    mask = cols < DIM
+    r = tl.load(residual_ptr + row * res_stride + cols, mask=mask, other=0.0).to(
+        tl.float32
+    )
+    a = tl.load(routed_ptr + row * routed_stride + cols, mask=mask, other=0.0).to(
+        tl.float32
+    )
+    b = tl.load(shared_ptr + row * shared_stride + cols, mask=mask, other=0.0).to(
+        tl.float32
+    )
+    ffn_out = (a + b).to(tl.bfloat16).to(tl.float32)
+    updated_bf16 = (r + ffn_out).to(tl.bfloat16)
+    x = updated_bf16.to(tl.float32)
+    w = tl.load(w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+    var = tl.sum(x * x, axis=0) / DIM
+    out = (x * tl.rsqrt(var + EPS) * w).to(tl.bfloat16)
+    tl.store(out_ptr + row * out_stride + cols, out, mask=mask)
+
+
+def _fused_megatron_norm_concat(
+    inputs_embeds: torch.Tensor,
+    hidden_states: torch.Tensor,
+    norm_e_weight: torch.Tensor,
+    norm_h_weight: torch.Tensor,
+    eps: float,
+    col_start: int,
+    col_end: int,
+) -> torch.Tensor:
+    e2 = inputs_embeds.reshape(-1, inputs_embeds.shape[-1]).contiguous()
+    h2 = hidden_states.reshape(-1, hidden_states.shape[-1]).contiguous()
+    m, dim = e2.shape
+    out = torch.empty((m, col_end - col_start), dtype=e2.dtype, device=e2.device)
+    if m == 0:
+        return out
+    block = triton.next_power_of_2(dim)
+    _megatron_norm_concat_kernel[(m,)](
+        e2,
+        h2,
+        norm_e_weight,
+        norm_h_weight,
+        out,
+        e2.stride(0),
+        h2.stride(0),
+        out.stride(0),
+        DIM=dim,
+        COL_START=col_start,
+        COL_END=col_end,
+        EPS=eps,
+        BLOCK=block,
+        num_warps=8 if block >= 2048 else 4,
+    )
+    return out
+
+
+def _fused_residual_add_two_rms_norm(
+    residual: torch.Tensor,
+    routed: torch.Tensor,
+    shared: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+) -> torch.Tensor:
+    r2 = residual.reshape(-1, residual.shape[-1]).contiguous()
+    a2 = routed.reshape(-1, routed.shape[-1]).contiguous()
+    b2 = shared.reshape(-1, shared.shape[-1]).contiguous()
+    m, dim = r2.shape
+    out = torch.empty_like(r2)
+    if m == 0:
+        return out
+    block = triton.next_power_of_2(dim)
+    _residual_add_two_rms_norm_kernel[(m,)](
+        r2,
+        a2,
+        b2,
+        weight,
+        out,
+        r2.stride(0),
+        a2.stride(0),
+        b2.stride(0),
+        out.stride(0),
+        DIM=dim,
+        EPS=eps,
+        BLOCK=block,
+        num_warps=8 if block >= 2048 else 4,
+    )
+    return out
 
 
 def map_ml5_mtp_weight_name(
@@ -105,8 +257,44 @@ class MistralLarge5MTPInputProjection(RowParallelLinear):
     """Project `[inputs_embeds, hidden_states]` -> `hidden_size`."""
 
     def forward(  # type: ignore[override]
-        self, inputs_embeds: torch.Tensor, hidden_states: torch.Tensor
+        self,
+        inputs_embeds: torch.Tensor,
+        hidden_states: torch.Tensor,
+        *,
+        norm_e: RMSNorm | None = None,
+        norm_h: RMSNorm | None = None,
     ) -> torch.Tensor:
+        if (
+            norm_e is not None
+            and norm_h is not None
+            and inputs_embeds.is_cuda
+            and inputs_embeds.dtype == torch.bfloat16
+            and hidden_states.dtype == torch.bfloat16
+        ):
+            hidden_size = inputs_embeds.shape[-1]
+            total_size = 2 * hidden_size
+            if self.input_is_parallel:
+                shard_size = total_size // self.tp_size
+                col_start = self.tp_rank * shard_size
+                col_end = col_start + shard_size
+            else:
+                col_start = 0
+                col_end = total_size
+            proj_in = _fused_megatron_norm_concat(
+                inputs_embeds,
+                hidden_states,
+                norm_e.weight,
+                norm_h.weight,
+                float(norm_e.variance_epsilon),
+                col_start,
+                col_end,
+            )
+            out, _ = super().forward(proj_in)
+            return out
+        if norm_e is not None:
+            assert norm_h is not None
+            inputs_embeds = norm_e(inputs_embeds)
+            hidden_states = norm_h(hidden_states)
         if self.input_is_parallel:
             proj_in = _shard_eagle_inputs(
                 inputs_embeds, hidden_states, self.tp_rank, self.tp_size
@@ -168,7 +356,8 @@ class MistralLarge5MTPDecoderLayer(nn.Module):
         self,
         hidden_states: torch.Tensor,
         residual: torch.Tensor | None,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+        final_norm: RMSNorm | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
         if residual is None:
             residual = hidden_states
             normed_attn = self.input_layernorm(hidden_states)
@@ -186,6 +375,17 @@ class MistralLarge5MTPDecoderLayer(nn.Module):
             else:
                 routed_in = normed_ffn
             routed_out, shared_out = self.mlp(normed_ffn, routed_in, routed_in)
+            if final_norm is not None and residual.is_cuda and residual.dtype == torch.bfloat16:
+                return (
+                    _fused_residual_add_two_rms_norm(
+                        residual,
+                        routed_out,
+                        shared_out,
+                        final_norm.weight,
+                        float(final_norm.variance_epsilon),
+                    ),
+                    None,
+                )
             ffn_out = routed_out + shared_out
         else:
             ffn_out = self.mlp(normed_ffn)
@@ -280,19 +480,21 @@ class MistralLarge5MTPModel(nn.Module):
         del positions
         if inputs_embeds is None:
             inputs_embeds = self.embed_input_ids(input_ids)
-        if self.norm_e is not None:
-            assert self.norm_h is not None
-            inputs_embeds = self.norm_e(inputs_embeds)
-            hidden_states = self.norm_h(hidden_states)
-
-        x = self.eagle_linear(inputs_embeds, hidden_states)
+        x = self.eagle_linear(
+            inputs_embeds,
+            hidden_states,
+            norm_e=self.norm_e,
+            norm_h=self.norm_h,
+        )
         residual: torch.Tensor | None = None
-        for i in range(self.config.num_hidden_layers):
+        num_layers = self.config.num_hidden_layers
+        for i in range(num_layers):
             layer = self.layers[str(self.layer_offset + i)]
-            x, residual = layer(x, residual)
+            is_last = i == num_layers - 1
+            x, residual = layer(x, residual, final_norm=self.norm if is_last else None)
         if residual is not None:
             x, _ = self.norm(x, residual)
-        else:
+        elif num_layers == 0:
             x = self.norm(x)
         return x
 
@@ -404,6 +606,9 @@ class MistralLarge5MTP(nn.Module, SupportsMultiModalEmbeddings):
 
     def is_checkpoint_tensor_used(self, name: str) -> bool:
         return name.startswith("mtp_")
+
+    def is_unused_checkpoint_weight(self, name: str) -> bool:
+        return not name.startswith("mtp_")
 
     def _packed_weights_mapper(self) -> WeightsMapper:
         stacked: dict[str, tuple[str, int | str]] = {}

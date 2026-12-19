@@ -1,0 +1,12 @@
+[package]
+name = "vllm-cuda-rt"
+version = "0.1.0"
+edition = "2021"
+description = "Native Windows SM120a CUDA Driver & WDDM D3DKMT runtime accelerator (inspired by NVIDIA Hyperflare Helios)"
+
+[lib]
+name = "vllm_cuda_rt"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+libloading = "0.8"

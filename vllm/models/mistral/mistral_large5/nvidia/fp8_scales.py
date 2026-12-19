@@ -9,6 +9,8 @@ checkpoint's safetensors headers once during config verification and appends
 unscaled modules to `ModelOptMxFp8Config.exclude_modules`.
 """
 
+from functools import lru_cache
+import json
 from pathlib import Path
 
 from vllm.config import ModelConfig, VllmConfig
@@ -198,10 +200,24 @@ def _has_fp8_weight_scales(
     return bool(scaled)
 
 
+@lru_cache(maxsize=16)
 def _read_tensor_names(checkpoint: str) -> frozenset[str]:
     """Read tensor names from local or object-storage safetensors headers."""
     local_dir = Path(checkpoint)
     if local_dir.is_dir():
+        for index_name in (
+            "consolidated.safetensors.index.json",
+            "model.safetensors.index.json",
+        ):
+            index_path = local_dir / index_name
+            if index_path.is_file():
+                try:
+                    data = json.loads(index_path.read_text(encoding="utf-8"))
+                    weight_map = data.get("weight_map")
+                    if isinstance(weight_map, dict) and weight_map:
+                        return frozenset(weight_map.keys())
+                except Exception:
+                    pass
         local_files = sorted(local_dir.glob("consolidated*.safetensors")) or sorted(
             local_dir.glob("*.safetensors")
         )

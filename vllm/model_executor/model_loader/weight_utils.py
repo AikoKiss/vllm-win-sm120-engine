@@ -1144,28 +1144,29 @@ _ST_DTYPE_TO_TORCH: dict[str, "torch.dtype"] = {
 def _windows_safetensors_iterator(
     st_file: str,
     local_expert_ids: set[int] | None,
+    is_unused_weight: Callable[[str], bool] | None = None,
+    shared_pinned: tuple[list[torch.Tensor], list[memoryview], list[torch.cuda.Event]] | None = None,
 ) -> Generator[tuple[str, torch.Tensor], None, None]:
-    """Read a safetensors file using numpy memory mapping (Windows).
-
-    Windows uses *commit charge* (RAM + pagefile) to back any process
-    allocation. On systems where the pagefile is small or disabled,
-    safetensors' default mmap path and even plain ``torch.empty(nbytes)``
-    allocations fail when fragmentation eats commit budget.
+    """Read a safetensors file efficiently on Windows without commit-charge spikes.
 
     Strategy:
-        1. ``numpy.memmap`` the safetensors file. This uses the file
-           itself as backing storage — no process commit charge.
-        2. For each tensor: build a zero-copy ``torch.from_numpy`` view
-           over the mmap'd bytes (uint8). Reinterpret as the target
-           dtype/shape.
-        3. Copy that view directly to GPU memory before yielding. The
-           downstream weight loader sees a GPU tensor, so its
-           ``.copy_(loaded_weight)`` becomes a GPU→GPU copy and never
-           needs a large CPU staging buffer.
-
-    The temporary GPU buffer is released after the model loader copies
-    it into the persistent param tensor (the next iteration overwrites
-    the reference, Python GC + torch's caching allocator reclaim it).
+        1. Parse the 8-byte safetensors header directly and filter out skipped /
+           unused tensors (e.g. non-`mtp_*` weights during draft load) before
+           touching disk data.
+        2. Fast path (`VLLM_WIN_GPU_CHUNK_LOAD=1`, default on CUDA): group
+           contiguous small tensors into <= 64 MiB chunks, read sequentially
+           with `fp.readinto()` into a reusable double-buffered pinned host
+           ring, async-DMA each 64 MiB chunk to a temporary GPU staging buffer
+           allocated from PyTorch's caching allocator, and yield GPU tensor
+           views (downstream `.copy_()` becomes an async GPU D2D copy, 3x+
+           faster than 60k synchronous pageable H2D copies). Because each chunk
+           uses its own caching-allocator block, any caller that retains a view
+           across chunks keeps that block alive automatically (zero corruption).
+        3. Large tensors (>= 256 MiB): stream in 64 MiB double-buffered pinned
+           chunks directly to GPU.
+        4. PLE n-gram shards (`ngram_embedding.shard_*`), CPU mode, or low-VRAM
+           fallback: zero-copy `numpy.memmap` CPU views with a single hoisted
+           `warnings.catch_warnings()` context.
     """
     import struct
     import numpy as np
@@ -1186,8 +1187,6 @@ def _windows_safetensors_iterator(
         "BOOL":    (torch.bool,  np.dtype(np.bool_), 1),
     }
 
-    # Pick a target device. CUDA_VISIBLE_DEVICES has already filtered
-    # devices, so cuda:0 is the desired GPU.
     target_device = (
         torch.device("cuda", 0) if torch.cuda.is_available()
         else torch.device("cpu")
@@ -1205,108 +1204,224 @@ def _windows_safetensors_iterator(
     data_offset = 8 + header_size
     data_bytes = file_size - data_offset
 
-    mapped = np.memmap(
-        st_file, dtype=np.uint8, mode="r", offset=data_offset,
-        shape=(data_bytes,),
-    )
-
     items = [
         (k, v) for k, v in header.items()
-        if k != "__metadata__" and isinstance(v, dict)
+        if k != "__metadata__"
+        and isinstance(v, dict)
+        and not should_skip_weight(k, local_expert_ids)
+        and (is_unused_weight is None or not is_unused_weight(k))
     ]
+    if not items:
+        return
     items.sort(key=lambda kv: kv[1]["data_offsets"][0])
 
-    # Threshold above which we copy to GPU directly (to avoid the
-    # CPU staging buffer that PyTorch's CPU->GPU copy_() allocates).
-    # Below the threshold we keep the CPU mmap view (zero copy).
     LARGE_TENSOR_BYTES = 256 * 1024 * 1024  # 256 MiB
-    chunk_bytes = 64 * 1024 * 1024  # 64 MiB
+    CHUNK_BYTES = 64 * 1024 * 1024          # 64 MiB
+    MAX_GAP_BYTES = 4 * 1024 * 1024         # 4 MiB max skipped gap in a read batch
+    use_gpu_chunks = (
+        target_device.type == "cuda"
+        and os.getenv("VLLM_WIN_GPU_CHUNK_LOAD", "1") != "0"
+    )
+
     pinned_stages: list[torch.Tensor] | None = None
+    pin_mvs: list[memoryview] | None = None
     stage_events: list[torch.cuda.Event] | None = None
+    owns_pinned = False
+    if shared_pinned is not None:
+        pinned_stages, pin_mvs, stage_events = shared_pinned
+
+    def _ensure_pinned() -> tuple[list[torch.Tensor], list[memoryview], list[torch.cuda.Event]]:
+        nonlocal pinned_stages, pin_mvs, stage_events, owns_pinned
+        if pinned_stages is None:
+            pinned_stages = [
+                torch.empty(CHUNK_BYTES, dtype=torch.uint8, pin_memory=True),
+                torch.empty(CHUNK_BYTES, dtype=torch.uint8, pin_memory=True),
+            ]
+            pin_mvs = [memoryview(p.numpy()) for p in pinned_stages]
+            stage_events = [torch.cuda.Event(), torch.cuda.Event()]
+            owns_pinned = True
+        assert pin_mvs is not None and stage_events is not None
+        return pinned_stages, pin_mvs, stage_events
+
+    mapped: np.memmap | None = None
+
+    def _ensure_mapped() -> np.memmap:
+        nonlocal mapped
+        if mapped is None:
+            mapped = np.memmap(
+                st_file, dtype=np.uint8, mode="r", offset=data_offset,
+                shape=(data_bytes,),
+            )
+        return mapped
+
+    def _yield_cpu_mmap(
+        name: str, start: int, nbytes: int, shape: tuple[int, ...],
+        torch_dtype: torch.dtype, np_dtype: np.dtype | None,
+    ) -> torch.Tensor:
+        m = _ensure_mapped()
+        byte_slice = m[start:start + nbytes]
+        if np_dtype is not None and shape:
+            return torch.from_numpy(byte_slice.view(np_dtype).reshape(shape))
+        t = torch.from_numpy(byte_slice).view(torch_dtype)
+        return t.view(shape)
+
+    def _read_exact(fp: Any, mv: memoryview) -> None:
+        got = 0
+        total = len(mv)
+        while got < total:
+            n = fp.readinto(mv[got:])
+            if not n:
+                raise EOFError(f"{st_file}: unexpected EOF ({got}/{total} bytes)")
+            got += n
 
     try:
-        for name, meta in items:
-            if should_skip_weight(name, local_expert_ids):
-                continue
-            start, end = meta["data_offsets"]
-            nbytes = end - start
-            shape = tuple(meta["shape"])
-            dtype_str = meta["dtype"]
-            if dtype_str not in dtype_table:
-                raise ValueError(
-                    f"{st_file}: unsupported safetensors dtype "
-                    f"{dtype_str} for tensor {name}")
-            torch_dtype, np_dtype, _item_size = dtype_table[dtype_str]
+        with warnings.catch_warnings(), open(st_file, "rb", buffering=0) as raw_fp:
+            warnings.simplefilter("ignore", UserWarning)
+            cur_stream = (
+                torch.cuda.current_stream(target_device)
+                if target_device.type == "cuda"
+                else None
+            )
+            slot = 0
+            slot_used = [False, False]
+            idx = 0
+            n_items = len(items)
 
-            # Zero-copy CPU view over the mmap'd byte slice (suppress benign
-            # PyTorch non-writable NumPy warning since weights are read-only).
-            byte_slice = mapped[start:start + nbytes]
-            with warnings.catch_warnings():
-                warnings.simplefilter("ignore", UserWarning)
-                cpu_u8 = torch.from_numpy(byte_slice)
+            while idx < n_items:
+                name, meta = items[idx]
+                start, end = meta["data_offsets"]
+                nbytes = end - start
+                shape = tuple(meta["shape"])
+                dtype_str = meta["dtype"]
+                if dtype_str not in dtype_table:
+                    raise ValueError(
+                        f"{st_file}: unsupported safetensors dtype "
+                        f"{dtype_str} for tensor {name}")
+                torch_dtype, np_dtype, item_size = dtype_table[dtype_str]
+                is_ple_shard = "ngram_embedding.shard_" in name
 
-            # Keep PLE n-gram shards as zero-copy file-backed CPU mmap views:
-            # disk_offload requires host file pointers (never GPU staging) and
-            # cpu_offload targets pinned CPU RAM (avoiding a CPU->GPU->CPU bounce).
-            is_ple_shard = "ngram_embedding.shard_" in name
-            if (
-                target_device.type == "cuda"
-                and nbytes >= LARGE_TENSOR_BYTES
-                and not is_ple_shard
-            ):
-                # Big tensor: stream to GPU in 64 MiB chunks via a reusable
-                # pinned buffer (avoids per-tensor empty_cache() stalls and
-                # enables async DMA).
-                try:
-                    gpu_u8 = torch.empty(
-                        nbytes, dtype=torch.uint8, device=target_device,
-                    )
-                except torch.OutOfMemoryError:
-                    torch.cuda.empty_cache()
-                    gpu_u8 = torch.empty(
-                        nbytes, dtype=torch.uint8, device=target_device,
-                    )
-                if pinned_stages is None:
-                    pinned_stages = [
-                        torch.empty(chunk_bytes, dtype=torch.uint8, pin_memory=True),
-                        torch.empty(chunk_bytes, dtype=torch.uint8, pin_memory=True),
-                    ]
-                    stage_events = [torch.cuda.Event(), torch.cuda.Event()]
-                assert stage_events is not None
-                cur_stream = torch.cuda.current_stream(target_device)
-                for idx_chunk, off in enumerate(range(0, nbytes, chunk_bytes)):
-                    slot = idx_chunk & 1
-                    if idx_chunk >= 2:
-                        stage_events[slot].synchronize()
-                    n = min(chunk_bytes, nbytes - off)
-                    stage = pinned_stages[slot][:n]
-                    stage.copy_(cpu_u8[off:off + n])
-                    gpu_u8[off:off + n].copy_(stage, non_blocking=True)
-                    stage_events[slot].record(cur_stream)
-                cur_stream.synchronize()
-                gpu_typed = gpu_u8.view(torch_dtype)
-                if shape:
-                    param = gpu_typed.view(*shape)
-                else:
-                    param = gpu_typed
-            else:
-                # Small tensor or CPU fallback: reinterpret the mmap'd
-                # view directly (zero copy).
-                if np_dtype is not None and shape:
-                    arr = byte_slice.view(np_dtype).reshape(shape)
-                    with warnings.catch_warnings():
-                        warnings.simplefilter("ignore", UserWarning)
-                        param = torch.from_numpy(arr)
-                else:
-                    param = cpu_u8.view(torch_dtype)
-                    if shape:
-                        param = param.view(*shape)
+                # Path 1: Large tensor (>= 256 MiB, non-PLE) -> chunked pinned DMA
+                if (
+                    target_device.type == "cuda"
+                    and nbytes >= LARGE_TENSOR_BYTES
+                    and not is_ple_shard
+                ):
+                    try:
+                        gpu_u8 = torch.empty(
+                            nbytes, dtype=torch.uint8, device=target_device,
+                        )
+                    except torch.OutOfMemoryError:
+                        torch.cuda.empty_cache()
+                        gpu_u8 = torch.empty(
+                            nbytes, dtype=torch.uint8, device=target_device,
+                        )
+                    p_stages, p_mvs, p_evts = _ensure_pinned()
+                    assert cur_stream is not None
+                    raw_fp.seek(data_offset + start)
+                    for off in range(0, nbytes, CHUNK_BYTES):
+                        if slot_used[slot]:
+                            p_evts[slot].synchronize()
+                        n = min(CHUNK_BYTES, nbytes - off)
+                        _read_exact(raw_fp, p_mvs[slot][:n])
+                        gpu_u8[off:off + n].copy_(
+                            p_stages[slot][:n], non_blocking=True
+                        )
+                        p_evts[slot].record(cur_stream)
+                        slot_used[slot] = True
+                        slot ^= 1
+                    cur_stream.synchronize()
+                    gpu_typed = gpu_u8.view(torch_dtype)
+                    param = gpu_typed.view(shape)
+                    yield name, param
+                    del gpu_u8, gpu_typed, param
+                    idx += 1
+                    continue
 
-            yield name, param
-            # Drop our local refs so the next iteration can reclaim.
-            del cpu_u8, param
+                # Path 2: Batched <= 64 MiB contiguous small tensors -> pinned
+                # sequential readinto + single async H2D -> GPU D2D views.
+                if (
+                    use_gpu_chunks
+                    and not is_ple_shard
+                    and 0 < nbytes <= CHUNK_BYTES
+                ):
+                    first_s = start
+                    last_e = end
+                    j = idx + 1
+                    while j < n_items:
+                        nxt_name, nxt_meta = items[j]
+                        if "ngram_embedding.shard_" in nxt_name:
+                            break
+                        ns, ne = nxt_meta["data_offsets"]
+                        nn = ne - ns
+                        if nn >= LARGE_TENSOR_BYTES or nn == 0:
+                            break
+                        if ns - last_e > MAX_GAP_BYTES or ne - first_s > CHUNK_BYTES:
+                            break
+                        last_e = ne
+                        j += 1
+                    span = last_e - first_s
+                    gpu_chunk: torch.Tensor | None = None
+                    try:
+                        gpu_chunk = torch.empty(
+                            span, dtype=torch.uint8, device=target_device
+                        )
+                    except torch.OutOfMemoryError:
+                        torch.cuda.empty_cache()
+                        use_gpu_chunks = False
+
+                    if gpu_chunk is not None:
+                        p_stages, p_mvs, p_evts = _ensure_pinned()
+                        assert cur_stream is not None
+                        if slot_used[slot]:
+                            p_evts[slot].synchronize()
+                        raw_fp.seek(data_offset + first_s)
+                        _read_exact(raw_fp, p_mvs[slot][:span])
+                        gpu_chunk.copy_(p_stages[slot][:span], non_blocking=True)
+                        p_evts[slot].record(cur_stream)
+                        slot_used[slot] = True
+                        slot ^= 1
+
+                        for k_i in range(idx, j):
+                            kn, km = items[k_i]
+                            ks, ke = km["data_offsets"]
+                            kshape = tuple(km["shape"])
+                            kdtype_str = km["dtype"]
+                            if kdtype_str not in dtype_table:
+                                raise ValueError(
+                                    f"{st_file}: unsupported safetensors dtype "
+                                    f"{kdtype_str} for tensor {kn}")
+                            kt_dtype, _, k_item = dtype_table[kdtype_str]
+                            rel = ks - first_s
+                            knbytes = ke - ks
+                            slice_u8 = gpu_chunk[rel:rel + knbytes]
+                            if k_item > 1 and (rel % k_item) != 0:
+                                slice_u8 = slice_u8.clone()
+                            kt = slice_u8.view(kt_dtype)
+                            kparam = kt.view(kshape)
+                            yield kn, kparam
+                            del slice_u8, kt, kparam
+                        del gpu_chunk
+                        idx = j
+                        continue
+
+                # Path 3: PLE shard, zero-byte tensor, CPU mode, or low-VRAM fallback
+                param = _yield_cpu_mmap(
+                    name, start, nbytes, shape, torch_dtype, np_dtype
+                )
+                yield name, param
+                del param
+                idx += 1
+
+            # Ensure all pending H2D copies from pinned buffers complete before
+            # releasing pinned buffers or returning control.
+            if stage_events is not None:
+                for s_i in range(2):
+                    if slot_used[s_i]:
+                        stage_events[s_i].synchronize()
     finally:
-        del pinned_stages, stage_events, mapped
+        if owns_pinned:
+            del pin_mvs, pinned_stages, stage_events
+        del mapped
 
 
 def _windows_prefetch_shard(path: str) -> None:
@@ -1335,6 +1450,7 @@ def safetensors_weights_iterator(
     safetensors_prefetch_num_threads: int = DEFAULT_SAFETENSORS_PREFETCH_NUM_THREADS,
     safetensors_prefetch_block_size: int = DEFAULT_SAFETENSORS_PREFETCH_BLOCK_SIZE,
     shuffle_safetensors_files: bool = False,
+    is_unused_weight: Callable[[str], bool] | None = None,
 ) -> Generator[tuple[str, torch.Tensor], None, None]:
     """Iterate over the weights in the model safetensor files.
 
@@ -1418,15 +1534,34 @@ def safetensors_weights_iterator(
     leftover_state_dict: dict[str, torch.Tensor] = {}
     win_prefetch_pool: ThreadPoolExecutor | None = None
     win_prefetch_idx = 0
+    win_shared_pinned: tuple[list[torch.Tensor], list[memoryview], list[torch.cuda.Event]] | None = None
+    if (
+        sys.platform == "win32"
+        and safetensors_load_strategy not in ("eager", "torchao", "prefetch")
+        and torch.cuda.is_available()
+    ):
+        _chunk_b = 64 * 1024 * 1024
+        _ps = [
+            torch.empty(_chunk_b, dtype=torch.uint8, pin_memory=True),
+            torch.empty(_chunk_b, dtype=torch.uint8, pin_memory=True),
+        ]
+        win_shared_pinned = (
+            _ps,
+            [memoryview(p.numpy()) for p in _ps],
+            [torch.cuda.Event(), torch.cuda.Event()],
+        )
     if (
         sys.platform == "win32"
         and safetensors_load_strategy not in ("eager", "torchao", "prefetch")
         and len(sorted_files) > 1
         and fits_in_ram
+        and is_unused_weight is None
         and os.getenv("VLLM_WIN_SAFETENSORS_PREFETCH", "1") != "0"
     ):
-        win_prefetch_pool = ThreadPoolExecutor(max_workers=2)
-        for j in range(min(2, len(sorted_files))):
+        win_prefetch_pool = ThreadPoolExecutor(max_workers=3)
+        # Skip shard 0 (already being streamed sequentially) so prefetch warms
+        # upcoming shards into Windows OS Standby RAM without contending on shard 0.
+        for j in range(1, min(4, len(sorted_files))):
             win_prefetch_pool.submit(_windows_prefetch_shard, sorted_files[j])
             win_prefetch_idx = j + 1
     try:
@@ -1479,24 +1614,26 @@ def safetensors_weights_iterator(
                 yield from unflattened_state_dict.items()
             else:
                 if sys.platform == "win32":
-                    # Windows has a virtual-memory commit limit that is
-                    # often much lower than installed RAM. After vLLM
-                    # creates the empty model shell (Marlin kernel tables
-                    # etc.), mmap'ing a multi-GB safetensors file via
-                    # safe_open() fails with "The paging file is too small"
-                    # (OSError 1455). Bypass mmap entirely by parsing the
-                    # safetensors header ourselves and reading tensors one
-                    # at a time via regular file I/O.
                     yield from _windows_safetensors_iterator(
-                        st_file, local_expert_ids)
+                        st_file,
+                        local_expert_ids,
+                        is_unused_weight=is_unused_weight,
+                        shared_pinned=win_shared_pinned,
+                    )
                 else:
                     with safe_open(st_file, framework="pt") as f:
                         for name in f.keys():  # noqa: SIM118
                             if should_skip_weight(name, local_expert_ids):
                                 continue
+                            if is_unused_weight is not None and is_unused_weight(name):
+                                continue
                             param = f.get_tensor(name)
                             yield name, param
     finally:
+        if win_shared_pinned is not None:
+            win_shared_pinned = None
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
         if win_prefetch_pool is not None:
             win_prefetch_pool.shutdown(wait=False, cancel_futures=True)
 

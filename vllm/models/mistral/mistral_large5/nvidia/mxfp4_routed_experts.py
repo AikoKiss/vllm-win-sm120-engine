@@ -445,11 +445,11 @@ class MistralHopperOnlineMxfp4MoEMethod(Mxfp4OnlineMoEMethod):
 
 _SM120_DECODE_WS: dict[tuple[torch.device, int, int, torch.dtype], torch.Tensor] = {}
 _SM120_META_WS: dict[torch.device, torch.Tensor] = {}
-_SM120_PREFILL_BUFS: dict[
-    tuple[torch.device, int, int, torch.dtype], tuple[torch.Tensor, torch.Tensor]
-] = {}
-_SM120_MOE_DECODE_MAX_M = 1024
-_SM120_PREFILL_CHUNK_E = 64
+# Single shared prefill dequant buffer (w1 [G, N, K] and w2 [G, K, N] have
+# identical element counts and are never live simultaneously).
+_SM120_PREFILL_BUF: dict[tuple[torch.device, int, int, torch.dtype], torch.Tensor] = {}
+_SM120_MOE_DECODE_MAX_M = 1536
+_SM120_PREFILL_CHUNK_E = 32
 
 
 class MistralSm120Mxfp4MoEMethod(FusedMoEMethodBase):
@@ -607,13 +607,23 @@ class MistralSm120Mxfp4MoEMethod(FusedMoEMethodBase):
             replace_parameter(layer, "w2_weight", w2_q.contiguous())
             replace_parameter(layer, "w2_weight_scale", w2_s.contiguous())
         cast("Any", layer)._already_called_process_weights_after_loading = True
-        # Pre-allocate decode & expert-grouping scratch so CUDA graph capture
-        # never triggers dynamic allocation on first replay.
+        # Pre-allocate decode, expert-grouping, and shared prefill scratch here
+        # so vLLM's KV cache memory profiler accounts for 100% of it before
+        # sizing the KV cache (prevents post-boot WDDM/MCDM Sysmem spills) and
+        # CUDA graph capture never triggers dynamic allocation on first replay.
         dev = layer.w13_weight.device
         if dev not in _SM120_META_WS:
             # ((3 * 512 + 4) rounded to 4) + 32 * 4096 floats (~530 KB)
             _SM120_META_WS[dev] = torch.empty(
                 (3 * 512 + 8) + 32 * 4096, dtype=torch.int32, device=dev
+            )
+        prefill_dtype = getattr(layer, "params_dtype", torch.bfloat16)
+        buf_key = (dev, self.intermediate_size, self.hidden_size, prefill_dtype)
+        if buf_key not in _SM120_PREFILL_BUF:
+            _SM120_PREFILL_BUF[buf_key] = torch.empty(
+                _SM120_PREFILL_CHUNK_E * self.intermediate_size * self.hidden_size,
+                dtype=prefill_dtype,
+                device=dev,
             )
 
     def get_fused_moe_quant_config(
@@ -719,32 +729,26 @@ class MistralSm120Mxfp4MoEMethod(FusedMoEMethodBase):
         out_f32 = torch.zeros((M, K), dtype=torch.float32, device=x_contig.device)
 
         buf_key = (x_contig.device, N, K, x_contig.dtype)
-        bufs = _SM120_PREFILL_BUFS.get(buf_key)
-        if bufs is None:
-            buf_w1 = torch.empty(
-                (_SM120_PREFILL_CHUNK_E, N, K),
+        shared_buf = _SM120_PREFILL_BUF.get(buf_key)
+        if shared_buf is None:
+            shared_buf = torch.empty(
+                _SM120_PREFILL_CHUNK_E * N * K,
                 dtype=x_contig.dtype,
                 device=x_contig.device,
             )
-            buf_w2 = torch.empty(
-                (_SM120_PREFILL_CHUNK_E, K, N),
-                dtype=x_contig.dtype,
-                device=x_contig.device,
-            )
-            bufs = (buf_w1, buf_w2)
-            _SM120_PREFILL_BUFS[buf_key] = bufs
-        buf_w1, buf_w2 = bufs
+            _SM120_PREFILL_BUF[buf_key] = shared_buf
 
+        counts_cpu = counts.cpu().tolist()
         tok_start = 0
         for e_start in range(0, num_active, _SM120_PREFILL_CHUNK_E):
             e_end = min(e_start + _SM120_PREFILL_CHUNK_E, num_active)
             G = e_end - e_start
             chunk_e = uniq_e[e_start:e_end].to(torch.int32)
             chunk_offs = torch.cumsum(counts[e_start:e_end], dim=0, dtype=torch.int32)
-            chunk_toks = int(chunk_offs[-1].item())
+            chunk_toks = sum(counts_cpu[e_start:e_end])
             a_chunk = a_sorted[tok_start : tok_start + chunk_toks]
 
-            w1_view = buf_w1[:G]
+            w1_view = shared_buf[: G * N * K].view(G, N, K)
             torch.ops._C.mxfp4_dequant_experts_sm120(
                 w1_view, layer.w13_weight, layer.w13_weight_scale, chunk_e
             )
@@ -754,7 +758,7 @@ class MistralSm120Mxfp4MoEMethod(FusedMoEMethodBase):
             else:
                 h = torch.relu(h).square()
 
-            w2_view = buf_w2[:G]
+            w2_view = shared_buf[: G * K * N].view(G, K, N)
             torch.ops._C.mxfp4_dequant_experts_sm120(
                 w2_view, layer.w2_weight, layer.w2_weight_scale, chunk_e
             )

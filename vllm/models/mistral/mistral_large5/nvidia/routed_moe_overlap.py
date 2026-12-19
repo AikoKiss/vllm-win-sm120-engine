@@ -103,6 +103,10 @@ class _OverlapPolicy:
     green_sm_count: int | None = None
     """SM count of the green side stream's CUDA green context (required when
     `runs_green_side_stream` can be true)."""
+    max_eager_overlap_tokens: int | None = None
+    """Maximum token count for eager (non-captured) side-stream overlap.
+    Long prefills above this threshold run inline on the main stream to avoid
+    doubling peak activation VRAM across two caching-allocator stream pools."""
 
     def runs_green_side_stream(self, num_tokens: int) -> bool:
         """Whether a FULL graph of `num_tokens` tokens forks to the green side
@@ -390,6 +394,8 @@ class RoutedMoEOverlap:
         self.pending: torch.Tensor | None = None
         # The side stream ran the epilogue: the routed output is final.
         self.pending_final = False
+        # The fork ran inline on the main stream (e.g. long eager prefill).
+        self.ran_inline = False
         # The fork left the launch to the stage-1 late fork.
         self.deferred = False
         # The stage-2 late fork launches the side epilogue.
@@ -432,6 +438,9 @@ class RoutedMoEOverlap:
                 side_all_reduce_max_tokens=0,
                 green_min_tokens=10**9,
                 clc_min_tokens=10**9,
+                max_eager_overlap_tokens=int(
+                    os.getenv("VLLM_SM120_MOE_OVERLAP_MAX_TOKENS", "64")
+                ),
             )
         else:
             policy = _policy_for(experts_cls, runner.moe_config)
@@ -497,7 +506,15 @@ class RoutedMoEOverlap:
                 shortcut, True, num_tokens <= self.policy.side_all_reduce_max_tokens
             )
         elif not torch.cuda.is_current_stream_capturing():
-            self._launch(shortcut, False, False)
+            max_tok = self.policy.max_eager_overlap_tokens
+            if max_tok is not None and shortcut.shape[0] > max_tok:
+                # Long prefill: run inline on main stream so routed MoE and
+                # mixer activation peaks do not overlap in two stream pools.
+                routed_input, router_logits = self.prologue(shortcut, self.quantized)
+                self.pending = self.runner(routed_input, router_logits)
+                self.ran_inline = True
+            else:
+                self._launch(shortcut, False, False)
         else:
             self.deferred = True
 
@@ -523,7 +540,13 @@ class RoutedMoEOverlap:
                 )
             self._launch(routed_input, False, False)
         elif not torch.cuda.is_current_stream_capturing():
-            self._launch(routed_input, False, False)
+            max_tok = self.policy.max_eager_overlap_tokens
+            if max_tok is not None and routed_input.shape[0] > max_tok:
+                self.routed = None
+                self.pending = self.runner(routed_input, router_logits)
+                self.ran_inline = True
+            else:
+                self._launch(routed_input, False, False)
         else:
             self.deferred = True
 
@@ -590,7 +613,10 @@ class RoutedMoEOverlap:
         )
         output = self.pending
         assert output is not None, f"{self.name}: join without a fork"
-        current_stream().wait_event(self.join_event)
+        if self.ran_inline:
+            self.ran_inline = False
+        else:
+            current_stream().wait_event(self.join_event)
         self.pending = None
         self.keep = ()
         self.quantized = None

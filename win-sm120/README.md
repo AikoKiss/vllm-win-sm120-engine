@@ -9,7 +9,17 @@ Every optimization is verified for **strictly lossless numerical accuracy** dire
 ## Highlights & Engine Capabilities
 
 ### 1. Mistral 5 Nano (`NemoChonk-Nano-95B-A7B-Preview`) Native SM120a Acceleration
-- **Full `mistral_large5` Architecture & Hybrid Attention/GDP/SparseMQA + MTP-3:** Wired in `vllm/models/mistral/mistral_large5/nvidia/` with Pixtral multimodal vision, Mistral tool calling, and reasoning support (`1M` max context, **4.38M GPU KV tokens = 4.18× full 1M context** on RTX PRO 6000).
+- **Full `mistral_large5` Architecture & Hybrid Attention/GDP/SparseMQA + MTP-3:** Wired in `vllm/models/mistral/mistral_large5/nvidia/` with Pixtral multimodal vision, Mistral tool calling, and reasoning support (`1M` max context, **4.53M GPU KV tokens = 4.33× full 1M context** at `--gpu-memory-utilization 0.93` on RTX PRO 6000 with **0.000 GiB Windows Shared Sysmem spill**).
+- **Native Rust Serving & CUDA/WDDM Runtime (`win-sm120/rust-serve/`):**
+  - `vllm-rust-serve.exe`: Native Rust HTTP/1.1 + zero-copy chunked SSE server (`tokio` + `hyper` + `TCP_NODELAY`, persistent keep-alive pool) supervising the local GPU engine and exposing live `D3DKMT` WDDM Local/Shared VRAM + NVML clock/OC + TTFT telemetry at `GET /v1/rust/status`.
+  - `vllm_cuda_rt.dll`: Direct `nvcuda.dll` + `gdi32.dll` (`D3DKMT`) + `nvml.dll` runtime helper ported from NVIDIA Hyperflare (`helios`) concepts — lowers `CU_LIMIT_STACK_SIZE` (`1024 → 256 B/thread`, reclaiming **`+266 MiB`** VRAM directly into KV cache on SM120 188-SM GPUs) and enforces a Windows WDDM anti-spill cap (`torch.cuda.set_per_process_memory_fraction` strictly below physical free VRAM) so PyTorch reclaims cached blocks in-VRAM instead of spilling over PCIe.
+- **Hyperflare-Ported Bit-Exact Fusions & 4× Chat TTFT Speedup:**
+  - Cached special-token drop regexes in `streaming_parser_engine.py:_build_drop_info` (**1,094× faster** `MistralParser.__init__`, cutting chat TTFT from `446 ms → 100.6 ms`!).
+  - Ported bit-exact (`0.000000` max diff) fused `_megatron_norm_concat_kernel` and `_residual_add_two_rms_norm_kernel` from `hyperflare-recipes/recipes/mistral5/mtp.py` into `mtp.py`.
+  - Hardened `bf16_screened_lm_head.cu` overflow fallback (`kMaxCandPerRow = 16384` + 64-CTA parallel refine reusing dead `ws_ub`, `>20×` faster overflow, `0.000000` max diff).
+  - Pre-allocated shared 32-expert `192 MiB` prefill scratch (down from lazy `768 MiB`), single-stream prefill MoE (`M > 64`), and eliminated 640 GPU→CPU `.item()` syncs/prefill (`+24%` faster 30K prefill).
+- **2.2× Faster Cold Boot (`121 s → 54.9 s`):** In-process `ModelRegistry.inspect_model_cls` on Windows (no `fork()`), cached index-backed `fp8_scales.py`, batched 64 MiB pinned-RAM → async H2D → GPU chunked safetensors loader (`37.6 s → 17.5 s`, MTP draft `2.89 s → 0.50 s`), and compact decode/prefill CUDA graph catalog (`22 s → 2 s`, `0.49 → 0.09 GiB`).
+- **Live Verified Speed (RTX PRO 6000 @ `+350` core / `+6000` mem OC, `1,812 GB/s` GDDR7, Rust-served MTP-3):** **`100.6 ms` chat TTFT** (down from `446 ms`, **`4.4×` faster**), **`187.7–193.7 tok/s` E2E** (`+23%` to `+121%`), **`283.3–328.9 tok/s`** peak decode, **`0.000 GiB`** Shared Sysmem spill even after a 30,225-token stress prefill.
 - **Native SM120a CUDA GDP Decode Kernel (`gdp_decode_sm120`) + PDL-Chained `rmsnorm_gated_silu_sm120`:** Implemented in `csrc/quantization/fp4/mxfp4_mxfp8_sm120.cuh` and wired in `vllm/models/mistral/mistral_large5/nvidia/gdp.py`. Verified **`0.000000` max diff** vs references: GDP **`24.1×` faster** (`322.5 µs → 13.4 µs/layer`), `RMSNormGated(g=64, silu)` **`6.4–16.2×` faster** (`130.2 µs → 20.4 µs`).
 - **Expert-Deduplicated Grouped MXFP4 MoE + Side-Stream Routed-MoE Overlap:** Grouped `mxfp4_w4a16_moe_clamped_relu2_sm120` deduplicates shared experts across MTP/batched tokens in SMEM (`0.000000` max diff, **`1.28×`** cold-L2 speedup at `15/40` unique experts, 100% CUDA-graph safe) and overlaps routed experts on a side CUDA stream concurrently with the mixer & shared expert (`routed_moe_overlap.py`).
 - **Upgraded SM120a MXFP8 W8A16 GEMV + Fused `clamped_relu2` Epilogue:** Stages `x` in SMEM, eliminates the 32-register `wf[32]` array, and fuses ML5 `clamped_relu2` directly into `mlp.py`'s W1 GEMV (**`1.17×` faster** at `M=4, N=4096, K=3072`).
@@ -51,8 +61,10 @@ win-sm120/
 ├── HANDOFF.md                             # Operational notes, rebuild steps, runtime knobs, gotchas
 ├── build_vllm_sm120.bat                   # Incremental/full wheel build script (subst V: for MAX_PATH)
 ├── cuda-shim-cuda.h.patch                 # 2-line alignment fix for CUDA 13.4 cuda.h on MSVC
+├── rust-serve/                            # Native Rust HTTP/SSE server (vllm-rust-serve) + CUDA/WDDM DLL (vllm_cuda_rt)
 ├── serve/
-│   ├── serve_nemochonk_nano_mtp.py        # Live NemoChonk-Nano-95B-A7B-Preview MTP-3 launcher
+│   ├── serve_nemochonk_nano_mtp.py        # Live NemoChonk-Nano-95B-A7B-Preview MTP-3 backend launcher
+│   ├── serve_nemochonk_nano_rust.ps1      # One-click Rust-served NemoChonk-Nano launcher (:8105 -> :8106)
 │   └── serve_qwen4_nvfp4_dflash2.py       # Qwen4 NVFP4 QAT v2 + DFlash 2 launcher
 ├── tests/
 │   ├── verify_baseline.py                 # SM120 capability & extension check

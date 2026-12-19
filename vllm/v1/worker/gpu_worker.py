@@ -5,6 +5,7 @@
 import copy
 import gc
 import os
+import sys
 import time
 from collections.abc import Callable, Iterable
 from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
@@ -550,6 +551,110 @@ class Worker(WorkerBase):
             self.requested_memory = request_memory(
                 init_snapshot, self.cache_config, external_weight_memory
             )
+            # On Windows WDDM/MCDM, apply Hyperflare-inspired CUDA driver
+            # tuning via our native Rust `vllm_cuda_rt.dll` if present:
+            #  1) Lower CU_LIMIT_STACK_SIZE from 1024B -> 256B per resident
+            #     thread (reclaims ~250-300 MiB VRAM on SM120 188-SM GPUs).
+            #  2) Log exact D3DKMT WDDM Local/Shared VRAM & GPU VA width.
+            if (
+                sys.platform == "win32"
+                and os.getenv("VLLM_WIN_DISABLE_RUST_RT", "0") != "1"
+            ):
+                try:
+                    import ctypes
+                    from pathlib import Path
+
+                    dll_candidates = [
+                        Path(__file__).resolve().parents[2] / "vllm_cuda_rt.dll",
+                        Path(os.getenv("VLLM_RUST_CUDA_RT_DLL", "")),
+                    ]
+                    dll_path = next(
+                        (p for p in dll_candidates if p and p.is_file()), None
+                    )
+                    if dll_path is not None:
+                        rt = ctypes.CDLL(str(dll_path))
+                        stack_bytes = int(
+                            os.getenv("VLLM_WIN_CUDA_STACK_LIMIT_BYTES", "256")
+                        )
+                        if stack_bytes > 0:
+                            old_lim = ctypes.c_size_t(0)
+                            rt.vllm_rt_get_stack_limit(ctypes.byref(old_lim))
+                            rc_lim = rt.vllm_rt_set_stack_limit(
+                                ctypes.c_size_t(stack_bytes)
+                            )
+                            if rc_lim == 0:
+                                logger.info(
+                                    "Rust CUDA runtime (%s): CU_LIMIT_STACK_SIZE "
+                                    "%d -> %d B/thread.",
+                                    dll_path.name,
+                                    old_lim.value,
+                                    stack_bytes,
+                                )
+
+                        class _WddmMemInfo(ctypes.Structure):
+                            _fields_ = [
+                                ("local_budget_bytes", ctypes.c_uint64),
+                                ("local_usage_bytes", ctypes.c_uint64),
+                                ("non_local_budget_bytes", ctypes.c_uint64),
+                                ("non_local_usage_bytes", ctypes.c_uint64),
+                                ("gpu_va_bits", ctypes.c_uint32),
+                                ("status", ctypes.c_int32),
+                            ]
+
+                        w_info = _WddmMemInfo()
+                        if (
+                            rt.vllm_rt_query_wddm_memory(
+                                ctypes.c_int32(visible_device_index),
+                                ctypes.byref(w_info),
+                            )
+                            == 0
+                        ):
+                            logger.info(
+                                "Rust WDDM D3DKMT (dev=%d): local=%.2f/%.2f GiB, "
+                                "shared_sysmem=%.3f/%.2f GiB, gpu_va=%d-bit.",
+                                visible_device_index,
+                                w_info.local_usage_bytes / (1024**3),
+                                w_info.local_budget_bytes / (1024**3),
+                                w_info.non_local_usage_bytes / (1024**3),
+                                w_info.non_local_budget_bytes / (1024**3),
+                                w_info.gpu_va_bits,
+                            )
+                except Exception as exc:
+                    logger.debug("Rust CUDA runtime hook skipped: %s", exc)
+
+            # On Windows WDDM/MCDM, cudaMalloc silently spills into Shared
+            # System RAM over PCIe instead of raising OOM, so PyTorch's
+            # CUDACachingAllocator never frees fragmented cached blocks and
+            # throughput permanently degrades 5-10x. Enforcing a software
+            # memory-fraction cap strictly below physical free VRAM forces
+            # CUDACachingAllocator to reclaim idle cached blocks in-VRAM
+            # before Windows can ever spill to Shared System RAM.
+            if (
+                sys.platform == "win32"
+                and os.getenv("VLLM_WIN_DISABLE_MEM_FRACTION", "0") != "1"
+                and init_snapshot.total_memory > 0
+                and init_snapshot.free_memory > 2 * 1024**3
+            ):
+                reserve_gib = float(os.getenv("VLLM_WIN_VRAM_RESERVE_GIB", "1.5"))
+                reserve_bytes = int(reserve_gib * (1024**3))
+                hard_ceiling = init_snapshot.free_memory - (1024**3)
+                safe_cap = min(
+                    hard_ceiling,
+                    max(
+                        self.requested_memory,
+                        init_snapshot.free_memory - reserve_bytes,
+                    ),
+                )
+                frac = max(0.1, min(0.99, safe_cap / init_snapshot.total_memory))
+                torch.cuda.set_per_process_memory_fraction(frac, device=self.device)
+                logger.info(
+                    "Windows WDDM anti-spill cap: %.2f GiB (fraction=%.4f, "
+                    "physical free=%.2f GiB, reserve=%.2f GiB).",
+                    safe_cap / (1024**3),
+                    frac,
+                    init_snapshot.free_memory / (1024**3),
+                    reserve_gib,
+                )
             logger.debug("worker init memory snapshot: %r", self.init_snapshot)
             logger.debug(
                 "worker requested memory: %sGiB", format_gib(self.requested_memory)
