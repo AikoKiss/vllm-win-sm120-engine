@@ -632,11 +632,14 @@ class MistralLarge5DecoderLayer(nn.Module):
                             quant_scale,
                             shared_output,
                             layer_name,
-                            overlap.latent_size,
+                            self.hidden_size
+                            if overlap.tp1_side_epilogue
+                            else overlap.latent_size,
                         )
-                        routed_output = self.mlp.routed_epilogue(
-                            routed_output, reduced=False
-                        )
+                        if not overlap.pending_final:
+                            routed_output = self.mlp.routed_epilogue(
+                                routed_output, reduced=False
+                            )
                 else:
                     use_local_moe = (
                         gather is not None and local is not None and local.local_moe

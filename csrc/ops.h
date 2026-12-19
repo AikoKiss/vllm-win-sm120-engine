@@ -142,6 +142,48 @@ void bf16_screened_lm_head_argmax(
     torch::stable::Tensor& ws_meta_u32, torch::stable::Tensor& ws_cand_ids,
     torch::stable::Tensor& out_ids, torch::stable::Tensor& out_vals);
 
+void bf16_lm_head_prepare_screen_g32(torch::stable::Tensor const& w_bf16,
+                                     torch::stable::Tensor& w_q8,
+                                     torch::stable::Tensor& w_scale_g32,
+                                     torch::stable::Tensor& w_res_norm);
+
+void bf16_screened_lm_head_argmax_g32(
+    torch::stable::Tensor const& x, torch::stable::Tensor const& w_bf16,
+    torch::stable::Tensor const& w_q8, torch::stable::Tensor const& w_scale_g32,
+    torch::stable::Tensor const& w_res_norm, torch::stable::Tensor& ws_ub,
+    torch::stable::Tensor& ws_meta_u32, torch::stable::Tensor& ws_cand_ids,
+    torch::stable::Tensor& out_ids, torch::stable::Tensor& out_vals);
+
+void bf16_screened_lm_head_minp_sample(
+    torch::stable::Tensor const& x, torch::stable::Tensor const& w_bf16,
+    torch::stable::Tensor const& w_q8, torch::stable::Tensor const& w_scale_g32,
+    torch::stable::Tensor const& w_res_norm,
+    torch::stable::Tensor const& expanded_idx_mapping,
+    torch::stable::Tensor const& temperature,
+    torch::stable::Tensor const& min_p, torch::stable::Tensor const& seeds,
+    torch::stable::Tensor const& pos,
+    torch::stable::Tensor const& draft_sampled,
+    torch::stable::Tensor const& cu_num_logits,
+    torch::stable::Tensor const& idx_mapping,
+    torch::stable::Tensor const& prefill_len, int64_t num_spec_steps,
+    torch::stable::Tensor& ws_ub, torch::stable::Tensor& ws_meta_u32,
+    torch::stable::Tensor& ws_cand_ids, torch::stable::Tensor& ws_cand_logits,
+    torch::stable::Tensor& out_sampled, torch::stable::Tensor& out_num_sampled);
+
+void bf16_lm_head_prepare_screen_int6(torch::stable::Tensor const& w_bf16,
+                                      torch::stable::Tensor& w_q6_lo,
+                                      torch::stable::Tensor& w_q6_hi,
+                                      torch::stable::Tensor& w_scale_g64,
+                                      torch::stable::Tensor& w_res_norm);
+
+void bf16_screened_lm_head_argmax_int6(
+    torch::stable::Tensor const& x, torch::stable::Tensor const& w_bf16,
+    torch::stable::Tensor const& w_q6_lo, torch::stable::Tensor const& w_q6_hi,
+    torch::stable::Tensor const& w_scale_g64,
+    torch::stable::Tensor const& w_res_norm, torch::stable::Tensor& ws_ub,
+    torch::stable::Tensor& ws_meta_u32, torch::stable::Tensor& ws_cand_ids,
+    torch::stable::Tensor& out_ids, torch::stable::Tensor& out_vals);
+
 void cluster_argmax_sm120(torch::stable::Tensor const& logits,
                           torch::stable::Tensor& out_ids);
 

@@ -407,6 +407,11 @@ class RoutedMoEOverlap:
         self.routed: tuple[torch.Tensor, torch.Tensor] | None = None
         self.keep: tuple[torch.Tensor, ...] = ()
         self.checked_experts = False
+        self.tp1_side_epilogue = (
+            get_tensor_model_parallel_world_size() == 1
+            and type(runner._quant_method).__name__ == "MistralSm120Mxfp4MoEMethod"
+            and os.getenv("VLLM_SM120_MOE_SIDE_EPILOGUE", "1") != "0"
+        )
 
     @property
     def runs_side_all_reduce(self) -> bool:
@@ -596,6 +601,10 @@ class RoutedMoEOverlap:
             if side_epilogue:
                 # Waits for the mixer's all-reduce: `late_fork` stage 2.
                 self.deferred_side_epilogue = True
+            elif self.tp1_side_epilogue and _captures_whole_forward():
+                self.pending = self.epilogue(self.pending, True)
+                self.pending_final = True
+                self.join_event.record(self.fork_stream)
             else:
                 self.join_event.record(self.fork_stream)
         # The output needs no record_stream: its block can only be reused by

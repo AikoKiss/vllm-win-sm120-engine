@@ -531,6 +531,51 @@ __global__ void __launch_bounds__(128)
     __syncthreads();
 
     if (n < N) {
+      if (c == 1) {
+        // Fast path for the ~90% single-token experts at M=4, E=512:
+        // dual independent accumulators break the 4-deep FMA latency chain.
+        float acc0 = 0.0f;
+        for (int blk = sublane; blk < num_k_blocks; blk += 8) {
+          uint4 w_vec = vllm::pdl::ld_global_cs_u4(reinterpret_cast<const uint4*>(
+              w_row + static_cast<int64_t>(blk) * 16));
+          uint8_t sf_byte;
+          if constexpr (SWIZZLED_SF) {
+            sf_byte = ld_global_cs_u8(
+                sf_expert + swizzled_sf1_byte_offset(n, blk, num_k_tiles));
+          } else {
+            sf_byte = ld_global_cs_u8(sf_row + blk);
+          }
+          float scale = ue8m0_to_f32(sf_byte);
+          const uint32_t w_words[4] = {w_vec.x, w_vec.y, w_vec.z, w_vec.w};
+          const int off = blk * 4;
+          float da = 0.0f, db = 0.0f;
+#pragma unroll
+          for (int g = 0; g < 4; ++g) {
+            uint32_t d[4];
+            e2m1x8_to_f16x2(w_words[g], d);
+            float2 wf0 = __half22float2(*reinterpret_cast<const __half2*>(&d[0]));
+            float2 wf1 = __half22float2(*reinterpret_cast<const __half2*>(&d[1]));
+            float2 wf2 = __half22float2(*reinterpret_cast<const __half2*>(&d[2]));
+            float2 wf3 = __half22float2(*reinterpret_cast<const __half2*>(&d[3]));
+            uint4 av = smem_a_grp[off + g];
+            float2 f0 = act2_to_float2<ActT>(av.x);
+            float2 f1 = act2_to_float2<ActT>(av.y);
+            float2 f2 = act2_to_float2<ActT>(av.z);
+            float2 f3 = act2_to_float2<ActT>(av.w);
+            da = fmaf(wf0.x, f0.x, fmaf(wf0.y, f0.y, da));
+            db = fmaf(wf1.x, f1.x, fmaf(wf1.y, f1.y, db));
+            da = fmaf(wf2.x, f2.x, fmaf(wf2.y, f2.y, da));
+            db = fmaf(wf3.x, f3.x, fmaf(wf3.y, f3.y, db));
+          }
+          acc0 = fmaf(da + db, scale, acc0);
+        }
+        acc0 += __shfl_xor_sync(0xffffffffu, acc0, 4);
+        acc0 += __shfl_xor_sync(0xffffffffu, acc0, 2);
+        acc0 += __shfl_xor_sync(0xffffffffu, acc0, 1);
+        if (sublane == 0)
+          inter[static_cast<int64_t>(s0) * N + n] =
+              apply_clamped_relu2_act<ActT>(acc0, clamp_scale);
+      } else {
       float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
       for (int blk = sublane; blk < num_k_blocks; blk += 8) {
         uint4 w_vec = vllm::pdl::ld_global_cs_u4(reinterpret_cast<const uint4*>(
@@ -636,6 +681,7 @@ __global__ void __launch_bounds__(128)
           inter[static_cast<int64_t>(s3) * N + n] =
               apply_clamped_relu2_act<ActT>(acc3, clamp_scale);
       }
+      }
     }
     if (b + 4 < s_end) {
       __syncthreads();
@@ -646,8 +692,9 @@ __global__ void __launch_bounds__(128)
 }
 
 // Grouped W2 + Weighted Atomic Reduce into out_f32[M, K]: loads each unique
-// expert's W2 ONCE across all tokens that hit it!
-template <typename ActT, bool SWIZZLED_SF>
+// expert's W2 ONCE across all tokens that hit it, with specialized c==1 dual-acc
+// fast path (zero register spill).
+template <typename ActT, bool SWIZZLED_SF, int K_PER_CTA = 1>
 __global__ void __launch_bounds__(128)
     mxfp4_w4a16_moe_w2_grouped_kernel(
         float* __restrict__ out_f32, const ActT* __restrict__ inter,
@@ -699,104 +746,151 @@ __global__ void __launch_bounds__(128)
     const ActT* r2 = inter + static_cast<int64_t>(s2) * N;
     const ActT* r3 = inter + static_cast<int64_t>(s3) * N;
 
-    float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
-    for (int blk = tid; blk < num_n_blocks; blk += 128) {
-      uint4 w_vec = vllm::pdl::ld_global_cs_u4(reinterpret_cast<const uint4*>(
-          w_row + static_cast<int64_t>(blk) * 16));
-      uint8_t sf_byte;
-      if constexpr (SWIZZLED_SF) {
-        sf_byte = ld_global_cs_u8(
-            sf_expert + swizzled_sf1_byte_offset(k_out, blk, num_n_tiles));
-      } else {
-        sf_byte = ld_global_cs_u8(sf_row + blk);
-      }
-      float scale = ue8m0_to_f32(sf_byte);
-      const uint32_t w_words[4] = {w_vec.x, w_vec.y, w_vec.z, w_vec.w};
-      const int64_t n_off = static_cast<int64_t>(blk) * 32;
-
-      float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+    if (c == 1) {
+      float acc0 = 0.0f;
+      for (int blk = tid; blk < num_n_blocks; blk += 128) {
+        uint4 w_vec = vllm::pdl::ld_global_cs_u4(reinterpret_cast<const uint4*>(
+            w_row + static_cast<int64_t>(blk) * 16));
+        uint8_t sf_byte;
+        if constexpr (SWIZZLED_SF) {
+          sf_byte = ld_global_cs_u8(
+              sf_expert + swizzled_sf1_byte_offset(k_out, blk, num_n_tiles));
+        } else {
+          sf_byte = ld_global_cs_u8(sf_row + blk);
+        }
+        float scale = ue8m0_to_f32(sf_byte);
+        const uint32_t w_words[4] = {w_vec.x, w_vec.y, w_vec.z, w_vec.w};
+        const int64_t n_off = static_cast<int64_t>(blk) * 32;
+        float da = 0.0f, db = 0.0f;
 #pragma unroll
-      for (int g = 0; g < 4; ++g) {
-        uint32_t d[4];
-        e2m1x8_to_f16x2(w_words[g], d);
-        float2 wf0 = __half22float2(*reinterpret_cast<const __half2*>(&d[0]));
-        float2 wf1 = __half22float2(*reinterpret_cast<const __half2*>(&d[1]));
-        float2 wf2 = __half22float2(*reinterpret_cast<const __half2*>(&d[2]));
-        float2 wf3 = __half22float2(*reinterpret_cast<const __half2*>(&d[3]));
-        {
+        for (int g = 0; g < 4; ++g) {
+          uint32_t d[4];
+          e2m1x8_to_f16x2(w_words[g], d);
+          float2 wf0 = __half22float2(*reinterpret_cast<const __half2*>(&d[0]));
+          float2 wf1 = __half22float2(*reinterpret_cast<const __half2*>(&d[1]));
+          float2 wf2 = __half22float2(*reinterpret_cast<const __half2*>(&d[2]));
+          float2 wf3 = __half22float2(*reinterpret_cast<const __half2*>(&d[3]));
           uint4 av = reinterpret_cast<const uint4*>(r0 + n_off)[g];
           float2 f0 = act2_to_float2<ActT>(av.x);
           float2 f1 = act2_to_float2<ActT>(av.y);
           float2 f2 = act2_to_float2<ActT>(av.z);
           float2 f3 = act2_to_float2<ActT>(av.w);
-          d0 = fmaf(wf0.x, f0.x, fmaf(wf0.y, f0.y, d0));
-          d0 = fmaf(wf1.x, f1.x, fmaf(wf1.y, f1.y, d0));
-          d0 = fmaf(wf2.x, f2.x, fmaf(wf2.y, f2.y, d0));
-          d0 = fmaf(wf3.x, f3.x, fmaf(wf3.y, f3.y, d0));
+          da = fmaf(wf0.x, f0.x, fmaf(wf0.y, f0.y, da));
+          db = fmaf(wf1.x, f1.x, fmaf(wf1.y, f1.y, db));
+          da = fmaf(wf2.x, f2.x, fmaf(wf2.y, f2.y, da));
+          db = fmaf(wf3.x, f3.x, fmaf(wf3.y, f3.y, db));
         }
-        if (c > 1) {
-          uint4 av = reinterpret_cast<const uint4*>(r1 + n_off)[g];
-          float2 f0 = act2_to_float2<ActT>(av.x);
-          float2 f1 = act2_to_float2<ActT>(av.y);
-          float2 f2 = act2_to_float2<ActT>(av.z);
-          float2 f3 = act2_to_float2<ActT>(av.w);
-          d1 = fmaf(wf0.x, f0.x, fmaf(wf0.y, f0.y, d1));
-          d1 = fmaf(wf1.x, f1.x, fmaf(wf1.y, f1.y, d1));
-          d1 = fmaf(wf2.x, f2.x, fmaf(wf2.y, f2.y, d1));
-          d1 = fmaf(wf3.x, f3.x, fmaf(wf3.y, f3.y, d1));
-        }
-        if (c > 2) {
-          uint4 av = reinterpret_cast<const uint4*>(r2 + n_off)[g];
-          float2 f0 = act2_to_float2<ActT>(av.x);
-          float2 f1 = act2_to_float2<ActT>(av.y);
-          float2 f2 = act2_to_float2<ActT>(av.z);
-          float2 f3 = act2_to_float2<ActT>(av.w);
-          d2 = fmaf(wf0.x, f0.x, fmaf(wf0.y, f0.y, d2));
-          d2 = fmaf(wf1.x, f1.x, fmaf(wf1.y, f1.y, d2));
-          d2 = fmaf(wf2.x, f2.x, fmaf(wf2.y, f2.y, d2));
-          d2 = fmaf(wf3.x, f3.x, fmaf(wf3.y, f3.y, d2));
-        }
-        if (c > 3) {
-          uint4 av = reinterpret_cast<const uint4*>(r3 + n_off)[g];
-          float2 f0 = act2_to_float2<ActT>(av.x);
-          float2 f1 = act2_to_float2<ActT>(av.y);
-          float2 f2 = act2_to_float2<ActT>(av.z);
-          float2 f3 = act2_to_float2<ActT>(av.w);
-          d3 = fmaf(wf0.x, f0.x, fmaf(wf0.y, f0.y, d3));
-          d3 = fmaf(wf1.x, f1.x, fmaf(wf1.y, f1.y, d3));
-          d3 = fmaf(wf2.x, f2.x, fmaf(wf2.y, f2.y, d3));
-          d3 = fmaf(wf3.x, f3.x, fmaf(wf3.y, f3.y, d3));
-        }
+        acc0 = fmaf(da + db, scale, acc0);
       }
-      acc0 = fmaf(d0, scale, acc0);
-      if (c > 1) acc1 = fmaf(d1, scale, acc1);
-      if (c > 2) acc2 = fmaf(d2, scale, acc2);
-      if (c > 3) acc3 = fmaf(d3, scale, acc3);
-    }
+      float v0 = warp_reduce_sum(acc0);
+      if (lane == 0) warp_sums[0][warp] = v0;
+      __syncthreads();
+      if (tid == 0) {
+        float total = warp_sums[0][0] + warp_sums[0][1] + warp_sums[0][2] +
+                      warp_sums[0][3];
+        int tok = s0 / topk;
+        float rw = topk_weights_f32[s0];
+        atomicAdd(&out_f32[static_cast<int64_t>(tok) * K + k_out], total * rw);
+      }
+    } else {
+      float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+      for (int blk = tid; blk < num_n_blocks; blk += 128) {
+        uint4 w_vec = vllm::pdl::ld_global_cs_u4(reinterpret_cast<const uint4*>(
+            w_row + static_cast<int64_t>(blk) * 16));
+        uint8_t sf_byte;
+        if constexpr (SWIZZLED_SF) {
+          sf_byte = ld_global_cs_u8(
+              sf_expert + swizzled_sf1_byte_offset(k_out, blk, num_n_tiles));
+        } else {
+          sf_byte = ld_global_cs_u8(sf_row + blk);
+        }
+        float scale = ue8m0_to_f32(sf_byte);
+        const uint32_t w_words[4] = {w_vec.x, w_vec.y, w_vec.z, w_vec.w};
+        const int64_t n_off = static_cast<int64_t>(blk) * 32;
+        float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+#pragma unroll
+        for (int g = 0; g < 4; ++g) {
+          uint32_t d[4];
+          e2m1x8_to_f16x2(w_words[g], d);
+          float2 wf0 = __half22float2(*reinterpret_cast<const __half2*>(&d[0]));
+          float2 wf1 = __half22float2(*reinterpret_cast<const __half2*>(&d[1]));
+          float2 wf2 = __half22float2(*reinterpret_cast<const __half2*>(&d[2]));
+          float2 wf3 = __half22float2(*reinterpret_cast<const __half2*>(&d[3]));
+          {
+            uint4 av = reinterpret_cast<const uint4*>(r0 + n_off)[g];
+            float2 f0 = act2_to_float2<ActT>(av.x);
+            float2 f1 = act2_to_float2<ActT>(av.y);
+            float2 f2 = act2_to_float2<ActT>(av.z);
+            float2 f3 = act2_to_float2<ActT>(av.w);
+            d0 = fmaf(wf0.x, f0.x, fmaf(wf0.y, f0.y, d0));
+            d0 = fmaf(wf1.x, f1.x, fmaf(wf1.y, f1.y, d0));
+            d0 = fmaf(wf2.x, f2.x, fmaf(wf2.y, f2.y, d0));
+            d0 = fmaf(wf3.x, f3.x, fmaf(wf3.y, f3.y, d0));
+          }
+          if (c > 1) {
+            uint4 av = reinterpret_cast<const uint4*>(r1 + n_off)[g];
+            float2 f0 = act2_to_float2<ActT>(av.x);
+            float2 f1 = act2_to_float2<ActT>(av.y);
+            float2 f2 = act2_to_float2<ActT>(av.z);
+            float2 f3 = act2_to_float2<ActT>(av.w);
+            d1 = fmaf(wf0.x, f0.x, fmaf(wf0.y, f0.y, d1));
+            d1 = fmaf(wf1.x, f1.x, fmaf(wf1.y, f1.y, d1));
+            d1 = fmaf(wf2.x, f2.x, fmaf(wf2.y, f2.y, d1));
+            d1 = fmaf(wf3.x, f3.x, fmaf(wf3.y, f3.y, d1));
+          }
+          if (c > 2) {
+            uint4 av = reinterpret_cast<const uint4*>(r2 + n_off)[g];
+            float2 f0 = act2_to_float2<ActT>(av.x);
+            float2 f1 = act2_to_float2<ActT>(av.y);
+            float2 f2 = act2_to_float2<ActT>(av.z);
+            float2 f3 = act2_to_float2<ActT>(av.w);
+            d2 = fmaf(wf0.x, f0.x, fmaf(wf0.y, f0.y, d2));
+            d2 = fmaf(wf1.x, f1.x, fmaf(wf1.y, f1.y, d2));
+            d2 = fmaf(wf2.x, f2.x, fmaf(wf2.y, f2.y, d2));
+            d2 = fmaf(wf3.x, f3.x, fmaf(wf3.y, f3.y, d2));
+          }
+          if (c > 3) {
+            uint4 av = reinterpret_cast<const uint4*>(r3 + n_off)[g];
+            float2 f0 = act2_to_float2<ActT>(av.x);
+            float2 f1 = act2_to_float2<ActT>(av.y);
+            float2 f2 = act2_to_float2<ActT>(av.z);
+            float2 f3 = act2_to_float2<ActT>(av.w);
+            d3 = fmaf(wf0.x, f0.x, fmaf(wf0.y, f0.y, d3));
+            d3 = fmaf(wf1.x, f1.x, fmaf(wf1.y, f1.y, d3));
+            d3 = fmaf(wf2.x, f2.x, fmaf(wf2.y, f2.y, d3));
+            d3 = fmaf(wf3.x, f3.x, fmaf(wf3.y, f3.y, d3));
+          }
+        }
+        acc0 = fmaf(d0, scale, acc0);
+        if (c > 1) acc1 = fmaf(d1, scale, acc1);
+        if (c > 2) acc2 = fmaf(d2, scale, acc2);
+        if (c > 3) acc3 = fmaf(d3, scale, acc3);
+      }
 
-    float v0 = warp_reduce_sum(acc0);
-    if (lane == 0) warp_sums[0][warp] = v0;
-    if (c > 1) {
-      float v1 = warp_reduce_sum(acc1);
-      if (lane == 0) warp_sums[1][warp] = v1;
-    }
-    if (c > 2) {
-      float v2 = warp_reduce_sum(acc2);
-      if (lane == 0) warp_sums[2][warp] = v2;
-    }
-    if (c > 3) {
-      float v3 = warp_reduce_sum(acc3);
-      if (lane == 0) warp_sums[3][warp] = v3;
-    }
-    __syncthreads();
+      float v0 = warp_reduce_sum(acc0);
+      if (lane == 0) warp_sums[0][warp] = v0;
+      if (c > 1) {
+        float v1 = warp_reduce_sum(acc1);
+        if (lane == 0) warp_sums[1][warp] = v1;
+      }
+      if (c > 2) {
+        float v2 = warp_reduce_sum(acc2);
+        if (lane == 0) warp_sums[2][warp] = v2;
+      }
+      if (c > 3) {
+        float v3 = warp_reduce_sum(acc3);
+        if (lane == 0) warp_sums[3][warp] = v3;
+      }
+      __syncthreads();
 
-    if (tid < c) {
-      const int slot = (tid == 0) ? s0 : (tid == 1 ? s1 : (tid == 2 ? s2 : s3));
-      float total = warp_sums[tid][0] + warp_sums[tid][1] + warp_sums[tid][2] +
-                    warp_sums[tid][3];
-      int tok = slot / topk;
-      float rw = topk_weights_f32[slot];
-      atomicAdd(&out_f32[static_cast<int64_t>(tok) * K + k_out], total * rw);
+      if (tid < c) {
+        const int slot = (tid == 0) ? s0 : (tid == 1 ? s1 : (tid == 2 ? s2 : s3));
+        float total = warp_sums[tid][0] + warp_sums[tid][1] + warp_sums[tid][2] +
+                      warp_sums[tid][3];
+        int tok = slot / topk;
+        float rw = topk_weights_f32[slot];
+        atomicAdd(&out_f32[static_cast<int64_t>(tok) * K + k_out], total * rw);
+      }
     }
     if (b + 4 < s_end) {
       __syncthreads();
@@ -2694,8 +2788,8 @@ static void launch_mxfp4_moe_clamped_relu2_swiz(
 
     dim3 grid2(K, S);
     cudaError_t err2 = vllm::pdl::launch_pdl(
-        vllm::basalt_sm120::mxfp4_w4a16_moe_w2_grouped_kernel<ActT,
-                                                              SWIZZLED_SF>,
+        vllm::basalt_sm120::mxfp4_w4a16_moe_w2_grouped_kernel<ActT, SWIZZLED_SF,
+                                                              1>,
         grid2, dim3(128), 0, stream, out_f32,
         static_cast<const ActT*>(workspace_inter.data_ptr()),
         static_cast<const uint8_t*>(w2_fp4.data_ptr()),

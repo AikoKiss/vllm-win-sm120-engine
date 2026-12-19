@@ -1867,10 +1867,11 @@ class MistralGDPAttention(GatedDeltaNetAttention):
             and hasattr(torch.ops._C, "rmsnorm_gated_silu_sm120")
         ):
             normed_out = torch.empty_like(output)
+            gate_in = gate if gate.stride(-1) == 1 else gate.contiguous()
             torch.ops._C.rmsnorm_gated_silu_sm120(
                 normed_out,
                 output,
-                gate.contiguous(),
+                gate_in,
                 self.o_norm.weight,
                 float(self.o_norm.eps),
                 self.head_v_dim,

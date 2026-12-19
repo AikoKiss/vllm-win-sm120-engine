@@ -313,6 +313,37 @@ STABLE_TORCH_LIBRARY_FRAGMENT(_C, ops) {
       "                             Tensor! ws_cand_ids, Tensor! out_ids,"
       "                             Tensor! out_vals) -> ()");
   ops.def(
+      "bf16_lm_head_prepare_screen_g32(Tensor w_bf16, Tensor! w_q8,"
+      "                                Tensor! w_scale_g32,"
+      "                                Tensor! w_res_norm) -> ()");
+  ops.def(
+      "bf16_screened_lm_head_argmax_g32(Tensor x, Tensor w_bf16, Tensor w_q8,"
+      "                                 Tensor w_scale_g32, Tensor w_res_norm,"
+      "                                 Tensor! ws_ub, Tensor! ws_meta_u32,"
+      "                                 Tensor! ws_cand_ids, Tensor! out_ids,"
+      "                                 Tensor! out_vals) -> ()");
+  ops.def(
+      "bf16_screened_lm_head_minp_sample("
+      "    Tensor x, Tensor w_bf16, Tensor w_q8, Tensor w_scale_g32,"
+      "    Tensor w_res_norm, Tensor expanded_idx_mapping,"
+      "    Tensor temperature, Tensor min_p, Tensor seeds, Tensor pos,"
+      "    Tensor draft_sampled, Tensor cu_num_logits, Tensor idx_mapping,"
+      "    Tensor prefill_len, int num_spec_steps,"
+      "    Tensor! ws_ub, Tensor! ws_meta_u32, Tensor! ws_cand_ids,"
+      "    Tensor! ws_cand_logits, Tensor! out_sampled,"
+      "    Tensor! out_num_sampled) -> ()");
+  ops.def(
+      "bf16_lm_head_prepare_screen_int6(Tensor w_bf16, Tensor! w_q6_lo,"
+      "                                 Tensor! w_q6_hi, Tensor! w_scale_g64,"
+      "                                 Tensor! w_res_norm) -> ()");
+  ops.def(
+      "bf16_screened_lm_head_argmax_int6(Tensor x, Tensor w_bf16,"
+      "                                  Tensor w_q6_lo, Tensor w_q6_hi,"
+      "                                  Tensor w_scale_g64, Tensor w_res_norm,"
+      "                                  Tensor! ws_ub, Tensor! ws_meta_u32,"
+      "                                  Tensor! ws_cand_ids, Tensor! out_ids,"
+      "                                  Tensor! out_vals) -> ()");
+  ops.def(
       "bf16_screened_lm_head_topk(Tensor x, Tensor w_bf16, Tensor w_q8,"
       "                           Tensor w_scale, Tensor w_res_norm,"
       "                           Tensor! ws_ub, Tensor! ws_lb,"

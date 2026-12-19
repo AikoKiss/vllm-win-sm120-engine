@@ -1885,6 +1885,139 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             sampling_mask_tensors=None,
         )
 
+    def _try_screened_minp_sample(
+        self,
+        hidden_states: torch.Tensor,
+        input_batch: InputBatch,
+        grammar_output: GrammarOutput | None,
+    ) -> SamplerOutput | None:
+        if (
+            os.getenv("VLLM_WIN_MINP_SCREENED_VERIFY", "1") == "0"
+            or self.batch_sharder is not None
+            or grammar_output is not None
+            or input_batch.num_reqs == 0
+            or self.sampler is None
+            or self.sampler.compute_nans
+            or self.sampler.return_sampling_mask
+            or self.sampler.trace_replay_state is not None
+            or hidden_states.dtype != torch.bfloat16
+        ):
+            return None
+        num_logits = int(input_batch.logits_indices.shape[0])
+        if not (1 <= num_logits <= 8):
+            return None
+        idx_mapping_np = input_batch.idx_mapping_np
+        ss = self.sampler.sampling_states
+        if self.sampler.get_logprobs_dims(idx_mapping_np) is not None:
+            return None
+        # Only allow pure temperature + min_p (no top_k, no top_p < 1, no
+        # penalties, logit_bias, bad_words, thinking_budget, or custom LPs).
+        temps_np = ss.temperature.np[idx_mapping_np]
+        minps_np = ss.min_p.np[idx_mapping_np]
+        if (
+            not bool(np.all(temps_np > 0.0))
+            or not bool(np.all(minps_np > 0.0))
+            or bool(np.any(ss.top_p.np[idx_mapping_np] != 1.0))
+            or bool(np.any(ss.top_k.np[idx_mapping_np] != ss.vocab_size))
+            or bool(np.any(self.sampler.has_extra_logits_processing[idx_mapping_np]))
+        ):
+            return None
+
+        is_spec = input_batch.num_draft_tokens > 0 and self.rejection_sampler is not None
+        if is_spec:
+            rs = self.rejection_sampler
+            assert rs is not None
+            if (
+                rs.watermark_key is not None
+                or rs.synthetic_conditional_rates is not None
+                or rs.use_block_verification
+                or rs.fly_window_size != 0
+                or (self.speculator is not None and self.speculator.draft_logits is not None)
+            ):
+                return None
+            num_spec_steps = int(rs.num_speculative_steps)
+        else:
+            num_spec_steps = 0
+
+        target = getattr(self.model, "language_model", self.model)
+        lm_head = getattr(target, "lm_head", None) or getattr(self.model, "lm_head", None)
+        lp = getattr(target, "logits_processor", None) or getattr(
+            self.model, "logits_processor", None
+        )
+        if (
+            lm_head is None
+            or lp is None
+            or getattr(lm_head, "bias", None) is not None
+            or getattr(lm_head, "weight", None) is None
+            or getattr(lp, "scale", 1.0) != 1.0
+            or getattr(lp, "soft_cap", None) is not None
+            or getattr(lp, "logits_as_input", False)
+        ):
+            return None
+
+        screened = getattr(lm_head, "_screened_bf16_head", None)
+        if screened is None and self.speculator is not None:
+            spec_model = getattr(self.speculator, "model", None)
+            spec_head = getattr(spec_model, "lm_head", None)
+            spec_screened = (
+                getattr(spec_head, "_screened_bf16_head", None)
+                if spec_head is not None
+                else None
+            )
+            if (
+                spec_screened is not None
+                and spec_head.weight.data_ptr() == lm_head.weight.data_ptr()
+                and spec_head.weight.shape == lm_head.weight.shape
+            ):
+                screened = spec_screened
+        if screened is None or not hasattr(screened, "supports_minp_sample") or not screened.supports_minp_sample():
+            return None
+
+        from vllm.v1.worker.gpu.spec_decode.rejection_sampler import gather_draft_sampled
+
+        sample_hidden_states = hidden_states[input_batch.logits_indices]
+        if is_spec:
+            draft_sampled, pos = gather_draft_sampled(
+                input_batch.input_ids,
+                input_batch.positions,
+                input_batch.logits_indices,
+                input_batch.expanded_idx_mapping,
+                input_batch.expanded_local_pos,
+                self.sampler.req_states.prefill_len.gpu,
+            )
+        else:
+            draft_sampled = input_batch.positions.new_full((num_logits,), -1, dtype=torch.int64)
+            pos = input_batch.positions[input_batch.logits_indices]
+
+        sampled, num_sampled = screened.minp_rejection_sample(
+            sample_hidden_states,
+            input_batch.expanded_idx_mapping,
+            ss.temperature.gpu,
+            ss.min_p.gpu,
+            ss.seeds.gpu,
+            pos,
+            draft_sampled,
+            input_batch.cu_num_logits,
+            input_batch.idx_mapping,
+            self.sampler.req_states.prefill_len.gpu,
+            num_spec_steps,
+        )
+        num_sampled, num_rejected = get_num_sampled_and_rejected(
+            num_sampled,
+            input_batch.seq_lens,
+            input_batch.cu_num_logits,
+            input_batch.idx_mapping,
+            self.sampler.req_states.prefill_len.gpu,
+        )
+        return SamplerOutput(
+            sampled_token_ids=sampled,
+            logprobs_tensors=None,
+            num_nans=None,
+            num_sampled=num_sampled,
+            num_rejected=num_rejected,
+            sampling_mask_tensors=None,
+        )
+
     def sample(
         self,
         hidden_states: torch.Tensor,
@@ -1894,6 +2027,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         fast_out = self._try_screened_greedy_sample(
             hidden_states, input_batch, grammar_output
         )
+        if fast_out is None:
+            fast_out = self._try_screened_minp_sample(
+                hidden_states, input_batch, grammar_output
+            )
         if fast_out is not None:
             return fast_out, fast_out.num_sampled, fast_out.num_rejected
         shard_metadata = None
