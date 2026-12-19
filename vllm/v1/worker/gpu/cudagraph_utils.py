@@ -55,6 +55,7 @@ from vllm.v1.worker.gpu.input_batch import (
     set_dummy_context,
 )
 from vllm.v1.worker.gpu.model_states.interface import ModelState
+from vllm.v1.worker.gpu.rust_driver import get_rust_driver
 from vllm.v1.worker.ubatch_utils import check_ubatch_thresholds, get_num_ubatches
 from vllm.v1.worker.utils import AttentionGroup, clear_layer_kv_caches
 
@@ -201,6 +202,8 @@ class CudaGraphManager:
         self._lora_dispatch_map, self._max_lora_case = self._build_lora_dispatch_map()
 
         self.graphs: dict[BatchExecutionDescriptor, torch.cuda.CUDAGraph] = {}
+        self._rust_driver = get_rust_driver()
+        self._rust_graph_execs: dict[BatchExecutionDescriptor, int] = {}
         self.pool = current_platform.get_global_graph_pool() if cudagraph_mode else None
         # The stream of the last capture; graphs replayed inside these ones (in
         # their eager breaks) can capture on it to share the pool's free blocks.
@@ -438,6 +441,7 @@ class CudaGraphManager:
         kept, so `needs_capture()` still reports the work to redo.
         """
         self.graphs.clear()
+        self._rust_graph_execs.clear()
         self._graphs_captured = False
         if self.breakable_cg_runner is not None:
             BreakableCUDAGraphWrapper.clear_all_graphs()
@@ -545,6 +549,22 @@ class CudaGraphManager:
                             free_after = torch.accelerator.get_memory_info()[0]
                             self._capture_mem_samples.append(free_before - free_after)
                         self.graphs[desc] = graph
+                        if (
+                            self._rust_driver is not None
+                            and not getattr(graph, "_replay_start_hooks", None)
+                            and not getattr(graph, "_replay_end_hooks", None)
+                            and not getattr(
+                                getattr(graph, "_retained", None),
+                                "sync_before_fire",
+                                False,
+                            )
+                        ):
+                            try:
+                                exec_h = graph.raw_cuda_graph_exec()
+                                if isinstance(exec_h, int) and exec_h > 0:
+                                    self._rust_graph_execs[desc] = exec_h
+                            except Exception:
+                                pass
                         compilation_counter.num_cudagraph_captured += 1
 
         self._graphs_captured = True
@@ -614,6 +634,17 @@ class CudaGraphManager:
         # cannot see. Without this, replay could overwrite static buffers
         # while those copies are still in flight.
         get_offloader().sync_prev_onload()
+        if (
+            self._rust_driver is not None
+            and not torch.cuda.graphs._global_replay_start_hooks
+            and not torch.cuda.graphs._global_replay_end_hooks
+        ):
+            exec_h = self._rust_graph_execs.get(desc)
+            if exec_h:
+                self._rust_driver.launch_graph(
+                    exec_h, torch.cuda.current_stream(self.device).cuda_stream
+                )
+                return
         self.graphs[desc].replay()
 
     def init_breakable_cg_runner(

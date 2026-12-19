@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/vllm-cuda-rt",
     "crates/vllm-rust-serve",
+    "crates/vllm-rust-driver",
 ]
 
 [profile.release]

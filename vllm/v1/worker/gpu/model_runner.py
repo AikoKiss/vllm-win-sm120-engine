@@ -154,6 +154,7 @@ from vllm.v1.worker.gpu.mm.lora import set_active_mm_loras
 from vllm.v1.worker.gpu.model_states import init_model_state
 from vllm.v1.worker.gpu.pool.pooling_runner import PoolingRunner
 from vllm.v1.worker.gpu.pp_utils import PPHandler
+from vllm.v1.worker.gpu.rust_driver import get_rust_driver, get_spin_limit_us
 from vllm.v1.worker.gpu.sample.batch_shard import (
     BatchSharder,
     all_to_all_vocab_shards,
@@ -340,6 +341,28 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             max_num_tokens=self.max_num_tokens,
             device=self.device,
         )
+        # Static metadata buffers + Rust 2-frame CUDA driver transport rings.
+        self._static_idx_mapping = torch.zeros(
+            self.max_num_reqs, dtype=torch.int64, device=self.device
+        )
+        self._static_cu_num_logits = torch.zeros(
+            self.max_num_reqs + 1, dtype=torch.int32, device=self.device
+        )
+        self._static_arange_i32 = torch.arange(
+            self.max_num_reqs + 1, dtype=torch.int32, device=self.device
+        )
+        self._static_zeros_i32 = torch.zeros(
+            self.max_num_reqs, dtype=torch.int32, device=self.device
+        )
+        self._rust_driver = get_rust_driver()
+        self._rust_input_ring = None
+        self._rust_readback_ring = None
+        if self._rust_driver is not None:
+            ring_frames = max(4, self.vllm_config.max_concurrent_batches + 2)
+            self._rust_input_ring = self._rust_driver.InputStagingRing(
+                num_frames=ring_frames,
+                frame_bytes=max(65536, (self.max_num_reqs + 2) * 32),
+            )
         self.fast_prefill: FastPrefillHelper | None = None
         if self.use_pp:
             self.pp_handler = PPHandler(
@@ -452,6 +475,13 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.num_speculative_steps
             + self.model_state.num_new_sampled_tokens_per_step
         )
+        if self._rust_driver is not None:
+            ring_frames = max(4, self.vllm_config.max_concurrent_batches + 2)
+            self._rust_readback_ring = self._rust_driver.ReadbackRing(
+                num_frames=ring_frames,
+                max_reqs=self.max_num_reqs,
+                max_cols=max(1, self.decode_query_len),
+            )
 
         draft_logits = (
             self.speculator.draft_logits
@@ -1473,26 +1503,30 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         req_ids = batch_req_state.req_ids
         num_scheduled_tokens_np = batch_req_state.num_scheduled_tokens
         idx_mapping_np = batch_req_state.idx_mapping_np
-        idx_mapping = async_tensor_h2d(
-            idx_mapping_np, device=self.device, dtype=torch.int64
-        )
         num_reqs = len(req_ids)
 
         # Get the number of draft tokens for each request.
         draft_tokens = scheduler_output.scheduled_spec_decode_tokens
+        # The general branch also serves a no-draft batch with k != 1, and
+        # compact_batch's budget is only primed when drafts are scheduled.
+        adaptive_verification = self.adaptive_verification if draft_tokens else None
+        use_rust_h2d = (
+            self._rust_input_ring is not None
+            and adaptive_verification is None
+            and not self.use_pp
+            and self.pcp_manager is None
+            and num_reqs <= self.max_num_reqs
+        )
         num_draft_tokens_per_req = None
-        if not draft_tokens and self.model_state.num_new_sampled_tokens_per_step == 1:
+        no_draft_fast = (
+            not draft_tokens and self.model_state.num_new_sampled_tokens_per_step == 1
+        )
+        if no_draft_fast:
             # No draft token scheduled (common case).
             total_num_draft_tokens = 0
             total_num_logits = num_reqs
             cu_num_logits_np = np.arange(num_reqs + 1, dtype=np.int32)
-            cu_num_logits = torch.arange(
-                num_reqs + 1, device=self.device, dtype=torch.int32
-            )
-            expanded_idx_mapping = idx_mapping
-            expanded_local_pos = torch.zeros(
-                num_reqs, dtype=torch.int32, device=self.device
-            )
+            cu_num_logits_upload = None
         else:
             num_draft_tokens_per_req = batch_req_state.num_draft_tokens_np
             if num_draft_tokens_per_req is None:
@@ -1508,11 +1542,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             cu_num_logits_np = np.empty(num_reqs + 1, dtype=np.int32)
             cu_num_logits_np[0] = 0
             np.cumsum(num_logits, out=cu_num_logits_np[1:])
-            cu_num_logits = async_tensor_h2d(cu_num_logits_np, device=self.device)
+            cu_num_logits_upload = cu_num_logits_np
 
-        # The general branch also serves a no-draft batch with k != 1, and
-        # compact_batch's budget is only primed when drafts are scheduled.
-        adaptive_verification = self.adaptive_verification if draft_tokens else None
         num_scheduled_tokens_upper_bound = num_scheduled_tokens_np
         num_admitted_draft_tokens = None
         if adaptive_verification is not None:
@@ -1537,7 +1568,60 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # Some attention backends like FA3 require query_start_loc to be non-decreasing.
         query_start_loc_np[num_reqs + 1 :] = num_tokens
         query_start_loc = self.input_buffers.query_start_loc
-        async_tensor_h2d(query_start_loc_np, out=query_start_loc)
+
+        if use_rust_h2d:
+            idx_mapping_i64 = (
+                idx_mapping_np
+                if (
+                    idx_mapping_np.dtype == np.int64
+                    and idx_mapping_np.flags.c_contiguous
+                )
+                else np.ascontiguousarray(idx_mapping_np, dtype=np.int64)
+            )
+            cu_upload = (
+                None
+                if cu_num_logits_upload is None
+                else (
+                    cu_num_logits_upload
+                    if (
+                        cu_num_logits_upload.dtype == np.int32
+                        and cu_num_logits_upload.flags.c_contiguous
+                    )
+                    else np.ascontiguousarray(cu_num_logits_upload, dtype=np.int32)
+                )
+            )
+            self._rust_input_ring.upload_prepare_inputs(
+                self.main_stream.cuda_stream,
+                idx_mapping_i64,
+                self._static_idx_mapping.data_ptr(),
+                cu_upload,
+                self._static_cu_num_logits.data_ptr(),
+                query_start_loc_np,
+                query_start_loc.data_ptr(),
+                get_spin_limit_us(),
+            )
+            idx_mapping = self._static_idx_mapping[:num_reqs]
+            if no_draft_fast:
+                cu_num_logits = self._static_arange_i32[: num_reqs + 1]
+                expanded_idx_mapping = idx_mapping
+                expanded_local_pos = self._static_zeros_i32[:num_reqs]
+            else:
+                cu_num_logits = self._static_cu_num_logits[: num_reqs + 1]
+        else:
+            idx_mapping = async_tensor_h2d(
+                idx_mapping_np, device=self.device, dtype=torch.int64
+            )
+            if no_draft_fast:
+                cu_num_logits = torch.arange(
+                    num_reqs + 1, device=self.device, dtype=torch.int32
+                )
+                expanded_idx_mapping = idx_mapping
+                expanded_local_pos = torch.zeros(
+                    num_reqs, dtype=torch.int32, device=self.device
+                )
+            else:
+                cu_num_logits = async_tensor_h2d(cu_num_logits_np, device=self.device)
+            async_tensor_h2d(query_start_loc_np, out=query_start_loc)
         if adaptive_verification is not None:
             (
                 cu_num_logits,
@@ -2316,6 +2400,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             copy_stream=self.output_copy_stream,
             check_ep_fault=self.check_ep_fault,
             pending_aux_output=pending_aux_output,
+            readback_ring=self._rust_readback_ring,
         )
 
         # Collect KV transfer results now; finalize saves after the drafter runs.

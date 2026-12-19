@@ -1,0 +1,13 @@
+[package]
+name = "vllm-rust-driver"
+version = "0.1.0"
+edition = "2021"
+description = "PyO3 in-process Rust 2-frame CUDA graph driver and batched transport for vllm-win-sm120"
+
+[lib]
+name = "vllm_rust_driver"
+crate-type = ["cdylib"]
+
+[dependencies]
+vllm-cuda-rt = { path = "../vllm-cuda-rt" }
+pyo3 = { version = "0.24", features = ["extension-module"] }

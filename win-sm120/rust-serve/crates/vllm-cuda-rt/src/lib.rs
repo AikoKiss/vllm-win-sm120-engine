@@ -13,6 +13,8 @@
 
 #![allow(non_camel_case_types, non_snake_case)]
 
+pub mod transport;
+
 use libloading::Library;
 use std::ffi::c_void;
 use std::sync::OnceLock;

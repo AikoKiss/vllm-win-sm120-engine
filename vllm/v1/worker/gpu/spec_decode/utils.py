@@ -12,6 +12,7 @@ from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.outputs import DraftTokenIds
 from vllm.v1.worker.gpu.async_utils import async_copy_to_np, new_d2h_stream
 from vllm.v1.worker.gpu.input_batch import InputBatch
+from vllm.v1.worker.gpu.rust_driver import get_rust_driver, get_spin_limit_us
 
 logger = init_logger(__name__)
 
@@ -59,8 +60,12 @@ class DraftTokensHandler:
     def __init__(self, device: torch.device | None = None):
         self.device = device
         self.copy_stream = new_d2h_stream(device)
-        # Blocking (sleep) event to avoid busy-polling the CUDA driver lock.
-        self.copy_event = torch.cuda.Event(blocking=True)
+        self._rust_driver = get_rust_driver()
+        if self._rust_driver is not None:
+            self.copy_event = torch.cuda.Event(blocking=False)
+        else:
+            # Blocking (sleep) event to avoid busy-polling the CUDA driver lock.
+            self.copy_event = torch.cuda.Event(blocking=True)
         self._copy_pending = False
 
         # Latest drafts per live request: a row view into an async-copied
@@ -115,7 +120,12 @@ class DraftTokensHandler:
         grammar bitmask, or for all live requests if sampling isn't deferred.
         Requests without retained drafts are omitted."""
         if self._copy_pending:
-            self.copy_event.synchronize()
+            if self._rust_driver is not None:
+                self._rust_driver.spin_wait_event(
+                    self.copy_event.cuda_event, get_spin_limit_us()
+                )
+            else:
+                self.copy_event.synchronize()
             self._copy_pending = False
 
         drafts_by_req = self._draft_tokens_by_req

@@ -3,7 +3,7 @@
 import contextlib
 from collections.abc import Iterator
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import torch
@@ -18,6 +18,7 @@ from vllm.v1.outputs import (
     ModelRunnerOutput,
     PoolerOutput,
 )
+from vllm.v1.worker.gpu.rust_driver import get_rust_driver, get_spin_limit_us
 from vllm.v1.worker.gpu.sample.output import SamplerOutput, SamplingMaskTensors
 from vllm.v1.worker.utils import raise_if_nan_logits
 
@@ -124,6 +125,7 @@ class AsyncOutput(AsyncModelRunnerOutput):
         copy_stream: torch.cuda.Stream,
         check_ep_fault: bool,
         pending_aux_output: "PendingAuxOutput | None",
+        readback_ring: Any | None = None,
     ):
         # NOTE(woosuk): We must retain references to the GPU tensors,
         # as the copy operations are performed on a different CUDA stream than
@@ -132,10 +134,67 @@ class AsyncOutput(AsyncModelRunnerOutput):
         self.sampler_output = sampler_output
         self.num_sampled_tokens = num_sampled_tokens
         self.pending_aux_output = pending_aux_output
-        # Blocking (sleep) event to avoid busy-polling the CUDA driver lock.
-        self.copy_event = torch.cuda.Event(blocking=True)
+        self._rust_ring: Any | None = None
+        self._rust_slot: int = -1
+        self._rust_driver_wait: Any | None = None
         self._has_fault: torch.Tensor | None = None
         self._has_fault_gpu: torch.Tensor | None = None
+
+        # Fast path: Hyperflare-style Rust 2-frame pinned readback ring +
+        # cuMemcpyBatchAsync_v2 + ParkMode::Spin wait (zero per-step pinned alloc).
+        sampled_t = sampler_output.sampled_token_ids
+        nans_t = sampler_output.num_nans
+        if (
+            readback_ring is not None
+            and sampler_output.logprobs_tensors is None
+            and sampler_output.sampling_mask_tensors is None
+            and not model_runner_output.prompt_logprobs_dict
+            and not model_runner_output.prompt_token_id_logprobs_dict
+            and pending_aux_output is None
+            and not check_ep_fault
+            and sampled_t.is_cuda
+            and num_sampled_tokens.is_cuda
+            and sampled_t.ndim == 2
+            and sampled_t.is_contiguous()
+            and num_sampled_tokens.is_contiguous()
+            and sampled_t.dtype in (torch.int32, torch.int64)
+            and num_sampled_tokens.dtype in (torch.int32, torch.int64)
+            and (
+                nans_t is None
+                or (
+                    nans_t.is_cuda
+                    and nans_t.is_contiguous()
+                    and nans_t.dtype in (torch.int32, torch.int64)
+                )
+            )
+        ):
+            nans_ptr = nans_t.data_ptr() if nans_t is not None else 0
+            nans_itemsize = nans_t.element_size() if nans_t is not None else 0
+            slot = readback_ring.try_submit(
+                main_stream.cuda_stream,
+                copy_stream.cuda_stream,
+                sampled_t.data_ptr(),
+                sampled_t.shape[0],
+                sampled_t.shape[1],
+                sampled_t.element_size(),
+                num_sampled_tokens.data_ptr(),
+                num_sampled_tokens.element_size(),
+                nans_ptr,
+                nans_itemsize,
+            )
+            if slot >= 0:
+                self._rust_ring = readback_ring
+                self._rust_slot = slot
+                return
+
+        rust_driver = get_rust_driver()
+        if rust_driver is not None:
+            # Non-blocking event waited via Rust ParkMode::Spin (no Windows sleep jitter).
+            self.copy_event = torch.cuda.Event(blocking=False)
+            self._rust_driver_wait = rust_driver
+        else:
+            # Blocking (sleep) event to avoid busy-polling the CUDA driver lock.
+            self.copy_event = torch.cuda.Event(blocking=True)
         if check_ep_fault:
             # Computed on the main stream: the copy stream only carries copies.
             self._has_fault_gpu = get_ep_all2all_manager().query_fault()
@@ -175,8 +234,39 @@ class AsyncOutput(AsyncModelRunnerOutput):
                 self._has_fault = self._has_fault_gpu.to("cpu", non_blocking=True)
             self.copy_event.record(copy_stream)
 
+    def __del__(self):
+        slot = getattr(self, "_rust_slot", -1)
+        if slot >= 0:
+            self._rust_slot = -1
+            ring = getattr(self, "_rust_ring", None)
+            if ring is not None:
+                try:
+                    ring.release_slot(slot)
+                except Exception:
+                    pass
+
     def get_output(self) -> ModelRunnerOutput:
-        self.copy_event.synchronize()
+        if self._rust_slot >= 0:
+            slot = self._rust_slot
+            self._rust_slot = -1
+            sampled_token_ids, num_nans = self._rust_ring.wait_and_read(
+                slot, get_spin_limit_us()
+            )
+            self.model_runner_output.sampled_token_ids = sampled_token_ids
+            if num_nans is not None:
+                self.model_runner_output.num_nans_in_logits = dict(
+                    zip(self.model_runner_output.req_ids, num_nans)
+                )
+                if envs.VLLM_RAISE_ON_LOGIT_NANS:
+                    raise_if_nan_logits(self.model_runner_output.num_nans_in_logits)
+            return self.model_runner_output
+
+        if self._rust_driver_wait is not None:
+            self._rust_driver_wait.spin_wait_event(
+                self.copy_event.cuda_event, get_spin_limit_us()
+            )
+        else:
+            self.copy_event.synchronize()
 
         # NOTE(woosuk): The following code is to ensure compatibility with
         # the existing model runner.
@@ -237,8 +327,14 @@ class AsyncPoolingOutput(AsyncModelRunnerOutput):
     ):
         self.model_runner_output = model_runner_output
         self.pooler_output = pooler_output
-        # Blocking (sleep) event to avoid busy-polling the CUDA driver lock.
-        self.copy_event = torch.cuda.Event(blocking=True)
+        rust_driver = get_rust_driver()
+        if rust_driver is not None:
+            self.copy_event = torch.cuda.Event(blocking=False)
+            self._rust_driver_wait: Any | None = rust_driver
+        else:
+            # Blocking (sleep) event to avoid busy-polling the CUDA driver lock.
+            self.copy_event = torch.cuda.Event(blocking=True)
+            self._rust_driver_wait = None
 
         with stream(copy_stream, main_stream):
             copy_stream.wait_stream(main_stream)
@@ -265,7 +361,12 @@ class AsyncPoolingOutput(AsyncModelRunnerOutput):
             pooler_output = list(self.pooler_output_cpu.unbind(dim=0))
         else:
             pooler_output = self.pooler_output_cpu
-        self.copy_event.synchronize()
+        if self._rust_driver_wait is not None:
+            self._rust_driver_wait.spin_wait_event(
+                self.copy_event.cuda_event, get_spin_limit_us()
+            )
+        else:
+            self.copy_event.synchronize()
         self.model_runner_output.pooler_output = pooler_output
         return self.model_runner_output
 
