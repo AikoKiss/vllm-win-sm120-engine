@@ -286,12 +286,28 @@ class ML5ExpertStreamManager:
         self.slot_ready_event: list[torch.cuda.Event | None] = []
         self.gid_to_slot: dict[int, int] = {}
         self.clock_hand = 0
+        # Optional disjoint peer-ownership filter (Strata DISJOINT_EXPERT_CACHE):
+        # experts held by a peer GPU are excluded from primary VRAM promotion.
+        self._disjoint_cache_enabled = (
+            os.getenv("VLLM_ML5_DISJOINT_EXPERT_CACHE", "0") == "1"
+        )
+        self._peer_owned_gids: set[int] = set()
 
-        # Tier 0 telemetry
+        # Eviction policy: 2-bit saturating LFU-CLOCK (default) or classic 1-bit CLOCK
+        self.evict_policy = (
+            os.getenv("VLLM_ML5_EXPERT_EVICT_POLICY", "lfu_clock").strip().lower()
+        )
+        if self.evict_policy not in ("lfu_clock", "clock"):
+            self.evict_policy = "lfu_clock"
+
+        # Tier 0 & Tier 1/2 telemetry
         self.tier0_hits = 0
         self.tier0_misses = 0
         self.tier0_evictions = 0
         self.tier0_spills = 0
+        self.decode_sync_calls = 0
+        self.decode_async_calls = 0
+        self.io_wait_ms_total = 0.0
 
         if allocate_vram_pool:
             self._allocate_vram_pool(resolved_gpu_mb)
@@ -394,8 +410,22 @@ class ML5ExpertStreamManager:
         assert self.vram_pool is not None
         return self.vram_pool.data_ptr() + slot_idx * self.slot_stride
 
+    def set_peer_owned_experts(self, gids: set[int] | list[int]) -> None:
+        """Register experts owned by a peer GPU tier (Strata DISJOINT_EXPERT_CACHE)."""
+        with self._lock:
+            self._peer_owned_gids = {int(g) for g in gids}
+
+    def is_peer_owned(self, gid: int) -> bool:
+        return self._disjoint_cache_enabled and gid in self._peer_owned_gids
+
+    def _touch_slot(self, s: int, *, is_new: bool = False) -> None:
+        if self.evict_policy == "lfu_clock":
+            self.slot_ref[s] = 1 if is_new else min(3, self.slot_ref[s] + 1)
+        else:
+            self.slot_ref[s] = 1
+
     def _select_victim_slots(self, count: int, pinned: set[int]) -> list[int]:
-        """Select `count` Tier 0 VRAM slots via CLOCK, never evicting `pinned` slots."""
+        """Select `count` Tier 0 VRAM slots via 2-bit LFU-CLOCK or 1-bit CLOCK, never evicting `pinned`."""
         C = self.num_cache_slots
         chosen: list[int] = []
         chosen_set: set[int] = set()
@@ -408,9 +438,9 @@ class ML5ExpertStreamManager:
             if self.slot_to_gid[s] == -1 and s not in pinned and s not in chosen_set:
                 chosen.append(s)
                 chosen_set.add(s)
-        # Second pass: CLOCK sweep
+        # Second pass: LFU-CLOCK / CLOCK sweep
         attempts = 0
-        max_attempts = C * 4 + count
+        max_attempts = C * (6 if self.evict_policy == "lfu_clock" else 4) + count
         while len(chosen) < count and attempts < max_attempts:
             attempts += 1
             s = self.clock_hand
@@ -418,7 +448,10 @@ class ML5ExpertStreamManager:
             if s in pinned or s in chosen_set:
                 continue
             if self.slot_ref[s] > 0:
-                self.slot_ref[s] = 0
+                if self.evict_policy == "lfu_clock":
+                    self.slot_ref[s] -= 1
+                else:
+                    self.slot_ref[s] = 0
                 continue
             chosen.append(s)
             chosen_set.add(s)
@@ -455,7 +488,7 @@ class ML5ExpertStreamManager:
             gid = base_gid + le
             s = self.gid_to_slot.get(gid)
             if s is not None:
-                self.slot_ref[s] = 1
+                self._touch_slot(s, is_new=False)
                 pinned_slots.add(s)
                 gid_to_slot[gid] = s
                 self.tier0_hits += 1
@@ -488,7 +521,7 @@ class ML5ExpertStreamManager:
                     spill_gids.append(old_gid)
                     spill_vptrs.append(self.slot_vram_ptr(s))
                 self.slot_to_gid[s] = gid
-                self.slot_ref[s] = 1
+                self._touch_slot(s, is_new=True)
                 self.gid_to_slot[gid] = s
                 gid_to_slot[gid] = s
                 pinned_slots.add(s)
@@ -572,12 +605,17 @@ class ML5ExpertStreamManager:
         """Wait for async fetch to enqueue and synchronize compute_stream with copy_stream."""
         cs = compute_stream or torch.cuda.current_stream(self.device)
         if handle.has_io:
+            t_wait0 = time.perf_counter()
             if handle.copy_done_event is None:
+                self.decode_async_calls += 1
                 self._streamer.wait_fetch_async()
                 ev = torch.cuda.Event(blocking=False)
                 ev.record(self.copy_stream)
                 handle.copy_done_event = ev
+            else:
+                self.decode_sync_calls += 1
             cs.wait_event(handle.copy_done_event)
+            self.io_wait_ms_total += (time.perf_counter() - t_wait0) * 1000.0
         assert handle.slot_topk_ids is not None
         return handle.slot_topk_ids
 
@@ -620,7 +658,7 @@ class ML5ExpertStreamManager:
             gid = base_gid + le
             s = self.gid_to_slot.get(gid)
             if s is not None:
-                self.slot_ref[s] = 1
+                self._touch_slot(s, is_new=False)
                 self.tier0_hits += 1
                 slot_ids.append(s)
             else:
@@ -679,15 +717,26 @@ class ML5ExpertStreamManager:
 
     def get_stats(self) -> dict[str, Any]:
         s = dict(self._streamer.get_stats())
+        t0_total = self.tier0_hits + self.tier0_misses
+        t1_hits = int(s.get("ram_cache_hits", 0))
+        t2_reads = int(s.get("ssd_reads", 0))
         s.update(
             {
                 "layout": self.layout,
+                "evict_policy": self.evict_policy,
                 "tier0_slots": self.num_cache_slots,
                 "tier0_bytes": self.num_cache_slots * self.slot_stride,
                 "tier0_hits": self.tier0_hits,
                 "tier0_misses": self.tier0_misses,
+                "tier0_hit_rate": round(self.tier0_hits / t0_total, 4) if t0_total > 0 else 0.0,
                 "tier0_evictions": self.tier0_evictions,
                 "tier0_spills": self.tier0_spills,
+                "tier1_hits": t1_hits,
+                "tier1_hit_rate": round(t1_hits / self.tier0_misses, 4) if self.tier0_misses > 0 else 0.0,
+                "tier2_reads": t2_reads,
+                "decode_async_calls": self.decode_async_calls,
+                "decode_sync_calls": self.decode_sync_calls,
+                "io_wait_ms_total": round(self.io_wait_ms_total, 2),
                 "scratch_slots": self.NUM_SCRATCH_SLOTS,
             }
         )

@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 96" width="96" height="96" role="img" aria-label="Aiko">
+  <defs>
+    <radialGradient id="avGlow" cx="50%" cy="38%" r="60%">
+      <stop offset="0%" stop-color="#FF9ECF" stop-opacity="0.34"/>
+      <stop offset="65%" stop-color="#4A82FF" stop-opacity="0.14"/>
+      <stop offset="100%" stop-color="#070B14" stop-opacity="1"/>
+    </radialGradient>
+    <linearGradient id="avHex" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#FFE6F3"/>
+      <stop offset="50%" stop-color="#FF9ECF"/>
+      <stop offset="100%" stop-color="#D968A3"/>
+    </linearGradient>
+    <linearGradient id="avRing" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#FF9ECF"/>
+      <stop offset="50%" stop-color="#8AB4FF"/>
+      <stop offset="100%" stop-color="#D968A3"/>
+    </linearGradient>
+  </defs>
+  <rect x="2" y="2" width="92" height="92" rx="46" fill="#0B1120" stroke="url(#avRing)" stroke-width="2.5"/>
+  <circle cx="48" cy="48" r="42" fill="url(#avGlow)"/>
+  <polygon points="48,18 74,33 74,63 48,78 22,63 22,33" fill="#111A2E" stroke="#4A82FF" stroke-width="1.5" stroke-opacity="0.5"/>
+  <polygon points="48,29 64,38.2 64,57.8 48,67 32,57.8 32,38.2" fill="url(#avHex)"/>
+  <path d="M48 39 L51.2 46.8 L59 50 L51.2 53.2 L48 61 L44.8 53.2 L37 50 L44.8 46.8 Z" fill="#0B1120" opacity="0.88"/>
+  <circle cx="48" cy="50" r="2.2" fill="#FFEBF5"/>
+</svg>

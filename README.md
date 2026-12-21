@@ -116,7 +116,33 @@ Built in `csrc/expert_direct_win.cpp` (`_expert_direct_C.pyd`) for running **Nem
 - **SM89 First-Class Support:** Runtime PDL check, branchless 1-cycle `__byte_perm` (`prmt.b32`) E2M1→FP16 decode, hardware E4M3 convert on `sm_89+`, decoupled `BASALT_MXFP4_ARCHS`.
 - **Read-Only Multi-SSD Mirrored Scheduler:** Exact `816`-sector (`3,342,336 B`, **0 B padding**) packed `(w1 | w1_scale | w2 | w2_scale)` slabs; sub-expert proportional splits for small decode misses (`K=1..6`), greedy EFT + water-filled tail split for prefill waves, `256 KiB` IoRing v3 sub-reads with overlapped NVMe→H2D DMA pipelining (`K>=4`), and exclusive Tier 0 VRAM ↔ Tier 1 `VirtualLock`'d CLOCK RAM ↔ Tier 2 Dual-NVMe cache.
 - **Measured (dual-SSD mirrored `ioring_mt`, `cuda:0` MCDM, bit-exact):** `K=1` **`423.1 µs` p50**, `K=2` **`689.8 µs` p50**, `K=10` **`2.99 ms` p50**, `K=32` **`10.38 GiB/s`**; WDDM `dstorage_gpu` `K=16` **`11.86 GiB/s`**.
-- Turnkey setup guide: [win-sm120/HANDOFF_4080S_32GB.md](win-sm120/HANDOFF_4080S_32GB.md).
+- **Turnkey setup guide:** [win-sm120/HANDOFF_4080S_32GB.md](win-sm120/HANDOFF_4080S_32GB.md).
+
+### 8. Aiko Super Inference Engine Upgrades (All-Cold Non-Greedy Verified)
+All upgrades below are **100% lossless**, verified **all-cold (`0 / 44,996` prefix-cache hits)** and **non-greedy only (`temperature=1.0, top_p=1.0, min_p=0.005`)** on **RTX PRO 6000 Blackwell (`cuda:0`, `sm_120`, 96 GB, MCDM)**:
+
+- **Latest Verified All-Cold Non-Greedy Benchmarks (`NemoChonk-Nano-95B-A7B-Preview`, Dynamic MTP `max_k=5`):**
+  - `BS=1`: **`367.3 tok/s`** avg (`6.17 ms/step`), `prose 312.7` (`5.95 ms`), `code 344.0` (`6.03 ms`), `json 360.4` (`6.15 ms`), `math 451.8` (`6.54 ms`, peak **`483.3 tok/s`**); short TTFT **`57.4 ms`**.
+  - `BS=2`: **`552.6 agg tok/s`** (`276.3/u`, **`7.01 ms/step`**, `-7.5%` step time, peak **`601.5`** on code).
+  - `BS=4`: **`726.1 agg tok/s`** (`181.5/u`, **`10.37 ms/step`**, TTFT **`113.4 ms`**, `-28.7%`).
+  - `BS=8 / 12 / 16 / 32 / 64`: **`950.6 / 1,212.0 / 1,345.7 / 1,784.6 / 2,371.4 agg tok/s`** (`BS=32` TTFT `866 → 225.8 ms`, **`-73.9%`**).
+  - Cold Prefill: `~512` **`73.7 ms / 7,354 tok/s`** (`+29.5%`), `~2048` **`100.5 ms / 19,185`**, `~4096` **`183.9 ms / 20,615`**, `~8192` **`339.2 ms / 22,117`**.
+- **CUDA-Graph & Multi-Arch Kernel Upgrades:**
+  - `csrc/quantization/fp4/strata_sm_kernels.cuh`: multi-arch lossless CUDA kernels (`dsa_radix_topk_prefill_sm120`, `mxfp4_wmma_moe_prefill_sm80`, `win_shm_*` zero-NCCL/zero-P2P communicator, `sigmoid_bias_topk_sm120`, `clamped_relu2_sm120`, `megatron_norm_concat_sm120`, `residual_add_two_rms_norm_sm120`).
+  - `24 KiB` dynamic SMEM cap for `TILE_M >= 6` (`K_WARP_ROWS=1`) in `mxfp4_mxfp8_sm120.cuh` (`1.9×–2.6×` faster `shared_w1`/`shared_w2`/`gdp_in` at `M=5..8`), hybrid CUDA-graph (Triton) / eager-prefill (CUDA) dispatch, and tuned `W8A16_MAX_M=8`, `UP_PROJ_GEMV_MAX_M=4`, `GATE_GEMV_MAX_M=1`.
+  - Lowered capability gates (`has_device_capability(80)`) for RTX 3000 (`sm_80`/`sm_86`) & RTX 4000 (`sm_89`); standalone `nvcc -c` compile check passed cleanly for `sm_80`, `sm_86`, `sm_89`.
+- **Aiko Super Inference Engine Web Dashboard (`vllm/entrypoints/serve/aiko_dashboard/`):** Dark/ice-blue/pastel-pink dashboard with live NVML/psutil telemetry, SSE monitor, and fixed **all-cold non-greedy Benchmark modal** (with Mistral `chat_template` HTTP 400 fallback & `/api/bench/metrics` + `/api/aiko/ssd-budget`).
+- **Dynamic MTP (`vllm/v1/spec_decode/dynamic/adaptive_mtp.py`) & Hybrid Suffix Overlay (`hybrid_overlay.py`):** Zero-sync online acceptance-adaptive draft depth `k` with batch-size ceilings and optional GPU suffix overlay.
+- **Portable Auto-Tuner & Deployer:** [win-sm120/tune_sm120.py](win-sm120/tune_sm120.py), [win-sm120/apply_aiko_upgrades.ps1](win-sm120/apply_aiko_upgrades.ps1), and RTX `3090`/`4090`/`4080S` launchers.
+- **Heterogeneous Layer Splitting, RAM KV & 2-Bit LFU-CLOCK Expert Streaming:**
+  - `vllm/distributed/heterogeneous_pp.py`: `vram` / `balanced` modes, `layer_weights` contiguous splitting, `probe_gpu_links()`, and `recommend_parallel_topology()`.
+  - `vllm/distributed/device_communicators/win_shm_communicator.py`: `8 MiB` default slots + `VLLM_WIN_SHM_TRY_P2P=1` probe.
+  - `vllm/models/mistral/mistral_large5/nvidia/expert_direct_storage.py`: 2-bit saturating LFU-CLOCK (`VLLM_ML5_EXPERT_EVICT_POLICY=lfu_clock|clock`) + live tier telemetry.
+  - `vllm/v1/kv_offload/cpu/policies/sensitivity.py`: `estimate_ram_kv_budget(...)` (`25,890.8 tok/GiB` for NemoChonk MLA-576).
+- **Live NVMe SSD Expert Limit Calibration (`win-sm120/ssd_expert_limit.py` → `ssd_expert_limit_report.json`):**
+  - Exact `3.1875 MiB` NemoChonk expert record, `14.35 GB/s` pinned H2D ceiling on `cuda:0`.
+  - Single-drive `dstorage_mem` peaks: `D:\` Gen5 **`12.74 GB/s`** (`K=10` cliff), `C:\` Gen5 **`11.66 GB/s`**, `O:\` Optane P5801X **`5.39 GB/s`**.
+  - **Mirrored `O+C+D` `ioring_mt`:** **`27.27 GB/s`** peak (`K=16` cliff, **`0.26 ms`** `K=1` latency — `5.1×` faster than `dstorage_mem` multi-drive).
 
 ---
 

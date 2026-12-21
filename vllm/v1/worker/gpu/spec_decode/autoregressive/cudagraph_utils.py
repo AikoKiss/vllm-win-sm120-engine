@@ -65,16 +65,37 @@ class SpeculatorCudaGraphManager(CudaGraphManager):
         if specialize_spec_tokens:
             speculative_config = self.vllm_config.speculative_config
             assert speculative_config is not None
-            dense_schedule = build_dynamic_sd_schedule_lookup(
-                speculative_config.num_speculative_tokens_per_batch_size,
-                vllm_max_batch_size=self.max_num_reqs,
-                vllm_num_speculative_tokens=self.vllm_config.num_speculative_tokens,
-            )
+            if speculative_config.num_speculative_tokens_per_batch_size:
+                dense_schedule = build_dynamic_sd_schedule_lookup(
+                    speculative_config.num_speculative_tokens_per_batch_size,
+                    vllm_max_batch_size=self.max_num_reqs,
+                    vllm_num_speculative_tokens=self.vllm_config.num_speculative_tokens,
+                )
+            else:
+                dense_schedule = [0] + [
+                    self.vllm_config.num_speculative_tokens
+                ] * self.max_num_reqs
+            if speculative_config.dynamic_mtp_enabled:
+                from vllm.v1.spec_decode.dynamic.adaptive_mtp import (
+                    reachable_k_max_batch_sizes,
+                )
+
+                reachable = reachable_k_max_batch_sizes(
+                    max_num_seqs=self.max_num_reqs,
+                    max_k=self.vllm_config.num_speculative_tokens,
+                    min_k=speculative_config.dynamic_mtp_min_tokens,
+                    batch_size_caps=dense_schedule,
+                )
+                capture_ks = sorted(
+                    (k for k in reachable if k >= 2), reverse=True
+                )
+            else:
+                capture_ks = sorted(set(dense_schedule) - {0, 1}, reverse=True)
             self._capture_descs = {
                 mode: [
                     SpeculatorBatchDescriptor(**vars(desc), num_speculative_tokens=k)
                     for desc in descs
-                    for k in sorted(set(dense_schedule) - {0, 1}, reverse=True)
+                    for k in capture_ks
                 ]
                 for mode, descs in self._capture_descs.items()
             }

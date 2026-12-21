@@ -359,7 +359,7 @@ def _fused_wide_write_read_rms_norm(
             update.stride(),
         )
     if (
-        1 <= num_tokens <= 16
+        1 <= num_tokens <= int(os.getenv("VLLM_SM120_CUDA_WIDE_RES_MAX_M", "64"))
         and num_streams == 3
         and hidden_size == 3072
         and streams.dtype == torch.bfloat16
@@ -583,7 +583,7 @@ def wide_reads(
     w8a16_max_m = int(os.getenv("VLLM_SM120_W8A16_MAX_M", "4"))
     prefer_sm120_gemv = (
         1 <= streams.shape[0] <= w8a16_max_m
-        and current_platform.is_device_capability_family(120)
+        and current_platform.has_device_capability(80)
         and hasattr(torch.ops._C, "mxfp8_w8a16_gemv_sm120")
     )
     quantize = [

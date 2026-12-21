@@ -108,7 +108,7 @@ _HOPPER_ROWS_PER_64HEAD_TILE = 560
 def _rows_per_prefill_query(num_heads: int) -> int:
     if (
         current_platform.is_cuda()
-        and current_platform.is_device_capability_family(120)
+        and current_platform.has_device_capability(80)
         and os.getenv("VLLM_SM120_DIRECT_FP8_SPARSE_MQA", "1") != "0"
     ):
         return 0
@@ -234,7 +234,7 @@ class MistralSparseMQABackend(AttentionBackend):
     @classmethod
     def supports_compute_capability(cls, capability: DeviceCapability) -> bool:
         return capability.major in (9, 10, 12) or (
-            capability.major == 8 and capability.minor >= 9
+            capability.major == 8 and capability.minor >= 0
         )
 
     @classmethod

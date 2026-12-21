@@ -254,6 +254,8 @@ class SchedulerStats:
 
     perf_stats: PerfStats | None = None
 
+    dynamic_mtp_current_k: int | None = None
+
 
 @dataclass
 class RequestStateStats:

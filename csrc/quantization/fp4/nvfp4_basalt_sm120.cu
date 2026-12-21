@@ -700,6 +700,7 @@ void nvfp4_w4a16_moe_sm120(
 }
 
 #include "mxfp4_mxfp8_sm120.cuh"
+#include "strata_sm_kernels.cuh"
 
 STABLE_TORCH_LIBRARY_IMPL(_C, CUDA, m) {
   m.impl("nvfp4_w4a16_gemv_sm120", TORCH_BOX(&nvfp4_w4a16_gemv_sm120));
@@ -744,6 +745,23 @@ STABLE_TORCH_LIBRARY_IMPL(_C, CUDA, m) {
   m.impl("bf16_c12_gemv_sm120", TORCH_BOX(&bf16_c12_gemv_sm120));
   m.impl("bf16_c12_dual_gemv_sm120", TORCH_BOX(&bf16_c12_dual_gemv_sm120));
   m.impl("gdp_prefill_scan_sm120", TORCH_BOX(&gdp_prefill_scan_sm120));
+  m.impl("dsa_radix_topk_prefill_sm120",
+         TORCH_BOX(&vllm::strata_sm::dsa_radix_topk_prefill_sm120));
+  m.impl("mxfp4_wmma_moe_prefill_sm80",
+         TORCH_BOX(&vllm::strata_sm::mxfp4_wmma_moe_prefill_sm80));
+  m.impl("win_shm_allreduce", TORCH_BOX(&vllm::strata_sm::win_shm_allreduce));
+  m.impl("win_shm_broadcast", TORCH_BOX(&vllm::strata_sm::win_shm_broadcast));
+  m.impl("win_shm_allgather", TORCH_BOX(&vllm::strata_sm::win_shm_allgather));
+  m.impl("win_shm_send", TORCH_BOX(&vllm::strata_sm::win_shm_send));
+  m.impl("win_shm_recv", TORCH_BOX(&vllm::strata_sm::win_shm_recv));
+  m.impl("sigmoid_bias_topk_sm120",
+         TORCH_BOX(&vllm::strata_sm::sigmoid_bias_topk_sm120));
+  m.impl("clamped_relu2_sm120",
+         TORCH_BOX(&vllm::strata_sm::clamped_relu2_sm120));
+  m.impl("megatron_norm_concat_sm120",
+         TORCH_BOX(&vllm::strata_sm::megatron_norm_concat_sm120));
+  m.impl("residual_add_two_rms_norm_sm120",
+         TORCH_BOX(&vllm::strata_sm::residual_add_two_rms_norm_sm120));
 }
 
 STABLE_TORCH_LIBRARY_IMPL(_C, CompositeExplicitAutograd, m) {
@@ -753,4 +771,6 @@ STABLE_TORCH_LIBRARY_IMPL(_C, CompositeExplicitAutograd, m) {
          TORCH_BOX(&l2_persist_set_limit_sm120));
   m.impl("l2_persist_set_stream_window_sm120",
          TORCH_BOX(&l2_persist_set_stream_window_sm120));
+  m.impl("win_shm_open", TORCH_BOX(&vllm::strata_sm::win_shm_open));
+  m.impl("win_shm_close", TORCH_BOX(&vllm::strata_sm::win_shm_close));
 }

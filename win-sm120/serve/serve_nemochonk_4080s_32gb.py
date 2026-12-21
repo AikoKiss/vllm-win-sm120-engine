@@ -78,6 +78,16 @@ def main() -> None:
     os.environ.setdefault("VLLM_ML5_EXPERT_ASYNC_PREFETCH", "1")
     # Keep MXFP8 linear weights on Marlin W8A16 on SM89; disable SM120-only CUTLASS prefill
     os.environ.setdefault("VLLM_SM120_CUTLASS_MOE_PREFILL", "0")
+    os.environ.setdefault("VLLM_SM80_WMMA_MOE_PREFILL", "1")
+    os.environ.setdefault("VLLM_SM120_CUDA_ROUTER_TOPK", "1")
+    os.environ.setdefault("VLLM_SM120_CUDA_CLAMPED_RELU2", "1")
+    os.environ.setdefault("VLLM_SM120_CUDA_MTP_FUSIONS", "1")
+    os.environ.setdefault("VLLM_SM120_BF16_C12", "1")
+    os.environ.setdefault("VLLM_SM120_BF16_C12_KEEP_RAW", "0")
+    os.environ.setdefault("VLLM_SM120_W8A16_MAX_M", "4")
+    os.environ.setdefault("VLLM_SM120_W8A16_SMALL_K_MAX_M", "8")
+    os.environ.setdefault("VLLM_ML5_EXPERT_EVICT_POLICY", "lfu_clock")
+    os.environ.setdefault("VLLM_SM120_UNIFIED_DECODE_GRAPH", "0")
 
     # ---- 32 GB Host RAM KV Cache Tier (Sensitivity Eviction) ----
     kv_transfer_config = {

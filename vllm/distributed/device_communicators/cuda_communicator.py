@@ -2,6 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 
+import os
+import sys
+
 import torch
 from torch.distributed import ProcessGroup
 
@@ -104,13 +107,35 @@ class CudaCommunicator(DeviceCommunicatorBase):
         from vllm.distributed.device_communicators.symm_mem import SymmMemCommunicator
 
         self.pynccl_comm: PyNcclCommunicator | None = None
+        self.win_shm_comm = None
         if self.world_size > 1:
-            self.pynccl_comm = PyNcclCommunicator(
-                group=self.cpu_group if tcp_store_group is None else tcp_store_group,
-                device=self.device,
+            use_win_shm = (
+                sys.platform == "win32"
+                and (
+                    os.getenv("VLLM_WIN_SHM_COMM", "0") == "1"
+                    or not torch.distributed.is_nccl_available()
+                )
+                and os.getenv("VLLM_WIN_SHM_COMM", "1") != "0"
             )
-            if is_symmetric_memory_enabled():
-                register_nccl_symmetric_ops(self.pynccl_comm)
+            if use_win_shm:
+                from vllm.distributed.device_communicators.win_shm_communicator import (
+                    WinShmCommunicator,
+                )
+
+                self.win_shm_comm = WinShmCommunicator(
+                    group=self.cpu_group if tcp_store_group is None else tcp_store_group,
+                    device=self.device,
+                    unique_name=unique_name,
+                )
+                if self.win_shm_comm.disabled:
+                    self.win_shm_comm = None
+            else:
+                self.pynccl_comm = PyNcclCommunicator(
+                    group=self.cpu_group if tcp_store_group is None else tcp_store_group,
+                    device=self.device,
+                )
+                if is_symmetric_memory_enabled():
+                    register_nccl_symmetric_ops(self.pynccl_comm)
 
         self.ca_comm: CustomAllreduce | None = None
         self.qr_comm: QuickAllReduce | None = None
@@ -155,7 +180,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
                 register_graph_buffers=register,
             )
 
-        if use_custom_allreduce and self.aiter_ar_comm is None and self.world_size > 1:
+        if use_custom_allreduce and self.aiter_ar_comm is None and self.win_shm_comm is None and self.world_size > 1:
             # Initialize a custom fast all-reduce implementation.
             self.ca_comm = CustomAllreduce(
                 group=self.cpu_group,
@@ -328,6 +353,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
             "AITER_CUSTOM",
             "CUSTOM",
             "SYMM_MEM",
+            "WIN_SHM",
             "PYNCCL",
         ]
         enabled_ar_backends: list[str] = []
@@ -374,6 +400,8 @@ class CudaCommunicator(DeviceCommunicatorBase):
             enabled_ar_backends.append("CUSTOM")
         if self.symm_mem_comm is not None and not self.symm_mem_comm.disabled:
             enabled_ar_backends.append("SYMM_MEM")
+        if self.win_shm_comm is not None and not self.win_shm_comm.disabled:
+            enabled_ar_backends.append("WIN_SHM")
         if self.pynccl_comm is not None and not self.pynccl_comm.disabled:
             enabled_ar_backends.append("PYNCCL")
 
@@ -456,6 +484,9 @@ class CudaCommunicator(DeviceCommunicatorBase):
             out = symm_mem_comm.all_reduce(input_)
             assert out is not None
             return out
+        if self.win_shm_comm is not None and not self.win_shm_comm.disabled:
+            out = input_.clone()
+            return self.win_shm_comm.all_reduce(out)
         pynccl_comm = self.pynccl_comm
         if pynccl_comm is None or pynccl_comm.disabled:
             out = input_.clone()
@@ -494,6 +525,8 @@ class CudaCommunicator(DeviceCommunicatorBase):
         if dim == 0 and should_nccl_symm_mem_ag_rs():
             return self._all_gather_symm_mem(input_.contiguous())
 
+        if self.win_shm_comm is not None and not self.win_shm_comm.disabled:
+            return self.win_shm_comm.all_gatherv(input_, dim=dim)
         pynccl_comm = self.pynccl_comm
         if pynccl_comm is None or pynccl_comm.disabled:
             return super().all_gather(input_, dim)
@@ -550,6 +583,8 @@ class CudaCommunicator(DeviceCommunicatorBase):
         )
 
     def reduce_scatter(self, input_: torch.Tensor, dim: int = -1):
+        if self.win_shm_comm is not None and not self.win_shm_comm.disabled:
+            return self.win_shm_comm.reduce_scatter(input_, dim=dim)
         world_size = self.world_size
         pynccl_comm = self.pynccl_comm
         assert pynccl_comm is not None
@@ -825,6 +860,9 @@ class CudaCommunicator(DeviceCommunicatorBase):
         if dst is None:
             dst = (self.rank_in_group + 1) % self.world_size
 
+        if self.win_shm_comm is not None and not self.win_shm_comm.disabled:
+            self.win_shm_comm.send(tensor, dst)
+            return
         pynccl_comm = self.pynccl_comm
         if pynccl_comm is not None and not pynccl_comm.disabled:
             pynccl_comm.send(tensor, dst)
@@ -840,6 +878,8 @@ class CudaCommunicator(DeviceCommunicatorBase):
             src = (self.rank_in_group - 1) % self.world_size
 
         tensor = torch.empty(size, dtype=dtype, device=self.device)
+        if self.win_shm_comm is not None and not self.win_shm_comm.disabled:
+            return self.win_shm_comm.recv(tensor, src)
         pynccl_comm = self.pynccl_comm
         if pynccl_comm is not None and not pynccl_comm.disabled:
             pynccl_comm.recv(tensor, src)
@@ -852,6 +892,8 @@ class CudaCommunicator(DeviceCommunicatorBase):
         if self.world_size == 1:
             return tensor
 
+        if self.win_shm_comm is not None and not self.win_shm_comm.disabled:
+            return self.win_shm_comm.broadcast(tensor, src)
         pynccl_comm = self.pynccl_comm
         if pynccl_comm is not None and not pynccl_comm.disabled:
             pynccl_comm.broadcast(tensor, src)
@@ -860,6 +902,9 @@ class CudaCommunicator(DeviceCommunicatorBase):
             raise ValueError("No PyNCCL communicator found")
 
     def destroy(self):
+        if self.win_shm_comm is not None:
+            self.win_shm_comm.destroy()
+            self.win_shm_comm = None
         if self.pynccl_comm is not None:
             self.pynccl_comm.destroy()
             self.pynccl_comm = None
@@ -911,12 +956,18 @@ class CudaCommunicator(DeviceCommunicatorBase):
 
         # FlashInfer AR syncs over the gloo cpu_group, so order vs. NCCL is free.
         checkpoint_prepare_fi_ar_workspaces(self.cpu_group, skip_unsupported=True)
+        if self.win_shm_comm is not None:
+            self.win_shm_comm.destroy()
+            self.win_shm_comm = None
         if self.pynccl_comm is not None:
             self.pynccl_comm.suspend()
 
     def resume(self) -> None:
         from .flashinfer_all_reduce import checkpoint_restore_fi_ar_workspaces
 
+        if self.win_shm_comm is not None:
+            self.win_shm_comm.destroy()
+            self.win_shm_comm = None
         if self.pynccl_comm is not None:
             self.pynccl_comm.resume()
         checkpoint_restore_fi_ar_workspaces(self.cpu_group, skip_unsupported=True)

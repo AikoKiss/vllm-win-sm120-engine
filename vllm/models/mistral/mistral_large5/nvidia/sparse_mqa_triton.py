@@ -849,7 +849,7 @@ def _run_sparse_mqa(
     num_warps = 4 if block_h <= 32 else 8
     tuned_fp8_sm120 = (
         is_fp8
-        and current_platform.is_device_capability_family(120)
+        and current_platform.has_device_capability(80)
         and os.getenv("VLLM_SM120_TUNED_SPARSE_MQA", "1") != "0"
     )
     fp8_block_n = (
@@ -859,7 +859,7 @@ def _run_sparse_mqa(
     )
     tuned_bf16_sm120 = (
         not is_fp8
-        and current_platform.is_device_capability_family(120)
+        and current_platform.has_device_capability(80)
         and os.getenv("VLLM_SM120_TUNED_SPARSE_MQA", "1") != "0"
     )
     bf16_block_n = int(
@@ -1198,7 +1198,7 @@ def triton_sparse_mqa_fp8_fwd(
         and indices.shape[1] == 1
         and indices.dtype == torch.int32
         and indices.stride(2) == 1
-        and current_platform.has_device_capability(89)
+        and current_platform.has_device_capability(80)
         and hasattr(torch.ops._C, "sparse_mqa_fp8_decode_sm120")
         and os.getenv("VLLM_SM120_CUDA_SPARSE_MQA", "0") != "0"
     ):

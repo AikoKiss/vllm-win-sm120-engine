@@ -156,6 +156,28 @@ def _fused_megatron_norm_concat(
     out = torch.empty((m, col_end - col_start), dtype=e2.dtype, device=e2.device)
     if m == 0:
         return out
+    if (
+        e2.is_cuda
+        and e2.dtype == torch.bfloat16
+        and h2.dtype == torch.bfloat16
+        and norm_e_weight.dtype == torch.bfloat16
+        and norm_h_weight.dtype == torch.bfloat16
+        and os.getenv("VLLM_SM120_CUDA_MTP_FUSIONS", "1") != "0"
+        and not torch.cuda.is_current_stream_capturing()
+        and current_platform.has_device_capability(80)
+        and hasattr(torch.ops._C, "megatron_norm_concat_sm120")
+    ):
+        torch.ops._C.megatron_norm_concat_sm120(
+            out,
+            e2,
+            h2,
+            norm_e_weight.contiguous(),
+            norm_h_weight.contiguous(),
+            float(eps),
+            int(col_start),
+            int(col_end),
+        )
+        return out
     block = triton.next_power_of_2(dim)
     _megatron_norm_concat_kernel[(m,)](
         e2,
@@ -189,6 +211,21 @@ def _fused_residual_add_two_rms_norm(
     m, dim = r2.shape
     out = torch.empty_like(r2)
     if m == 0:
+        return out
+    if (
+        r2.is_cuda
+        and r2.dtype == torch.bfloat16
+        and a2.dtype == torch.bfloat16
+        and b2.dtype == torch.bfloat16
+        and weight.dtype == torch.bfloat16
+        and os.getenv("VLLM_SM120_CUDA_MTP_FUSIONS", "1") != "0"
+        and not torch.cuda.is_current_stream_capturing()
+        and current_platform.has_device_capability(80)
+        and hasattr(torch.ops._C, "residual_add_two_rms_norm_sm120")
+    ):
+        torch.ops._C.residual_add_two_rms_norm_sm120(
+            out, r2, a2, b2, weight.contiguous(), float(eps)
+        )
         return out
     block = triton.next_power_of_2(dim)
     _residual_add_two_rms_norm_kernel[(m,)](

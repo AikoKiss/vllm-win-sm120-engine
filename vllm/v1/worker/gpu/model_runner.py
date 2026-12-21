@@ -1870,7 +1870,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         ):
             return None
         num_logits = int(input_batch.logits_indices.shape[0])
-        if not (1 <= num_logits <= 8):
+        max_screened_m = int(os.getenv("VLLM_WIN_MINP_SCREENED_MAX_M", "16"))
+        if not (1 <= num_logits <= max_screened_m):
             return None
         idx_mapping_np = input_batch.idx_mapping_np
         if (
@@ -1992,7 +1993,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         ):
             return None
         num_logits = int(input_batch.logits_indices.shape[0])
-        if not (1 <= num_logits <= 8):
+        max_screened_m = int(os.getenv("VLLM_WIN_MINP_SCREENED_MAX_M", "16"))
+        if not (1 <= num_logits <= max_screened_m):
             return None
         idx_mapping_np = input_batch.idx_mapping_np
         ss = self.sampler.sampling_states
@@ -2262,14 +2264,19 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 return None
 
         num_reqs = input_batch.num_reqs
+        max_unified_bs = int(os.getenv("VLLM_SM120_UNIFIED_DECODE_GRAPH_MAX_BS", "4"))
+        max_screened_m = int(os.getenv("VLLM_WIN_MINP_SCREENED_MAX_M", "12"))
         if (
             num_reqs not in (1, 2, 4, 8)
+            or num_reqs > max_unified_bs
             or num_reqs != input_batch.num_reqs_after_padding
-            or num_spec_tokens != self.num_speculative_steps
+            or num_spec_tokens > self.num_speculative_steps
             or num_spec_tokens <= 0
         ):
             return None
         num_tokens = num_reqs * (num_spec_tokens + 1)
+        if num_tokens > max_screened_m:
+            return None
         if (
             input_batch.num_tokens != num_tokens
             or input_batch.num_tokens_after_padding != num_tokens

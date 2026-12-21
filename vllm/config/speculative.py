@@ -574,6 +574,24 @@ class SpeculativeConfig:
     Each entry is ``(range_start, range_end, num_speculative_tokens)`` with an
     inclusive batch-size range.
     """
+    dynamic_mtp_enabled: bool = False
+    """Enable online per-position acceptance-adaptive Dynamic MTP control.
+
+    When combined with ``num_speculative_tokens_per_batch_size``, the schedule
+    acts as a strict batch-size ceiling so every reachable ``(BS, k)`` stays
+    inside FULL CUDA graphs. Can also be enabled with ``VLLM_DYNAMIC_MTP=1``.
+    """
+    dynamic_mtp_min_tokens: int = Field(default=0, ge=0)
+    """Minimum speculative draft depth ``k`` for Dynamic MTP (clamped to the
+    active batch-size ceiling when that ceiling is lower)."""
+    dynamic_mtp_ema_alpha: float = Field(default=0.15, gt=0.0, le=1.0)
+    """EMA smoothing factor for per-position conditional acceptance rates."""
+    dynamic_mtp_cooldown_steps: int = Field(default=4, ge=1)
+    """Minimum scheduler steps between acceptance-driven depth changes."""
+    dynamic_mtp_draft_cost_ratio: float = Field(default=0.08, ge=0.0)
+    """Relative per-draft-step forward cost used by Dynamic MTP scoring."""
+    dynamic_mtp_verify_cost_ratio: float = Field(default=0.035, ge=0.0)
+    """Relative per-draft-token target verification cost used by scoring."""
 
     # params generated in the post-init stage
     draft_model_config: SkipValidation[ModelConfig] = None  # type: ignore
@@ -741,6 +759,12 @@ class SpeculativeConfig:
             "target_model_config",
             "target_parallel_config",
             "num_speculative_tokens_per_batch_size",
+            "dynamic_mtp_enabled",
+            "dynamic_mtp_min_tokens",
+            "dynamic_mtp_ema_alpha",
+            "dynamic_mtp_cooldown_steps",
+            "dynamic_mtp_draft_cost_ratio",
+            "dynamic_mtp_verify_cost_ratio",
             "draft_parallel_config",
             "suffix_decoding_max_tree_depth",
             "suffix_decoding_max_cached_requests",
@@ -1422,6 +1446,37 @@ class SpeculativeConfig:
                 "materializes. Disable one of them."
             )
 
+        if self.use_eagle():
+            from vllm.v1.spec_decode.dynamic.adaptive_mtp import (
+                resolve_dynamic_mtp_env_overrides,
+            )
+
+            env_dyn = resolve_dynamic_mtp_env_overrides()
+            if env_dyn.get("dynamic_mtp_enabled") and not self.dynamic_mtp_enabled:
+                self.dynamic_mtp_enabled = True
+            if (
+                "dynamic_mtp_min_tokens" in env_dyn
+                and self.dynamic_mtp_min_tokens == 0
+            ):
+                self.dynamic_mtp_min_tokens = env_dyn["dynamic_mtp_min_tokens"]
+            if (
+                "num_speculative_tokens_per_batch_size" in env_dyn
+                and self.num_speculative_tokens_per_batch_size is None
+            ):
+                self.num_speculative_tokens_per_batch_size = env_dyn[
+                    "num_speculative_tokens_per_batch_size"
+                ]
+
+        if (
+            self.dynamic_mtp_enabled
+            and self.num_speculative_tokens is not None
+            and self.dynamic_mtp_min_tokens > self.num_speculative_tokens
+        ):
+            raise ValueError(
+                f"dynamic_mtp_min_tokens ({self.dynamic_mtp_min_tokens}) must be "
+                f"<= num_speculative_tokens ({self.num_speculative_tokens})."
+            )
+
         return self
 
     @property
@@ -1793,7 +1848,10 @@ class SpeculativeConfig:
         return self.method == "dspark"
 
     def uses_dynamic_speculative_decoding(self) -> bool:
-        return self.num_speculative_tokens_per_batch_size is not None
+        return (
+            self.num_speculative_tokens_per_batch_size is not None
+            or self.dynamic_mtp_enabled
+        )
 
     def uses_draft_model(self) -> bool:
         return self.method == "draft_model"

@@ -452,6 +452,7 @@ _SM120_CUTLASS_PREFILL_WS: dict[
     tuple[torch.device, int, int, int, int], dict[str, torch.Tensor | int]
 ] = {}
 _SM120_MOE_DECODE_MAX_M = int(os.getenv("VLLM_SM120_MOE_DECODE_MAX_M", "64"))
+_SM120_MOE_GROUPED_MIN_M = int(os.getenv("VLLM_SM120_MOE_GROUPED_MIN_M", "20"))
 _SM120_PREFILL_CHUNK_E = 32
 _SM120_CUTLASS_CHUNK_M = int(os.getenv("VLLM_SM120_CUTLASS_CHUNK_M", "4096"))
 
@@ -699,9 +700,9 @@ class MistralSm120Mxfp4MoEMethod(FusedMoEMethodBase):
                     device=dev,
                 )
         if dev not in _SM120_META_WS:
-            # ((3 * 512 + 4) rounded to 4) + 32 * 4096 floats (~530 KB)
+            # ((3 * 1024 + 4) rounded to 4) + 64 * 4096 ints (~1.01 MB)
             _SM120_META_WS[dev] = torch.empty(
-                (3 * 512 + 8) + 32 * 4096, dtype=torch.int32, device=dev
+                (3 * 1024 + 8) + 64 * 4096, dtype=torch.int32, device=dev
             )
 
     def get_fused_moe_quant_config(
@@ -752,8 +753,11 @@ class MistralSm120Mxfp4MoEMethod(FusedMoEMethodBase):
                     (M * topk, N), dtype=x_contig.dtype, device=x_contig.device
                 )
             meta_ws: torch.Tensor | None = None
+            grouped_min_m = int(
+                os.getenv("VLLM_SM120_MOE_GROUPED_MIN_M", str(_SM120_MOE_GROUPED_MIN_M))
+            )
             if (
-                2 <= M <= 64
+                grouped_min_m <= M <= 64
                 and M * topk <= 1024
                 and K <= 4096
                 and os.getenv("VLLM_SM120_MOE_GROUPED", "1") != "0"
@@ -929,6 +933,49 @@ class MistralSm120Mxfp4MoEMethod(FusedMoEMethodBase):
                     torch.ops._C.moe_weighted_scatter_add_sm120(
                         out_c, out_f32, y_bf16, sorted_tok, sorted_wts
                     )
+            return out
+
+        if (
+            not sf_is_swizzled
+            and M >= 192
+            and x_contig.dtype == torch.bfloat16
+            and current_platform.has_device_capability(80)
+            and not current_platform.is_device_capability_family(120)
+            and E <= 512
+            and K % 128 == 0
+            and N % 128 == 0
+            and hasattr(torch.ops._C, "mxfp4_wmma_moe_prefill_sm80")
+            and os.getenv("VLLM_SM80_WMMA_MOE_PREFILL", "1") != "0"
+        ):
+            # Strata grouped FP16-WMMA Tensor Core MXFP4 MoE prefill for
+            # RTX 3000 (sm_80/86) & RTX 4000 (sm_89) with fused clamped_relu2.
+            out = torch.empty((M, K), dtype=x_contig.dtype, device=x_contig.device)
+            fused_norm = getattr(layer, "_sm120_fused_norm", None)
+            norm_weight = None
+            norm_eps = 1e-6
+            if (
+                fused_norm is not None
+                and K <= 4096
+                and os.getenv("VLLM_SM120_FUSED_MOE_NORM", "1") != "0"
+            ):
+                norm_weight, norm_eps = fused_norm
+                cast("Any", layer)._sm120_fused_norm_applied = True
+            torch.ops._C.mxfp4_wmma_moe_prefill_sm80(
+                out,
+                x_contig,
+                layer.w13_weight,
+                layer.w13_weight_scale,
+                layer.w2_weight,
+                layer.w2_weight_scale,
+                topk_w,
+                topk_i.to(torch.int32).contiguous()
+                if topk_i.dtype != torch.int32
+                else topk_i,
+                clamp_scale,
+                False,
+                norm_weight,
+                float(norm_eps),
+            )
             return out
 
         assert not sf_is_swizzled, (
@@ -1151,8 +1198,11 @@ class MistralStreamingMxfp4MoEMethod(FusedMoEMethodBase):
                     (M * topk, N), dtype=x_contig.dtype, device=x_contig.device
                 )
             meta_ws: torch.Tensor | None = None
+            grouped_min_m = int(
+                os.getenv("VLLM_SM120_MOE_GROUPED_MIN_M", str(_SM120_MOE_GROUPED_MIN_M))
+            )
             if (
-                2 <= M <= 64
+                grouped_min_m <= M <= 64
                 and M * topk <= 1024
                 and K <= 4096
                 and os.getenv("VLLM_SM120_MOE_GROUPED", "1") != "0"
@@ -1371,12 +1421,13 @@ class MistralModelOptMxfp4Mxfp8RoutedExpertsConfig(ModelOptMxFp8Config):
     ) -> QuantizeMethodBase | None:
         if isinstance(layer, RoutedExperts) and not self.is_layer_excluded(prefix):
             if os.getenv("VLLM_ML5_EXPERT_SLAB_DIRS", "").strip():
-                if current_platform.has_device_capability(89):
+                if current_platform.has_device_capability(80):
                     return MistralStreamingMxfp4MoEMethod(
                         moe=layer.moe_config, prefix=prefix
                     )
             if current_platform.is_device_capability_family(120) or (
-                current_platform.is_device_capability(89)
+                current_platform.has_device_capability(80)
+                and not current_platform.is_device_capability(90)
             ):
                 return MistralSm120Mxfp4MoEMethod(
                     moe=layer.moe_config, packed=self.packed_routed_experts

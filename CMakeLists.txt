@@ -1261,19 +1261,20 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
   else()
     cuda_archs_loose_intersection(FP4_SM120_ARCHS "12.0a;12.1a" "${CUDA_ARCHS}")
   endif()
-  # Basalt MXFP4/MXFP8/GDP/SparseMQA decode kernels (self-contained, no CUTLASS).
-  # Compile for SM89 (Ada Lovelace) as well as Hopper/Blackwell so modded
-  # RTX 4080 Super 32 GB cards run native W4A16 MXFP4 MoE & GDP/SparseMQA ops.
-  cuda_archs_loose_intersection(BASALT_MXFP4_ARCHS "8.9;9.0;10.0a;12.0a;12.0f" "${CUDA_ARCHS}")
+  # Basalt + Strata MXFP4/MXFP8/GDP/SparseMQA/RadixTopK/WinShm/ScreenedHead
+  # kernels (self-contained, no CUTLASS). Compile for SM80/SM86 (RTX 3000/A100),
+  # SM89 (RTX 4000 / modded 4080 Super 32 GB), Hopper, and Blackwell SM120.
+  cuda_archs_loose_intersection(BASALT_MXFP4_ARCHS "8.0;8.6;8.9;9.0;10.0a;12.0a;12.0f" "${CUDA_ARCHS}")
   if(${CMAKE_CUDA_COMPILER_VERSION} VERSION_GREATER_EQUAL 12.8 AND BASALT_MXFP4_ARCHS)
     set(BASALT_MXFP4_SRCS
-      "csrc/quantization/fp4/nvfp4_basalt_sm120.cu")
+      "csrc/quantization/fp4/nvfp4_basalt_sm120.cu"
+      "csrc/quantization/bf16_screened_lm_head.cu")
     set_gencode_flags_for_srcs(
       SRCS "${BASALT_MXFP4_SRCS}"
       CUDA_ARCHS "${BASALT_MXFP4_ARCHS}")
     list(APPEND VLLM_STABLE_EXT_SRC "${BASALT_MXFP4_SRCS}")
     list(APPEND VLLM_GPU_FLAGS "-DENABLE_BASALT_MXFP4=1")
-    message(STATUS "Building Basalt MXFP4/MXFP8/GDP/SparseMQA kernels for archs: ${BASALT_MXFP4_ARCHS}")
+    message(STATUS "Building Basalt+Strata MXFP4/MXFP8/GDP/SparseMQA/WinShm/ScreenedHead kernels for archs: ${BASALT_MXFP4_ARCHS}")
   endif()
 
   if(${CMAKE_CUDA_COMPILER_VERSION} VERSION_GREATER_EQUAL 12.8 AND FP4_SM120_ARCHS AND (NOT WIN32 OR VLLM_WIN_NATIVE_SM120))
@@ -1284,7 +1285,6 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
       "csrc/quantization/fp4/nvfp4_scaled_mm_sm120_kernels.cu"
       "csrc/quantization/fp4/nvfp4_blockwise_moe_kernel.cu"
       "csrc/quantization/fp4/mxfp8_mxfp4_group_moe_sm120.cu"
-      "csrc/quantization/bf16_screened_lm_head.cu"
       "csrc/qwen4_exp/hc_up_gate_mix_sm120.cu"
       "csrc/nvfp4_kv_cache_kernels.cu")
     set_gencode_flags_for_srcs(

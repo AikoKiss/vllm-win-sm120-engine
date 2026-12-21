@@ -225,7 +225,13 @@ def get_pp_indices(
     are attempting to reduce maximum memory consumption across partitions.
     """
     partition_list_str = envs.VLLM_PP_LAYER_PARTITION
-    if partition_list_str is not None:
+    if partition_list_str is not None and partition_list_str.strip().lower() == "auto":
+        from vllm.distributed.heterogeneous_pp import (
+            compute_heterogeneous_pp_partition,
+        )
+
+        partitions = compute_heterogeneous_pp_partition(num_hidden_layers, pp_size)
+    elif partition_list_str is not None:
         try:
             partitions = [int(layer) for layer in partition_list_str.split(",")]
         except ValueError as err:

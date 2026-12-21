@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from contextlib import nullcontext
+import os
 from typing import Any
 
 import torch
@@ -28,7 +29,12 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
     hidden states (and, for Gemma4, its KV cache) at each draft step.
     """
 
-    def __init__(self, vllm_config: VllmConfig, device: torch.device):
+    def __init__(
+        self,
+        vllm_config: VllmConfig,
+        device: torch.device,
+        req_states: Any = None,
+    ):
         super().__init__(vllm_config, device)
 
         self.hidden_states = torch.zeros(
@@ -39,6 +45,31 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
         )
 
         self.inputs_embeds: torch.Tensor | None = None
+        self._hybrid_suffix: Any = None
+        if (
+            req_states is not None
+            and os.getenv("VLLM_HYBRID_SUFFIX_MTP", "0") == "1"
+            and self.num_speculative_steps > 0
+        ):
+            from vllm.v1.worker.gpu.spec_decode.suffix.hybrid_overlay import (
+                HybridSuffixOverlay,
+            )
+
+            self._hybrid_suffix = HybridSuffixOverlay(vllm_config, device, req_states)
+
+    def on_requests_finished(self, finished_req_ids: Any) -> None:
+        if self._hybrid_suffix is not None:
+            self._hybrid_suffix.on_requests_finished(finished_req_ids)
+        parent_fn = getattr(super(), "on_requests_finished", None)
+        if parent_fn is not None:
+            parent_fn(finished_req_ids)
+
+    def reset_state(self) -> None:
+        if self._hybrid_suffix is not None:
+            self._hybrid_suffix.reset_state()
+        parent_fn = getattr(super(), "reset_state", None)
+        if parent_fn is not None:
+            parent_fn()
 
     def init_cudagraph_manager(self, cudagraph_mode: CUDAGraphMode) -> None:
         self.prefill_cudagraph_manager = SpeculatorCudaGraphManager(
@@ -250,6 +281,18 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
         if num_speculative_tokens <= 1:
             if num_speculative_tokens == 0:
                 self.draft_tokens[:num_reqs].fill_(-1)
+            elif (
+                self._hybrid_suffix is not None
+                and not dummy_run
+                and self.draft_logits is None
+            ):
+                self._hybrid_suffix.overlay_(
+                    self.draft_tokens,
+                    input_batch.idx_mapping,
+                    num_sampled,
+                    num_reqs,
+                    num_speculative_tokens,
+                )
             return self.draft_tokens[:num_reqs]
 
         if self.pcp_manager is not None and not dummy_run:
@@ -267,6 +310,19 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
             is_profile,
             num_speculative_tokens,
         )
+
+        if (
+            self._hybrid_suffix is not None
+            and not dummy_run
+            and self.draft_logits is None
+        ):
+            self._hybrid_suffix.overlay_(
+                self.draft_tokens,
+                input_batch.idx_mapping,
+                num_sampled,
+                num_reqs,
+                num_speculative_tokens,
+            )
 
         return self.draft_tokens[:num_reqs]
 

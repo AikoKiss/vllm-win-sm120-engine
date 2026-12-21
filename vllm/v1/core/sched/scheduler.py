@@ -320,12 +320,36 @@ class Scheduler(SchedulerInterface):
         # lookahead slots.
         self.can_skip_drafts = self.num_lookahead_tokens > 0
         self.dynamic_sd_lookup: list[int] | None = None
+        self.dynamic_mtp_controller = None
         if speculative_config is not None:
             if speculative_config.num_speculative_tokens_per_batch_size:
                 self.dynamic_sd_lookup = build_dynamic_sd_schedule_lookup(
                     speculative_config.num_speculative_tokens_per_batch_size,
                     vllm_max_batch_size=self.scheduler_config.max_num_seqs,
                     vllm_num_speculative_tokens=self.num_spec_tokens,
+                )
+            if (
+                speculative_config.dynamic_mtp_enabled
+                and self.num_spec_tokens > 0
+            ):
+                from vllm.v1.spec_decode.dynamic.adaptive_mtp import (
+                    DynamicMtpController,
+                )
+
+                self.dynamic_mtp_controller = DynamicMtpController(
+                    max_k=self.num_spec_tokens,
+                    min_k=speculative_config.dynamic_mtp_min_tokens,
+                    batch_size_caps=self.dynamic_sd_lookup,
+                    ema_alpha=speculative_config.dynamic_mtp_ema_alpha,
+                    cooldown_steps=speculative_config.dynamic_mtp_cooldown_steps,
+                    draft_cost_ratio=speculative_config.dynamic_mtp_draft_cost_ratio,
+                    verify_cost_ratio=speculative_config.dynamic_mtp_verify_cost_ratio,
+                )
+                logger.info(
+                    "Dynamic MTP enabled: max_k=%d, min_k=%d, has_bs_caps=%s",
+                    self.num_spec_tokens,
+                    speculative_config.dynamic_mtp_min_tokens,
+                    self.dynamic_sd_lookup is not None,
                 )
             self.use_eagle = speculative_config.uses_target_hidden_states
             self.use_eagle_block_drop = speculative_config.use_eagle_block_drop()
@@ -1359,7 +1383,11 @@ class Scheduler(SchedulerInterface):
                     # preserve full cudagraph for this step.
                     # Not for diffusion where draft tokens can't be padded.
                     if (
-                        (self.num_spec_tokens > 0 and self.dynamic_sd_lookup is None)
+                        (
+                            self.num_spec_tokens > 0
+                            and self.dynamic_sd_lookup is None
+                            and self.dynamic_mtp_controller is None
+                        )
                         and self.num_sampled_tokens_per_step > 0
                         and num_new_tokens == 1
                         and not prefill_scheduled
@@ -1763,7 +1791,14 @@ class Scheduler(SchedulerInterface):
 
         # Dynamic speculative decoding: compute optimal K
         num_spec_tokens_to_schedule = self.num_spec_tokens
-        if self.dynamic_sd_lookup is not None and len(num_scheduled_tokens) > 0:
+        if (
+            self.dynamic_mtp_controller is not None
+            and len(num_scheduled_tokens) > 0
+        ):
+            num_spec_tokens_to_schedule = self.dynamic_mtp_controller.select_k(
+                len(num_scheduled_tokens)
+            )
+        elif self.dynamic_sd_lookup is not None and len(num_scheduled_tokens) > 0:
             num_spec_tokens_to_schedule = self.dynamic_sd_lookup[
                 len(num_scheduled_tokens)
             ]
@@ -2408,6 +2443,10 @@ class Scheduler(SchedulerInterface):
                         request.num_computed_tokens -= num_rejected
                     if request.num_output_placeholders > 0:
                         request.num_output_placeholders -= num_rejected
+                    if self.dynamic_mtp_controller is not None:
+                        self.dynamic_mtp_controller.observe(
+                            num_draft_tokens, num_accepted
+                        )
                 spec_decoding_stats = self.make_spec_decoding_stats(
                     spec_decoding_stats,
                     num_draft_tokens=num_draft_tokens,
@@ -3434,6 +3473,11 @@ class Scheduler(SchedulerInterface):
             cudagraph_stats=cudagraph_stats,
             perf_stats=perf_stats,
             ec_connector_stats=ec_connector_stats_payload,
+            dynamic_mtp_current_k=(
+                self.dynamic_mtp_controller.current_k
+                if self.dynamic_mtp_controller is not None
+                else None
+            ),
         )
 
     def make_spec_decoding_stats(

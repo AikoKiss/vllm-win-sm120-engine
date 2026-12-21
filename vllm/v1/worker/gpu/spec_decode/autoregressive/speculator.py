@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from abc import abstractmethod
+import os
 from typing import Any
 
 import torch
@@ -245,7 +246,22 @@ class AutoRegressiveSpeculator(DraftModelSpeculator):
 
         attn_metadata = None
         slot_mappings_by_layer = None
+        early_exit_conf = (
+            float(os.getenv("VLLM_MTP_EARLY_EXIT_CONF", "0.0"))
+            if batch_desc.cg_mode != CUDAGraphMode.FULL
+            else 0.0
+        )
         for step in range(1, num_speculative_steps):
+            if early_exit_conf > 0.0:
+                conf = getattr(self, "draft_token_confidence_probs", None)
+                if (
+                    conf is not None
+                    and conf.ndim == 2
+                    and step - 1 < conf.shape[1]
+                    and float(conf[:num_reqs, step - 1].max().item()) < early_exit_conf
+                ):
+                    self.draft_tokens[:num_reqs, step:num_speculative_steps].fill_(-1)
+                    break
             if not skip_attn and (self.advance_draft_positions or step == 1):
                 slot_mappings = self.block_tables.compute_slot_mappings(
                     idx_mapping,

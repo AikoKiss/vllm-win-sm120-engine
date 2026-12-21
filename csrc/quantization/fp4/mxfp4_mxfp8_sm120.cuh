@@ -319,35 +319,54 @@ __global__ void __launch_bounds__(128)
   const uint8_t* sf_row = sf_expert + static_cast<int64_t>(n) * num_k_blocks;
 
   float acc = 0.0f;
-  for (int blk = sublane; blk < num_k_blocks; blk += 8) {
-    uint4 w_vec = vllm::pdl::ld_global_cs_u4(
-        reinterpret_cast<const uint4*>(w_row + static_cast<int64_t>(blk) * 16));
-    uint8_t sf_byte;
+  if (sublane < num_k_blocks) {
+    uint4 w_cur = vllm::pdl::ld_global_cs_u4(
+        reinterpret_cast<const uint4*>(
+            w_row + static_cast<int64_t>(sublane) * 16));
+    uint8_t sf_cur;
     if constexpr (SWIZZLED_SF) {
-      sf_byte = ld_global_cs_u8(
-          sf_expert + swizzled_sf1_byte_offset(n, blk, num_k_tiles));
+      sf_cur = ld_global_cs_u8(
+          sf_expert + swizzled_sf1_byte_offset(n, sublane, num_k_tiles));
     } else {
-      sf_byte = ld_global_cs_u8(sf_row + blk);
+      sf_cur = ld_global_cs_u8(sf_row + sublane);
     }
-    float scale = ue8m0_to_f32(sf_byte);
+    for (int blk = sublane; blk < num_k_blocks; blk += 8) {
+      const int nblk = blk + 8;
+      uint4 w_nxt;
+      uint8_t sf_nxt = 0;
+      if (nblk < num_k_blocks) {
+        w_nxt = vllm::pdl::ld_global_cs_u4(
+            reinterpret_cast<const uint4*>(
+                w_row + static_cast<int64_t>(nblk) * 16));
+        if constexpr (SWIZZLED_SF) {
+          sf_nxt = ld_global_cs_u8(
+              sf_expert + swizzled_sf1_byte_offset(n, nblk, num_k_tiles));
+        } else {
+          sf_nxt = ld_global_cs_u8(sf_row + nblk);
+        }
+      }
+      float scale = ue8m0_to_f32(sf_cur);
 
-    uint4 a0, a1, a2, a3;
-    if constexpr (USE_SMEM_A) {
-      const int off = blk * 4;
-      a0 = smem_a[off + 0];
-      a1 = smem_a[off + 1];
-      a2 = smem_a[off + 2];
-      a3 = smem_a[off + 3];
-    } else {
-      const uint4* a_ptr =
-          reinterpret_cast<const uint4*>(a_row + static_cast<int64_t>(blk) * 32);
-      a0 = a_ptr[0];
-      a1 = a_ptr[1];
-      a2 = a_ptr[2];
-      a3 = a_ptr[3];
+      uint4 a0, a1, a2, a3;
+      if constexpr (USE_SMEM_A) {
+        const int off = blk * 4;
+        a0 = smem_a[off + 0];
+        a1 = smem_a[off + 1];
+        a2 = smem_a[off + 2];
+        a3 = smem_a[off + 3];
+      } else {
+        const uint4* a_ptr =
+            reinterpret_cast<const uint4*>(a_row + static_cast<int64_t>(blk) * 32);
+        a0 = a_ptr[0];
+        a1 = a_ptr[1];
+        a2 = a_ptr[2];
+        a3 = a_ptr[3];
+      }
+      float d32 = dot32_fp4_act_unscaled<ActT>(w_cur, a0, a1, a2, a3);
+      acc = fmaf(d32, scale, acc);
+      w_cur = w_nxt;
+      sf_cur = sf_nxt;
     }
-    float d32 = dot32_fp4_act_unscaled<ActT>(w_vec, a0, a1, a2, a3);
-    acc = fmaf(d32, scale, acc);
   }
 
   acc += __shfl_xor_sync(0xffffffffu, acc, 4);
@@ -403,23 +422,42 @@ __global__ void __launch_bounds__(128)
     const ActT* inter_row = inter + static_cast<int64_t>(tok_slot) * N;
 
     float slot_acc = 0.0f;
-    for (int blk = lane; blk < num_n_blocks; blk += 32) {
-      uint4 w_vec = vllm::pdl::ld_global_cs_u4(
-          reinterpret_cast<const uint4*>(w_row + static_cast<int64_t>(blk) * 16));
-      uint8_t sf_byte;
+    if (lane < num_n_blocks) {
+      uint4 w_cur = vllm::pdl::ld_global_cs_u4(
+          reinterpret_cast<const uint4*>(
+              w_row + static_cast<int64_t>(lane) * 16));
+      uint8_t sf_cur;
       if constexpr (SWIZZLED_SF) {
-        sf_byte = ld_global_cs_u8(
-            sf_expert + swizzled_sf1_byte_offset(k_out, blk, num_n_tiles));
+        sf_cur = ld_global_cs_u8(
+            sf_expert + swizzled_sf1_byte_offset(k_out, lane, num_n_tiles));
       } else {
-        sf_byte = ld_global_cs_u8(sf_row + blk);
+        sf_cur = ld_global_cs_u8(sf_row + lane);
       }
-      float scale = ue8m0_to_f32(sf_byte);
+      for (int blk = lane; blk < num_n_blocks; blk += 32) {
+        const int nblk = blk + 32;
+        uint4 w_nxt;
+        uint8_t sf_nxt = 0;
+        if (nblk < num_n_blocks) {
+          w_nxt = vllm::pdl::ld_global_cs_u4(
+              reinterpret_cast<const uint4*>(
+                  w_row + static_cast<int64_t>(nblk) * 16));
+          if constexpr (SWIZZLED_SF) {
+            sf_nxt = ld_global_cs_u8(
+                sf_expert + swizzled_sf1_byte_offset(k_out, nblk, num_n_tiles));
+          } else {
+            sf_nxt = ld_global_cs_u8(sf_row + nblk);
+          }
+        }
+        float scale = ue8m0_to_f32(sf_cur);
 
-      const uint4* x_ptr = reinterpret_cast<const uint4*>(
-          inter_row + static_cast<int64_t>(blk) * 32);
-      float d32 = dot32_fp4_act_unscaled<ActT>(w_vec, x_ptr[0], x_ptr[1],
-                                               x_ptr[2], x_ptr[3]);
-      slot_acc = fmaf(d32, scale, slot_acc);
+        const uint4* x_ptr = reinterpret_cast<const uint4*>(
+            inter_row + static_cast<int64_t>(blk) * 32);
+        float d32 = dot32_fp4_act_unscaled<ActT>(w_cur, x_ptr[0], x_ptr[1],
+                                                 x_ptr[2], x_ptr[3]);
+        slot_acc = fmaf(d32, scale, slot_acc);
+        w_cur = w_nxt;
+        sf_cur = sf_nxt;
+      }
     }
     total = fmaf(slot_acc, rw, total);
   }
@@ -455,7 +493,7 @@ __global__ void __launch_bounds__(128)
   }
 
   if (P <= 32) {
-    // Fast single-warp register bitonic sort (0 __syncthreads() for sorting!)
+    // Fast single-warp register bitonic sort + warp compaction (0 __syncthreads()!)
     // Covers 100% of BS=1 MTP d=2 decode steps (S=30, P=32).
     if (tid < 32) {
       uint32_t key = 0xFFFFFFFFu;
@@ -473,65 +511,156 @@ __global__ void __launch_bounds__(128)
           key = (asc == is_lo) ? min(key, other) : max(key, other);
         }
       }
-      smem_keys[tid] = key;
-      __syncwarp();
-    }
-  } else {
-    for (int idx = tid; idx < P; idx += 128) {
-      uint32_t key = 0xFFFFFFFFu;
-      if (idx < S) {
-        int e = static_cast<int>(topk_ids[idx]);
-        if (e >= 0 && e < E) {
-          key = (static_cast<uint32_t>(e) << 12) | static_cast<uint32_t>(idx);
-        }
+      const bool is_valid = (tid < S && key != 0xFFFFFFFFu);
+      const uint32_t prev_key = __shfl_up_sync(0xffffffffu, key, 1);
+      const int e = static_cast<int>(key >> 12);
+      const int slot = static_cast<int>(key & 0xFFFu);
+      const bool is_new = is_valid && (tid == 0 || (key >> 12) != (prev_key >> 12));
+      const uint32_t v_mask = __ballot_sync(0xffffffffu, is_valid);
+      const uint32_t n_mask = __ballot_sync(0xffffffffu, is_new);
+      const uint32_t lane_mask = (1u << tid) - 1u;
+
+      int32_t* uniq_experts = meta_i32 + 1;
+      int32_t* slot_offsets = meta_i32 + 1 + S;
+      int32_t* packed_slots = meta_i32 + 2 + 2 * S;
+      if (is_valid) {
+        packed_slots[tid] = slot;
       }
-      smem_keys[idx] = key;
+      if (is_new) {
+        const int u_pos = __popc(n_mask & lane_mask);
+        uniq_experts[u_pos] = e;
+        slot_offsets[u_pos] = tid;
+      }
+      if (tid == 0) {
+        const int total_u = __popc(n_mask);
+        const int total_v = __popc(v_mask);
+        slot_offsets[total_u] = total_v;
+        meta_i32[0] = total_u;
+      }
     }
     __syncthreads();
-
-    // Parallel bitonic sort in shared memory (P <= 1024)
-    for (int k = 2; k <= P; k <<= 1) {
-      for (int j = k >> 1; j > 0; j >>= 1) {
-        for (int i = tid; i < P; i += 128) {
-          int ixj = i ^ j;
-          if (ixj > i) {
-            uint32_t a = smem_keys[i];
-            uint32_t b = smem_keys[ixj];
-            bool asc = ((i & k) == 0);
-            if ((asc && a > b) || (!asc && a < b)) {
-              smem_keys[i] = b;
-              smem_keys[ixj] = a;
-            }
-          }
-        }
-        __syncthreads();
-      }
-    }
+    vllm::pdl::pdl_launch_dependents();
+    return;
   }
 
-  if (tid == 0) {
+  for (int idx = tid; idx < P; idx += 128) {
+    uint32_t key = 0xFFFFFFFFu;
+    if (idx < S) {
+      int e = static_cast<int>(topk_ids[idx]);
+      if (e >= 0 && e < E) {
+        key = (static_cast<uint32_t>(e) << 12) | static_cast<uint32_t>(idx);
+      }
+    }
+    smem_keys[idx] = key;
+  }
+  __syncthreads();
+
+  // Warp-accelerated bitonic sort in shared memory (P in [64, 1024]):
+  // stages k <= 32 and inner j <= 16 execute in registers via __shfl_xor_sync.
+  for (int c_base = 0; c_base < P; c_base += 128) {
+    const int i = c_base + tid;
+    if (i < P) {
+      uint32_t key = smem_keys[i];
+      for (int k = 2; k <= 32; k <<= 1) {
+        const bool asc = ((tid & k) == 0);
+        for (int j = k >> 1; j > 0; j >>= 1) {
+          uint32_t other = __shfl_xor_sync(0xffffffffu, key, j);
+          bool is_lo = ((tid & j) == 0);
+          key = (asc == is_lo) ? min(key, other) : max(key, other);
+        }
+      }
+      smem_keys[i] = key;
+    }
+  }
+  __syncthreads();
+
+  for (int k = 64; k <= P; k <<= 1) {
+    for (int j = k >> 1; j >= 32; j >>= 1) {
+      for (int i = tid; i < P; i += 128) {
+        int ixj = i ^ j;
+        if (ixj > i) {
+          uint32_t a = smem_keys[i];
+          uint32_t b = smem_keys[ixj];
+          bool asc = ((i & k) == 0);
+          if ((asc && a > b) || (!asc && a < b)) {
+            smem_keys[i] = b;
+            smem_keys[ixj] = a;
+          }
+        }
+      }
+      __syncthreads();
+    }
+    for (int c_base = 0; c_base < P; c_base += 128) {
+      const int i = c_base + tid;
+      if (i < P) {
+        uint32_t key = smem_keys[i];
+        const bool asc = ((i & k) == 0);
+        for (int j = 16; j > 0; j >>= 1) {
+          uint32_t other = __shfl_xor_sync(0xffffffffu, key, j);
+          bool is_lo = ((tid & j) == 0);
+          key = (asc == is_lo) ? min(key, other) : max(key, other);
+        }
+        smem_keys[i] = key;
+      }
+    }
+    __syncthreads();
+  }
+
+  // Parallel 4-warp compaction into (uniq_experts, slot_offsets, packed_slots).
+  {
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const uint32_t lane_mask = (1u << lane) - 1u;
     int32_t* uniq_experts = meta_i32 + 1;
     int32_t* slot_offsets = meta_i32 + 1 + S;
     int32_t* packed_slots = meta_i32 + 2 + 2 * S;
+    __shared__ int s_n_cnt[4];
+    __shared__ int s_v_cnt[4];
 
-    int u = 0;
-    int out_pos = 0;
-    int prev_e = -1;
-    for (int i = 0; i < S; ++i) {
-      uint32_t key = smem_keys[i];
-      if (key == 0xFFFFFFFFu) break;
-      int e = static_cast<int>(key >> 12);
-      int slot = static_cast<int>(key & 0xFFFu);
-      if (e != prev_e) {
-        uniq_experts[u] = e;
-        slot_offsets[u] = out_pos;
-        prev_e = e;
-        ++u;
+    int base_u = 0;
+    int total_v = 0;
+    for (int base = 0; base < S; base += 128) {
+      const int idx = base + tid;
+      const uint32_t key = (idx < S) ? smem_keys[idx] : 0xFFFFFFFFu;
+      const bool is_valid = (key != 0xFFFFFFFFu);
+      const bool is_new =
+          is_valid && (idx == 0 || (key >> 12) != (smem_keys[idx - 1] >> 12));
+      const uint32_t v_mask = __ballot_sync(0xffffffffu, is_valid);
+      const uint32_t n_mask = __ballot_sync(0xffffffffu, is_new);
+      if (lane == 0) {
+        s_v_cnt[warp] = __popc(v_mask);
+        s_n_cnt[warp] = __popc(n_mask);
       }
-      packed_slots[out_pos++] = slot;
+      __syncthreads();
+
+      int n_warp_off = 0;
+      int chunk_n = 0;
+      int chunk_v = 0;
+#pragma unroll
+      for (int w = 0; w < 4; ++w) {
+        if (w < warp) n_warp_off += s_n_cnt[w];
+        chunk_n += s_n_cnt[w];
+        chunk_v += s_v_cnt[w];
+      }
+      if (is_valid) {
+        packed_slots[idx] = static_cast<int>(key & 0xFFFu);
+      }
+      if (is_new) {
+        const int u_pos = base_u + n_warp_off + __popc(n_mask & lane_mask);
+        uniq_experts[u_pos] = static_cast<int>(key >> 12);
+        slot_offsets[u_pos] = idx;
+      }
+      base_u += chunk_n;
+      total_v += chunk_v;
+      if (chunk_v < 128) break;
+      if (base + 128 < S) {
+        __syncthreads();
+      }
     }
-    slot_offsets[u] = out_pos;
-    meta_i32[0] = u;
+    if (tid == 0) {
+      slot_offsets[base_u] = total_v;
+      meta_i32[0] = base_u;
+    }
   }
 
   __syncthreads();
@@ -685,53 +814,74 @@ __global__ void __launch_bounds__(128)
               apply_clamped_relu2_act<ActT>(acc0, clamp_scale);
       } else if (c == 2) {
         float acc0 = 0.0f, acc1 = 0.0f;
-        for (int blk = sublane; blk < num_k_blocks; blk += 8) {
-          uint4 w_vec = vllm::pdl::ld_global_cs_u4(reinterpret_cast<const uint4*>(
-              w_row + static_cast<int64_t>(blk) * 16));
-          uint8_t sf_byte;
+        if (sublane < num_k_blocks) {
+          uint4 w_cur = vllm::pdl::ld_global_cs_u4(
+              reinterpret_cast<const uint4*>(
+                  w_row + static_cast<int64_t>(sublane) * 16));
+          uint8_t sf_cur;
           if constexpr (SWIZZLED_SF) {
-            sf_byte = ld_global_cs_u8(
-                sf_expert + swizzled_sf1_byte_offset(n, blk, num_k_tiles));
+            sf_cur = ld_global_cs_u8(
+                sf_expert +
+                swizzled_sf1_byte_offset(n, sublane, num_k_tiles));
           } else {
-            sf_byte = ld_global_cs_u8(sf_row + blk);
+            sf_cur = ld_global_cs_u8(sf_row + sublane);
           }
-          float scale = ue8m0_to_f32(sf_byte);
-          const uint32_t w_words[4] = {w_vec.x, w_vec.y, w_vec.z, w_vec.w};
-          const int off = blk * 4;
-          float d0a = 0.0f, d0b = 0.0f, d1a = 0.0f, d1b = 0.0f;
+          for (int blk = sublane; blk < num_k_blocks; blk += 8) {
+            const int nblk = blk + 8;
+            uint4 w_nxt;
+            uint8_t sf_nxt = 0;
+            if (nblk < num_k_blocks) {
+              w_nxt = vllm::pdl::ld_global_cs_u4(
+                  reinterpret_cast<const uint4*>(
+                      w_row + static_cast<int64_t>(nblk) * 16));
+              if constexpr (SWIZZLED_SF) {
+                sf_nxt = ld_global_cs_u8(
+                    sf_expert +
+                    swizzled_sf1_byte_offset(n, nblk, num_k_tiles));
+              } else {
+                sf_nxt = ld_global_cs_u8(sf_row + nblk);
+              }
+            }
+            float scale = ue8m0_to_f32(sf_cur);
+            const uint32_t w_words[4] = {w_cur.x, w_cur.y, w_cur.z, w_cur.w};
+            const int off = blk * 4;
+            float d0a = 0.0f, d0b = 0.0f, d1a = 0.0f, d1b = 0.0f;
 #pragma unroll
-          for (int g = 0; g < 4; ++g) {
-            uint32_t d[4];
-            e2m1x8_to_f16x2(w_words[g], d);
-            float2 wf0 = __half22float2(*reinterpret_cast<const __half2*>(&d[0]));
-            float2 wf1 = __half22float2(*reinterpret_cast<const __half2*>(&d[1]));
-            float2 wf2 = __half22float2(*reinterpret_cast<const __half2*>(&d[2]));
-            float2 wf3 = __half22float2(*reinterpret_cast<const __half2*>(&d[3]));
-            {
-              uint4 av = smem_a_grp[off + g];
-              float2 f0 = act2_to_float2<ActT>(av.x);
-              float2 f1 = act2_to_float2<ActT>(av.y);
-              float2 f2 = act2_to_float2<ActT>(av.z);
-              float2 f3 = act2_to_float2<ActT>(av.w);
-              d0a = fmaf(wf0.x, f0.x, fmaf(wf0.y, f0.y, d0a));
-              d0b = fmaf(wf1.x, f1.x, fmaf(wf1.y, f1.y, d0b));
-              d0a = fmaf(wf2.x, f2.x, fmaf(wf2.y, f2.y, d0a));
-              d0b = fmaf(wf3.x, f3.x, fmaf(wf3.y, f3.y, d0b));
+            for (int g = 0; g < 4; ++g) {
+              uint32_t d[4];
+              e2m1x8_to_f16x2(w_words[g], d);
+              float2 wf0 = __half22float2(*reinterpret_cast<const __half2*>(&d[0]));
+              float2 wf1 = __half22float2(*reinterpret_cast<const __half2*>(&d[1]));
+              float2 wf2 = __half22float2(*reinterpret_cast<const __half2*>(&d[2]));
+              float2 wf3 = __half22float2(*reinterpret_cast<const __half2*>(&d[3]));
+              {
+                uint4 av = smem_a_grp[off + g];
+                float2 f0 = act2_to_float2<ActT>(av.x);
+                float2 f1 = act2_to_float2<ActT>(av.y);
+                float2 f2 = act2_to_float2<ActT>(av.z);
+                float2 f3 = act2_to_float2<ActT>(av.w);
+                d0a = fmaf(wf0.x, f0.x, fmaf(wf0.y, f0.y, d0a));
+                d0b = fmaf(wf1.x, f1.x, fmaf(wf1.y, f1.y, d0b));
+                d0a = fmaf(wf2.x, f2.x, fmaf(wf2.y, f2.y, d0a));
+                d0b = fmaf(wf3.x, f3.x, fmaf(wf3.y, f3.y, d0b));
+              }
+              {
+                uint4 av = smem_a_grp[k_u4 + off + g];
+                float2 f0 = act2_to_float2<ActT>(av.x);
+                float2 f1 = act2_to_float2<ActT>(av.y);
+                float2 f2 = act2_to_float2<ActT>(av.z);
+                float2 f3 = act2_to_float2<ActT>(av.w);
+                d1a = fmaf(wf0.x, f0.x, fmaf(wf0.y, f0.y, d1a));
+                d1b = fmaf(wf1.x, f1.x, fmaf(wf1.y, f1.y, d1b));
+                d1a = fmaf(wf2.x, f2.x, fmaf(wf2.y, f2.y, d1a));
+                d1b = fmaf(wf3.x, f3.x, fmaf(wf3.y, f3.y, d1b));
+              }
             }
-            {
-              uint4 av = smem_a_grp[k_u4 + off + g];
-              float2 f0 = act2_to_float2<ActT>(av.x);
-              float2 f1 = act2_to_float2<ActT>(av.y);
-              float2 f2 = act2_to_float2<ActT>(av.z);
-              float2 f3 = act2_to_float2<ActT>(av.w);
-              d1a = fmaf(wf0.x, f0.x, fmaf(wf0.y, f0.y, d1a));
-              d1b = fmaf(wf1.x, f1.x, fmaf(wf1.y, f1.y, d1b));
-              d1a = fmaf(wf2.x, f2.x, fmaf(wf2.y, f2.y, d1a));
-              d1b = fmaf(wf3.x, f3.x, fmaf(wf3.y, f3.y, d1b));
-            }
+            acc0 = fmaf(d0a + d0b, scale, acc0);
+            acc1 = fmaf(d1a + d1b, scale, acc1);
+            w_cur = w_nxt;
+            sf_cur = sf_nxt;
           }
-          acc0 = fmaf(d0a + d0b, scale, acc0);
-          acc1 = fmaf(d1a + d1b, scale, acc1);
         }
         acc0 += __shfl_xor_sync(0xffffffffu, acc0, 4);
         acc0 += __shfl_xor_sync(0xffffffffu, acc0, 2);
@@ -747,65 +897,86 @@ __global__ void __launch_bounds__(128)
         }
       } else if (c == 3) {
         float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f;
-        for (int blk = sublane; blk < num_k_blocks; blk += 8) {
-          uint4 w_vec = vllm::pdl::ld_global_cs_u4(reinterpret_cast<const uint4*>(
-              w_row + static_cast<int64_t>(blk) * 16));
-          uint8_t sf_byte;
+        if (sublane < num_k_blocks) {
+          uint4 w_cur = vllm::pdl::ld_global_cs_u4(
+              reinterpret_cast<const uint4*>(
+                  w_row + static_cast<int64_t>(sublane) * 16));
+          uint8_t sf_cur;
           if constexpr (SWIZZLED_SF) {
-            sf_byte = ld_global_cs_u8(
-                sf_expert + swizzled_sf1_byte_offset(n, blk, num_k_tiles));
+            sf_cur = ld_global_cs_u8(
+                sf_expert +
+                swizzled_sf1_byte_offset(n, sublane, num_k_tiles));
           } else {
-            sf_byte = ld_global_cs_u8(sf_row + blk);
+            sf_cur = ld_global_cs_u8(sf_row + sublane);
           }
-          float scale = ue8m0_to_f32(sf_byte);
-          const uint32_t w_words[4] = {w_vec.x, w_vec.y, w_vec.z, w_vec.w};
-          const int off = blk * 4;
-          float d0a = 0.0f, d0b = 0.0f, d1a = 0.0f, d1b = 0.0f, d2a = 0.0f, d2b = 0.0f;
+          for (int blk = sublane; blk < num_k_blocks; blk += 8) {
+            const int nblk = blk + 8;
+            uint4 w_nxt;
+            uint8_t sf_nxt = 0;
+            if (nblk < num_k_blocks) {
+              w_nxt = vllm::pdl::ld_global_cs_u4(
+                  reinterpret_cast<const uint4*>(
+                      w_row + static_cast<int64_t>(nblk) * 16));
+              if constexpr (SWIZZLED_SF) {
+                sf_nxt = ld_global_cs_u8(
+                    sf_expert +
+                    swizzled_sf1_byte_offset(n, nblk, num_k_tiles));
+              } else {
+                sf_nxt = ld_global_cs_u8(sf_row + nblk);
+              }
+            }
+            float scale = ue8m0_to_f32(sf_cur);
+            const uint32_t w_words[4] = {w_cur.x, w_cur.y, w_cur.z, w_cur.w};
+            const int off = blk * 4;
+            float d0a = 0.0f, d0b = 0.0f, d1a = 0.0f, d1b = 0.0f, d2a = 0.0f, d2b = 0.0f;
 #pragma unroll
-          for (int g = 0; g < 4; ++g) {
-            uint32_t d[4];
-            e2m1x8_to_f16x2(w_words[g], d);
-            float2 wf0 = __half22float2(*reinterpret_cast<const __half2*>(&d[0]));
-            float2 wf1 = __half22float2(*reinterpret_cast<const __half2*>(&d[1]));
-            float2 wf2 = __half22float2(*reinterpret_cast<const __half2*>(&d[2]));
-            float2 wf3 = __half22float2(*reinterpret_cast<const __half2*>(&d[3]));
-            {
-              uint4 av = smem_a_grp[off + g];
-              float2 f0 = act2_to_float2<ActT>(av.x);
-              float2 f1 = act2_to_float2<ActT>(av.y);
-              float2 f2 = act2_to_float2<ActT>(av.z);
-              float2 f3 = act2_to_float2<ActT>(av.w);
-              d0a = fmaf(wf0.x, f0.x, fmaf(wf0.y, f0.y, d0a));
-              d0b = fmaf(wf1.x, f1.x, fmaf(wf1.y, f1.y, d0b));
-              d0a = fmaf(wf2.x, f2.x, fmaf(wf2.y, f2.y, d0a));
-              d0b = fmaf(wf3.x, f3.x, fmaf(wf3.y, f3.y, d0b));
+            for (int g = 0; g < 4; ++g) {
+              uint32_t d[4];
+              e2m1x8_to_f16x2(w_words[g], d);
+              float2 wf0 = __half22float2(*reinterpret_cast<const __half2*>(&d[0]));
+              float2 wf1 = __half22float2(*reinterpret_cast<const __half2*>(&d[1]));
+              float2 wf2 = __half22float2(*reinterpret_cast<const __half2*>(&d[2]));
+              float2 wf3 = __half22float2(*reinterpret_cast<const __half2*>(&d[3]));
+              {
+                uint4 av = smem_a_grp[off + g];
+                float2 f0 = act2_to_float2<ActT>(av.x);
+                float2 f1 = act2_to_float2<ActT>(av.y);
+                float2 f2 = act2_to_float2<ActT>(av.z);
+                float2 f3 = act2_to_float2<ActT>(av.w);
+                d0a = fmaf(wf0.x, f0.x, fmaf(wf0.y, f0.y, d0a));
+                d0b = fmaf(wf1.x, f1.x, fmaf(wf1.y, f1.y, d0b));
+                d0a = fmaf(wf2.x, f2.x, fmaf(wf2.y, f2.y, d0a));
+                d0b = fmaf(wf3.x, f3.x, fmaf(wf3.y, f3.y, d0b));
+              }
+              {
+                uint4 av = smem_a_grp[k_u4 + off + g];
+                float2 f0 = act2_to_float2<ActT>(av.x);
+                float2 f1 = act2_to_float2<ActT>(av.y);
+                float2 f2 = act2_to_float2<ActT>(av.z);
+                float2 f3 = act2_to_float2<ActT>(av.w);
+                d1a = fmaf(wf0.x, f0.x, fmaf(wf0.y, f0.y, d1a));
+                d1b = fmaf(wf1.x, f1.x, fmaf(wf1.y, f1.y, d1b));
+                d1a = fmaf(wf2.x, f2.x, fmaf(wf2.y, f2.y, d1a));
+                d1b = fmaf(wf3.x, f3.x, fmaf(wf3.y, f3.y, d1b));
+              }
+              {
+                uint4 av = smem_a_grp[2 * k_u4 + off + g];
+                float2 f0 = act2_to_float2<ActT>(av.x);
+                float2 f1 = act2_to_float2<ActT>(av.y);
+                float2 f2 = act2_to_float2<ActT>(av.z);
+                float2 f3 = act2_to_float2<ActT>(av.w);
+                d2a = fmaf(wf0.x, f0.x, fmaf(wf0.y, f0.y, d2a));
+                d2b = fmaf(wf1.x, f1.x, fmaf(wf1.y, f1.y, d2b));
+                d2a = fmaf(wf2.x, f2.x, fmaf(wf2.y, f2.y, d2a));
+                d2b = fmaf(wf3.x, f3.x, fmaf(wf3.y, f3.y, d2b));
+              }
             }
-            {
-              uint4 av = smem_a_grp[k_u4 + off + g];
-              float2 f0 = act2_to_float2<ActT>(av.x);
-              float2 f1 = act2_to_float2<ActT>(av.y);
-              float2 f2 = act2_to_float2<ActT>(av.z);
-              float2 f3 = act2_to_float2<ActT>(av.w);
-              d1a = fmaf(wf0.x, f0.x, fmaf(wf0.y, f0.y, d1a));
-              d1b = fmaf(wf1.x, f1.x, fmaf(wf1.y, f1.y, d1b));
-              d1a = fmaf(wf2.x, f2.x, fmaf(wf2.y, f2.y, d1a));
-              d1b = fmaf(wf3.x, f3.x, fmaf(wf3.y, f3.y, d1b));
-            }
-            {
-              uint4 av = smem_a_grp[2 * k_u4 + off + g];
-              float2 f0 = act2_to_float2<ActT>(av.x);
-              float2 f1 = act2_to_float2<ActT>(av.y);
-              float2 f2 = act2_to_float2<ActT>(av.z);
-              float2 f3 = act2_to_float2<ActT>(av.w);
-              d2a = fmaf(wf0.x, f0.x, fmaf(wf0.y, f0.y, d2a));
-              d2b = fmaf(wf1.x, f1.x, fmaf(wf1.y, f1.y, d2b));
-              d2a = fmaf(wf2.x, f2.x, fmaf(wf2.y, f2.y, d2a));
-              d2b = fmaf(wf3.x, f3.x, fmaf(wf3.y, f3.y, d2b));
-            }
+            acc0 = fmaf(d0a + d0b, scale, acc0);
+            acc1 = fmaf(d1a + d1b, scale, acc1);
+            acc2 = fmaf(d2a + d2b, scale, acc2);
+            w_cur = w_nxt;
+            sf_cur = sf_nxt;
           }
-          acc0 = fmaf(d0a + d0b, scale, acc0);
-          acc1 = fmaf(d1a + d1b, scale, acc1);
-          acc2 = fmaf(d2a + d2b, scale, acc2);
         }
         acc0 += __shfl_xor_sync(0xffffffffu, acc0, 4);
         acc0 += __shfl_xor_sync(0xffffffffu, acc0, 2);
@@ -826,78 +997,97 @@ __global__ void __launch_bounds__(128)
         }
       } else {
       float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
-      for (int blk = sublane; blk < num_k_blocks; blk += 8) {
-        uint4 w_vec = vllm::pdl::ld_global_cs_u4(reinterpret_cast<const uint4*>(
-            w_row + static_cast<int64_t>(blk) * 16));
-        uint8_t sf_byte;
+      if (sublane < num_k_blocks) {
+        uint4 w_cur = vllm::pdl::ld_global_cs_u4(
+            reinterpret_cast<const uint4*>(
+                w_row + static_cast<int64_t>(sublane) * 16));
+        uint8_t sf_cur;
         if constexpr (SWIZZLED_SF) {
-          sf_byte = ld_global_cs_u8(
-              sf_expert + swizzled_sf1_byte_offset(n, blk, num_k_tiles));
+          sf_cur = ld_global_cs_u8(
+              sf_expert + swizzled_sf1_byte_offset(n, sublane, num_k_tiles));
         } else {
-          sf_byte = ld_global_cs_u8(sf_row + blk);
+          sf_cur = ld_global_cs_u8(sf_row + sublane);
         }
-        float scale = ue8m0_to_f32(sf_byte);
-        const uint32_t w_words[4] = {w_vec.x, w_vec.y, w_vec.z, w_vec.w};
-        const int off = blk * 4;
+        for (int blk = sublane; blk < num_k_blocks; blk += 8) {
+          const int nblk = blk + 8;
+          uint4 w_nxt;
+          uint8_t sf_nxt = 0;
+          if (nblk < num_k_blocks) {
+            w_nxt = vllm::pdl::ld_global_cs_u4(
+                reinterpret_cast<const uint4*>(
+                    w_row + static_cast<int64_t>(nblk) * 16));
+            if constexpr (SWIZZLED_SF) {
+              sf_nxt = ld_global_cs_u8(
+                  sf_expert + swizzled_sf1_byte_offset(n, nblk, num_k_tiles));
+            } else {
+              sf_nxt = ld_global_cs_u8(sf_row + nblk);
+            }
+          }
+          float scale = ue8m0_to_f32(sf_cur);
+          const uint32_t w_words[4] = {w_cur.x, w_cur.y, w_cur.z, w_cur.w};
+          const int off = blk * 4;
 
-        float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+          float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
 #pragma unroll
-        for (int g = 0; g < 4; ++g) {
-          uint32_t d[4];
-          e2m1x8_to_f16x2(w_words[g], d);
-          float2 wf0 = __half22float2(*reinterpret_cast<const __half2*>(&d[0]));
-          float2 wf1 = __half22float2(*reinterpret_cast<const __half2*>(&d[1]));
-          float2 wf2 = __half22float2(*reinterpret_cast<const __half2*>(&d[2]));
-          float2 wf3 = __half22float2(*reinterpret_cast<const __half2*>(&d[3]));
-          {
-            uint4 av = smem_a_grp[off + g];
-            float2 f0 = act2_to_float2<ActT>(av.x);
-            float2 f1 = act2_to_float2<ActT>(av.y);
-            float2 f2 = act2_to_float2<ActT>(av.z);
-            float2 f3 = act2_to_float2<ActT>(av.w);
-            d0 = fmaf(wf0.x, f0.x, fmaf(wf0.y, f0.y, d0));
-            d0 = fmaf(wf1.x, f1.x, fmaf(wf1.y, f1.y, d0));
-            d0 = fmaf(wf2.x, f2.x, fmaf(wf2.y, f2.y, d0));
-            d0 = fmaf(wf3.x, f3.x, fmaf(wf3.y, f3.y, d0));
+          for (int g = 0; g < 4; ++g) {
+            uint32_t d[4];
+            e2m1x8_to_f16x2(w_words[g], d);
+            float2 wf0 = __half22float2(*reinterpret_cast<const __half2*>(&d[0]));
+            float2 wf1 = __half22float2(*reinterpret_cast<const __half2*>(&d[1]));
+            float2 wf2 = __half22float2(*reinterpret_cast<const __half2*>(&d[2]));
+            float2 wf3 = __half22float2(*reinterpret_cast<const __half2*>(&d[3]));
+            {
+              uint4 av = smem_a_grp[off + g];
+              float2 f0 = act2_to_float2<ActT>(av.x);
+              float2 f1 = act2_to_float2<ActT>(av.y);
+              float2 f2 = act2_to_float2<ActT>(av.z);
+              float2 f3 = act2_to_float2<ActT>(av.w);
+              d0 = fmaf(wf0.x, f0.x, fmaf(wf0.y, f0.y, d0));
+              d0 = fmaf(wf1.x, f1.x, fmaf(wf1.y, f1.y, d0));
+              d0 = fmaf(wf2.x, f2.x, fmaf(wf2.y, f2.y, d0));
+              d0 = fmaf(wf3.x, f3.x, fmaf(wf3.y, f3.y, d0));
+            }
+            if (c > 1) {
+              uint4 av = smem_a_grp[k_u4 + off + g];
+              float2 f0 = act2_to_float2<ActT>(av.x);
+              float2 f1 = act2_to_float2<ActT>(av.y);
+              float2 f2 = act2_to_float2<ActT>(av.z);
+              float2 f3 = act2_to_float2<ActT>(av.w);
+              d1 = fmaf(wf0.x, f0.x, fmaf(wf0.y, f0.y, d1));
+              d1 = fmaf(wf1.x, f1.x, fmaf(wf1.y, f1.y, d1));
+              d1 = fmaf(wf2.x, f2.x, fmaf(wf2.y, f2.y, d1));
+              d1 = fmaf(wf3.x, f3.x, fmaf(wf3.y, f3.y, d1));
+            }
+            if (c > 2) {
+              uint4 av = smem_a_grp[2 * k_u4 + off + g];
+              float2 f0 = act2_to_float2<ActT>(av.x);
+              float2 f1 = act2_to_float2<ActT>(av.y);
+              float2 f2 = act2_to_float2<ActT>(av.z);
+              float2 f3 = act2_to_float2<ActT>(av.w);
+              d2 = fmaf(wf0.x, f0.x, fmaf(wf0.y, f0.y, d2));
+              d2 = fmaf(wf1.x, f1.x, fmaf(wf1.y, f1.y, d2));
+              d2 = fmaf(wf2.x, f2.x, fmaf(wf2.y, f2.y, d2));
+              d2 = fmaf(wf3.x, f3.x, fmaf(wf3.y, f3.y, d2));
+            }
+            if (c > 3) {
+              uint4 av = smem_a_grp[3 * k_u4 + off + g];
+              float2 f0 = act2_to_float2<ActT>(av.x);
+              float2 f1 = act2_to_float2<ActT>(av.y);
+              float2 f2 = act2_to_float2<ActT>(av.z);
+              float2 f3 = act2_to_float2<ActT>(av.w);
+              d3 = fmaf(wf0.x, f0.x, fmaf(wf0.y, f0.y, d3));
+              d3 = fmaf(wf1.x, f1.x, fmaf(wf1.y, f1.y, d3));
+              d3 = fmaf(wf2.x, f2.x, fmaf(wf2.y, f2.y, d3));
+              d3 = fmaf(wf3.x, f3.x, fmaf(wf3.y, f3.y, d3));
+            }
           }
-          if (c > 1) {
-            uint4 av = smem_a_grp[k_u4 + off + g];
-            float2 f0 = act2_to_float2<ActT>(av.x);
-            float2 f1 = act2_to_float2<ActT>(av.y);
-            float2 f2 = act2_to_float2<ActT>(av.z);
-            float2 f3 = act2_to_float2<ActT>(av.w);
-            d1 = fmaf(wf0.x, f0.x, fmaf(wf0.y, f0.y, d1));
-            d1 = fmaf(wf1.x, f1.x, fmaf(wf1.y, f1.y, d1));
-            d1 = fmaf(wf2.x, f2.x, fmaf(wf2.y, f2.y, d1));
-            d1 = fmaf(wf3.x, f3.x, fmaf(wf3.y, f3.y, d1));
-          }
-          if (c > 2) {
-            uint4 av = smem_a_grp[2 * k_u4 + off + g];
-            float2 f0 = act2_to_float2<ActT>(av.x);
-            float2 f1 = act2_to_float2<ActT>(av.y);
-            float2 f2 = act2_to_float2<ActT>(av.z);
-            float2 f3 = act2_to_float2<ActT>(av.w);
-            d2 = fmaf(wf0.x, f0.x, fmaf(wf0.y, f0.y, d2));
-            d2 = fmaf(wf1.x, f1.x, fmaf(wf1.y, f1.y, d2));
-            d2 = fmaf(wf2.x, f2.x, fmaf(wf2.y, f2.y, d2));
-            d2 = fmaf(wf3.x, f3.x, fmaf(wf3.y, f3.y, d2));
-          }
-          if (c > 3) {
-            uint4 av = smem_a_grp[3 * k_u4 + off + g];
-            float2 f0 = act2_to_float2<ActT>(av.x);
-            float2 f1 = act2_to_float2<ActT>(av.y);
-            float2 f2 = act2_to_float2<ActT>(av.z);
-            float2 f3 = act2_to_float2<ActT>(av.w);
-            d3 = fmaf(wf0.x, f0.x, fmaf(wf0.y, f0.y, d3));
-            d3 = fmaf(wf1.x, f1.x, fmaf(wf1.y, f1.y, d3));
-            d3 = fmaf(wf2.x, f2.x, fmaf(wf2.y, f2.y, d3));
-            d3 = fmaf(wf3.x, f3.x, fmaf(wf3.y, f3.y, d3));
-          }
+          acc0 = fmaf(d0, scale, acc0);
+          if (c > 1) acc1 = fmaf(d1, scale, acc1);
+          if (c > 2) acc2 = fmaf(d2, scale, acc2);
+          if (c > 3) acc3 = fmaf(d3, scale, acc3);
+          w_cur = w_nxt;
+          sf_cur = sf_nxt;
         }
-        acc0 = fmaf(d0, scale, acc0);
-        if (c > 1) acc1 = fmaf(d1, scale, acc1);
-        if (c > 2) acc2 = fmaf(d2, scale, acc2);
-        if (c > 3) acc3 = fmaf(d3, scale, acc3);
       }
 
       acc0 += __shfl_xor_sync(0xffffffffu, acc0, 4);
@@ -1106,58 +1296,78 @@ __global__ void __launch_bounds__(128)
         }
       } else if (c == 2) {
         float acc0 = 0.0f, acc1 = 0.0f;
-        for (int blk = sublane; blk < num_n_blocks; blk += 16) {
-          uint4 w_vec = vllm::pdl::ld_global_cs_u4(
+        if (sublane < num_n_blocks) {
+          uint4 w_cur = vllm::pdl::ld_global_cs_u4(
               reinterpret_cast<const uint4*>(
-                  w_row + static_cast<int64_t>(blk) * 16));
-          uint8_t sf_byte;
+                  w_row + static_cast<int64_t>(sublane) * 16));
+          uint8_t sf_cur;
           if constexpr (SWIZZLED_SF) {
-            sf_byte = ld_global_cs_u8(
-                sf_expert + swizzled_sf1_byte_offset(k_out, blk, num_n_tiles));
+            sf_cur = ld_global_cs_u8(
+                sf_expert +
+                swizzled_sf1_byte_offset(k_out, sublane, num_n_tiles));
           } else {
-            sf_byte = ld_global_cs_u8(sf_row + blk);
+            sf_cur = ld_global_cs_u8(sf_row + sublane);
           }
-          float scale = ue8m0_to_f32(sf_byte);
-          const uint32_t w_words[4] = {w_vec.x, w_vec.y, w_vec.z, w_vec.w};
-          const int off = blk * 4;
-          float d0a = 0.0f, d0b = 0.0f, d1a = 0.0f, d1b = 0.0f;
+          for (int blk = sublane; blk < num_n_blocks; blk += 16) {
+            const int nblk = blk + 16;
+            uint4 w_nxt;
+            uint8_t sf_nxt = 0;
+            if (nblk < num_n_blocks) {
+              w_nxt = vllm::pdl::ld_global_cs_u4(
+                  reinterpret_cast<const uint4*>(
+                      w_row + static_cast<int64_t>(nblk) * 16));
+              if constexpr (SWIZZLED_SF) {
+                sf_nxt = ld_global_cs_u8(
+                    sf_expert +
+                    swizzled_sf1_byte_offset(k_out, nblk, num_n_tiles));
+              } else {
+                sf_nxt = ld_global_cs_u8(sf_row + nblk);
+              }
+            }
+            float scale = ue8m0_to_f32(sf_cur);
+            const uint32_t w_words[4] = {w_cur.x, w_cur.y, w_cur.z, w_cur.w};
+            const int off = blk * 4;
+            float d0a = 0.0f, d0b = 0.0f, d1a = 0.0f, d1b = 0.0f;
 #pragma unroll
-          for (int g = 0; g < 4; ++g) {
-            uint32_t d[4];
-            e2m1x8_to_f16x2(w_words[g], d);
-            float2 wf0 =
-                __half22float2(*reinterpret_cast<const __half2*>(&d[0]));
-            float2 wf1 =
-                __half22float2(*reinterpret_cast<const __half2*>(&d[1]));
-            float2 wf2 =
-                __half22float2(*reinterpret_cast<const __half2*>(&d[2]));
-            float2 wf3 =
-                __half22float2(*reinterpret_cast<const __half2*>(&d[3]));
-            {
-              uint4 av = load_inter(0, off + g);
-              float2 f0 = act2_to_float2<ActT>(av.x);
-              float2 f1 = act2_to_float2<ActT>(av.y);
-              float2 f2 = act2_to_float2<ActT>(av.z);
-              float2 f3 = act2_to_float2<ActT>(av.w);
-              d0a = fmaf(wf0.x, f0.x, fmaf(wf0.y, f0.y, d0a));
-              d0b = fmaf(wf1.x, f1.x, fmaf(wf1.y, f1.y, d0b));
-              d0a = fmaf(wf2.x, f2.x, fmaf(wf2.y, f2.y, d0a));
-              d0b = fmaf(wf3.x, f3.x, fmaf(wf3.y, f3.y, d0b));
+            for (int g = 0; g < 4; ++g) {
+              uint32_t d[4];
+              e2m1x8_to_f16x2(w_words[g], d);
+              float2 wf0 =
+                  __half22float2(*reinterpret_cast<const __half2*>(&d[0]));
+              float2 wf1 =
+                  __half22float2(*reinterpret_cast<const __half2*>(&d[1]));
+              float2 wf2 =
+                  __half22float2(*reinterpret_cast<const __half2*>(&d[2]));
+              float2 wf3 =
+                  __half22float2(*reinterpret_cast<const __half2*>(&d[3]));
+              {
+                uint4 av = load_inter(0, off + g);
+                float2 f0 = act2_to_float2<ActT>(av.x);
+                float2 f1 = act2_to_float2<ActT>(av.y);
+                float2 f2 = act2_to_float2<ActT>(av.z);
+                float2 f3 = act2_to_float2<ActT>(av.w);
+                d0a = fmaf(wf0.x, f0.x, fmaf(wf0.y, f0.y, d0a));
+                d0b = fmaf(wf1.x, f1.x, fmaf(wf1.y, f1.y, d0b));
+                d0a = fmaf(wf2.x, f2.x, fmaf(wf2.y, f2.y, d0a));
+                d0b = fmaf(wf3.x, f3.x, fmaf(wf3.y, f3.y, d0b));
+              }
+              {
+                uint4 av = load_inter(1, off + g);
+                float2 f0 = act2_to_float2<ActT>(av.x);
+                float2 f1 = act2_to_float2<ActT>(av.y);
+                float2 f2 = act2_to_float2<ActT>(av.z);
+                float2 f3 = act2_to_float2<ActT>(av.w);
+                d1a = fmaf(wf0.x, f0.x, fmaf(wf0.y, f0.y, d1a));
+                d1b = fmaf(wf1.x, f1.x, fmaf(wf1.y, f1.y, d1b));
+                d1a = fmaf(wf2.x, f2.x, fmaf(wf2.y, f2.y, d1a));
+                d1b = fmaf(wf3.x, f3.x, fmaf(wf3.y, f3.y, d1b));
+              }
             }
-            {
-              uint4 av = load_inter(1, off + g);
-              float2 f0 = act2_to_float2<ActT>(av.x);
-              float2 f1 = act2_to_float2<ActT>(av.y);
-              float2 f2 = act2_to_float2<ActT>(av.z);
-              float2 f3 = act2_to_float2<ActT>(av.w);
-              d1a = fmaf(wf0.x, f0.x, fmaf(wf0.y, f0.y, d1a));
-              d1b = fmaf(wf1.x, f1.x, fmaf(wf1.y, f1.y, d1b));
-              d1a = fmaf(wf2.x, f2.x, fmaf(wf2.y, f2.y, d1a));
-              d1b = fmaf(wf3.x, f3.x, fmaf(wf3.y, f3.y, d1b));
-            }
+            acc0 = fmaf(d0a + d0b, scale, acc0);
+            acc1 = fmaf(d1a + d1b, scale, acc1);
+            w_cur = w_nxt;
+            sf_cur = sf_nxt;
           }
-          acc0 = fmaf(d0a + d0b, scale, acc0);
-          acc1 = fmaf(d1a + d1b, scale, acc1);
         }
         acc0 += __shfl_xor_sync(0xffffffffu, acc0, 8);
         acc0 += __shfl_xor_sync(0xffffffffu, acc0, 4);
@@ -1175,71 +1385,91 @@ __global__ void __launch_bounds__(128)
         }
       } else if (c == 3) {
         float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f;
-        for (int blk = sublane; blk < num_n_blocks; blk += 16) {
-          uint4 w_vec = vllm::pdl::ld_global_cs_u4(
+        if (sublane < num_n_blocks) {
+          uint4 w_cur = vllm::pdl::ld_global_cs_u4(
               reinterpret_cast<const uint4*>(
-                  w_row + static_cast<int64_t>(blk) * 16));
-          uint8_t sf_byte;
+                  w_row + static_cast<int64_t>(sublane) * 16));
+          uint8_t sf_cur;
           if constexpr (SWIZZLED_SF) {
-            sf_byte = ld_global_cs_u8(
-                sf_expert + swizzled_sf1_byte_offset(k_out, blk, num_n_tiles));
+            sf_cur = ld_global_cs_u8(
+                sf_expert +
+                swizzled_sf1_byte_offset(k_out, sublane, num_n_tiles));
           } else {
-            sf_byte = ld_global_cs_u8(sf_row + blk);
+            sf_cur = ld_global_cs_u8(sf_row + sublane);
           }
-          float scale = ue8m0_to_f32(sf_byte);
-          const uint32_t w_words[4] = {w_vec.x, w_vec.y, w_vec.z, w_vec.w};
-          const int off = blk * 4;
-          float d0a = 0.0f, d0b = 0.0f, d1a = 0.0f, d1b = 0.0f, d2a = 0.0f,
-                d2b = 0.0f;
+          for (int blk = sublane; blk < num_n_blocks; blk += 16) {
+            const int nblk = blk + 16;
+            uint4 w_nxt;
+            uint8_t sf_nxt = 0;
+            if (nblk < num_n_blocks) {
+              w_nxt = vllm::pdl::ld_global_cs_u4(
+                  reinterpret_cast<const uint4*>(
+                      w_row + static_cast<int64_t>(nblk) * 16));
+              if constexpr (SWIZZLED_SF) {
+                sf_nxt = ld_global_cs_u8(
+                    sf_expert +
+                    swizzled_sf1_byte_offset(k_out, nblk, num_n_tiles));
+              } else {
+                sf_nxt = ld_global_cs_u8(sf_row + nblk);
+              }
+            }
+            float scale = ue8m0_to_f32(sf_cur);
+            const uint32_t w_words[4] = {w_cur.x, w_cur.y, w_cur.z, w_cur.w};
+            const int off = blk * 4;
+            float d0a = 0.0f, d0b = 0.0f, d1a = 0.0f, d1b = 0.0f, d2a = 0.0f,
+                  d2b = 0.0f;
 #pragma unroll
-          for (int g = 0; g < 4; ++g) {
-            uint32_t d[4];
-            e2m1x8_to_f16x2(w_words[g], d);
-            float2 wf0 =
-                __half22float2(*reinterpret_cast<const __half2*>(&d[0]));
-            float2 wf1 =
-                __half22float2(*reinterpret_cast<const __half2*>(&d[1]));
-            float2 wf2 =
-                __half22float2(*reinterpret_cast<const __half2*>(&d[2]));
-            float2 wf3 =
-                __half22float2(*reinterpret_cast<const __half2*>(&d[3]));
-            {
-              uint4 av = load_inter(0, off + g);
-              float2 f0 = act2_to_float2<ActT>(av.x);
-              float2 f1 = act2_to_float2<ActT>(av.y);
-              float2 f2 = act2_to_float2<ActT>(av.z);
-              float2 f3 = act2_to_float2<ActT>(av.w);
-              d0a = fmaf(wf0.x, f0.x, fmaf(wf0.y, f0.y, d0a));
-              d0b = fmaf(wf1.x, f1.x, fmaf(wf1.y, f1.y, d0b));
-              d0a = fmaf(wf2.x, f2.x, fmaf(wf2.y, f2.y, d0a));
-              d0b = fmaf(wf3.x, f3.x, fmaf(wf3.y, f3.y, d0b));
+            for (int g = 0; g < 4; ++g) {
+              uint32_t d[4];
+              e2m1x8_to_f16x2(w_words[g], d);
+              float2 wf0 =
+                  __half22float2(*reinterpret_cast<const __half2*>(&d[0]));
+              float2 wf1 =
+                  __half22float2(*reinterpret_cast<const __half2*>(&d[1]));
+              float2 wf2 =
+                  __half22float2(*reinterpret_cast<const __half2*>(&d[2]));
+              float2 wf3 =
+                  __half22float2(*reinterpret_cast<const __half2*>(&d[3]));
+              {
+                uint4 av = load_inter(0, off + g);
+                float2 f0 = act2_to_float2<ActT>(av.x);
+                float2 f1 = act2_to_float2<ActT>(av.y);
+                float2 f2 = act2_to_float2<ActT>(av.z);
+                float2 f3 = act2_to_float2<ActT>(av.w);
+                d0a = fmaf(wf0.x, f0.x, fmaf(wf0.y, f0.y, d0a));
+                d0b = fmaf(wf1.x, f1.x, fmaf(wf1.y, f1.y, d0b));
+                d0a = fmaf(wf2.x, f2.x, fmaf(wf2.y, f2.y, d0a));
+                d0b = fmaf(wf3.x, f3.x, fmaf(wf3.y, f3.y, d0b));
+              }
+              {
+                uint4 av = load_inter(1, off + g);
+                float2 f0 = act2_to_float2<ActT>(av.x);
+                float2 f1 = act2_to_float2<ActT>(av.y);
+                float2 f2 = act2_to_float2<ActT>(av.z);
+                float2 f3 = act2_to_float2<ActT>(av.w);
+                d1a = fmaf(wf0.x, f0.x, fmaf(wf0.y, f0.y, d1a));
+                d1b = fmaf(wf1.x, f1.x, fmaf(wf1.y, f1.y, d1b));
+                d1a = fmaf(wf2.x, f2.x, fmaf(wf2.y, f2.y, d1a));
+                d1b = fmaf(wf3.x, f3.x, fmaf(wf3.y, f3.y, d1b));
+              }
+              {
+                uint4 av = load_inter(2, off + g);
+                float2 f0 = act2_to_float2<ActT>(av.x);
+                float2 f1 = act2_to_float2<ActT>(av.y);
+                float2 f2 = act2_to_float2<ActT>(av.z);
+                float2 f3 = act2_to_float2<ActT>(av.w);
+                d2a = fmaf(wf0.x, f0.x, fmaf(wf0.y, f0.y, d2a));
+                d2b = fmaf(wf1.x, f1.x, fmaf(wf1.y, f1.y, d2b));
+                d2a = fmaf(wf2.x, f2.x, fmaf(wf2.y, f2.y, d2a));
+                d2b = fmaf(wf3.x, f3.x, fmaf(wf3.y, f3.y, d2b));
+              }
             }
-            {
-              uint4 av = load_inter(1, off + g);
-              float2 f0 = act2_to_float2<ActT>(av.x);
-              float2 f1 = act2_to_float2<ActT>(av.y);
-              float2 f2 = act2_to_float2<ActT>(av.z);
-              float2 f3 = act2_to_float2<ActT>(av.w);
-              d1a = fmaf(wf0.x, f0.x, fmaf(wf0.y, f0.y, d1a));
-              d1b = fmaf(wf1.x, f1.x, fmaf(wf1.y, f1.y, d1b));
-              d1a = fmaf(wf2.x, f2.x, fmaf(wf2.y, f2.y, d1a));
-              d1b = fmaf(wf3.x, f3.x, fmaf(wf3.y, f3.y, d1b));
-            }
-            {
-              uint4 av = load_inter(2, off + g);
-              float2 f0 = act2_to_float2<ActT>(av.x);
-              float2 f1 = act2_to_float2<ActT>(av.y);
-              float2 f2 = act2_to_float2<ActT>(av.z);
-              float2 f3 = act2_to_float2<ActT>(av.w);
-              d2a = fmaf(wf0.x, f0.x, fmaf(wf0.y, f0.y, d2a));
-              d2b = fmaf(wf1.x, f1.x, fmaf(wf1.y, f1.y, d2b));
-              d2a = fmaf(wf2.x, f2.x, fmaf(wf2.y, f2.y, d2a));
-              d2b = fmaf(wf3.x, f3.x, fmaf(wf3.y, f3.y, d2b));
-            }
+            acc0 = fmaf(d0a + d0b, scale, acc0);
+            acc1 = fmaf(d1a + d1b, scale, acc1);
+            acc2 = fmaf(d2a + d2b, scale, acc2);
+            w_cur = w_nxt;
+            sf_cur = sf_nxt;
           }
-          acc0 = fmaf(d0a + d0b, scale, acc0);
-          acc1 = fmaf(d1a + d1b, scale, acc1);
-          acc2 = fmaf(d2a + d2b, scale, acc2);
         }
         acc0 += __shfl_xor_sync(0xffffffffu, acc0, 8);
         acc0 += __shfl_xor_sync(0xffffffffu, acc0, 4);
@@ -1263,82 +1493,102 @@ __global__ void __launch_bounds__(128)
         }
       } else {
         float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
-        for (int blk = sublane; blk < num_n_blocks; blk += 16) {
-          uint4 w_vec = vllm::pdl::ld_global_cs_u4(
+        if (sublane < num_n_blocks) {
+          uint4 w_cur = vllm::pdl::ld_global_cs_u4(
               reinterpret_cast<const uint4*>(
-                  w_row + static_cast<int64_t>(blk) * 16));
-          uint8_t sf_byte;
+                  w_row + static_cast<int64_t>(sublane) * 16));
+          uint8_t sf_cur;
           if constexpr (SWIZZLED_SF) {
-            sf_byte = ld_global_cs_u8(
-                sf_expert + swizzled_sf1_byte_offset(k_out, blk, num_n_tiles));
+            sf_cur = ld_global_cs_u8(
+                sf_expert +
+                swizzled_sf1_byte_offset(k_out, sublane, num_n_tiles));
           } else {
-            sf_byte = ld_global_cs_u8(sf_row + blk);
+            sf_cur = ld_global_cs_u8(sf_row + sublane);
           }
-          float scale = ue8m0_to_f32(sf_byte);
-          const uint32_t w_words[4] = {w_vec.x, w_vec.y, w_vec.z, w_vec.w};
-          const int off = blk * 4;
-          float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+          for (int blk = sublane; blk < num_n_blocks; blk += 16) {
+            const int nblk = blk + 16;
+            uint4 w_nxt;
+            uint8_t sf_nxt = 0;
+            if (nblk < num_n_blocks) {
+              w_nxt = vllm::pdl::ld_global_cs_u4(
+                  reinterpret_cast<const uint4*>(
+                      w_row + static_cast<int64_t>(nblk) * 16));
+              if constexpr (SWIZZLED_SF) {
+                sf_nxt = ld_global_cs_u8(
+                    sf_expert +
+                    swizzled_sf1_byte_offset(k_out, nblk, num_n_tiles));
+              } else {
+                sf_nxt = ld_global_cs_u8(sf_row + nblk);
+              }
+            }
+            float scale = ue8m0_to_f32(sf_cur);
+            const uint32_t w_words[4] = {w_cur.x, w_cur.y, w_cur.z, w_cur.w};
+            const int off = blk * 4;
+            float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
 #pragma unroll
-          for (int g = 0; g < 4; ++g) {
-            uint32_t d[4];
-            e2m1x8_to_f16x2(w_words[g], d);
-            float2 wf0 =
-                __half22float2(*reinterpret_cast<const __half2*>(&d[0]));
-            float2 wf1 =
-                __half22float2(*reinterpret_cast<const __half2*>(&d[1]));
-            float2 wf2 =
-                __half22float2(*reinterpret_cast<const __half2*>(&d[2]));
-            float2 wf3 =
-                __half22float2(*reinterpret_cast<const __half2*>(&d[3]));
-            {
-              uint4 av = load_inter(0, off + g);
-              float2 f0 = act2_to_float2<ActT>(av.x);
-              float2 f1 = act2_to_float2<ActT>(av.y);
-              float2 f2 = act2_to_float2<ActT>(av.z);
-              float2 f3 = act2_to_float2<ActT>(av.w);
-              d0 = fmaf(wf0.x, f0.x, fmaf(wf0.y, f0.y, d0));
-              d0 = fmaf(wf1.x, f1.x, fmaf(wf1.y, f1.y, d0));
-              d0 = fmaf(wf2.x, f2.x, fmaf(wf2.y, f2.y, d0));
-              d0 = fmaf(wf3.x, f3.x, fmaf(wf3.y, f3.y, d0));
+            for (int g = 0; g < 4; ++g) {
+              uint32_t d[4];
+              e2m1x8_to_f16x2(w_words[g], d);
+              float2 wf0 =
+                  __half22float2(*reinterpret_cast<const __half2*>(&d[0]));
+              float2 wf1 =
+                  __half22float2(*reinterpret_cast<const __half2*>(&d[1]));
+              float2 wf2 =
+                  __half22float2(*reinterpret_cast<const __half2*>(&d[2]));
+              float2 wf3 =
+                  __half22float2(*reinterpret_cast<const __half2*>(&d[3]));
+              {
+                uint4 av = load_inter(0, off + g);
+                float2 f0 = act2_to_float2<ActT>(av.x);
+                float2 f1 = act2_to_float2<ActT>(av.y);
+                float2 f2 = act2_to_float2<ActT>(av.z);
+                float2 f3 = act2_to_float2<ActT>(av.w);
+                d0 = fmaf(wf0.x, f0.x, fmaf(wf0.y, f0.y, d0));
+                d0 = fmaf(wf1.x, f1.x, fmaf(wf1.y, f1.y, d0));
+                d0 = fmaf(wf2.x, f2.x, fmaf(wf2.y, f2.y, d0));
+                d0 = fmaf(wf3.x, f3.x, fmaf(wf3.y, f3.y, d0));
+              }
+              {
+                uint4 av = load_inter(1, off + g);
+                float2 f0 = act2_to_float2<ActT>(av.x);
+                float2 f1 = act2_to_float2<ActT>(av.y);
+                float2 f2 = act2_to_float2<ActT>(av.z);
+                float2 f3 = act2_to_float2<ActT>(av.w);
+                d1 = fmaf(wf0.x, f0.x, fmaf(wf0.y, f0.y, d1));
+                d1 = fmaf(wf1.x, f1.x, fmaf(wf1.y, f1.y, d1));
+                d1 = fmaf(wf2.x, f2.x, fmaf(wf2.y, f2.y, d1));
+                d1 = fmaf(wf3.x, f3.x, fmaf(wf3.y, f3.y, d1));
+              }
+              {
+                uint4 av = load_inter(2, off + g);
+                float2 f0 = act2_to_float2<ActT>(av.x);
+                float2 f1 = act2_to_float2<ActT>(av.y);
+                float2 f2 = act2_to_float2<ActT>(av.z);
+                float2 f3 = act2_to_float2<ActT>(av.w);
+                d2 = fmaf(wf0.x, f0.x, fmaf(wf0.y, f0.y, d2));
+                d2 = fmaf(wf1.x, f1.x, fmaf(wf1.y, f1.y, d2));
+                d2 = fmaf(wf2.x, f2.x, fmaf(wf2.y, f2.y, d2));
+                d2 = fmaf(wf3.x, f3.x, fmaf(wf3.y, f3.y, d2));
+              }
+              {
+                uint4 av = load_inter(3, off + g);
+                float2 f0 = act2_to_float2<ActT>(av.x);
+                float2 f1 = act2_to_float2<ActT>(av.y);
+                float2 f2 = act2_to_float2<ActT>(av.z);
+                float2 f3 = act2_to_float2<ActT>(av.w);
+                d3 = fmaf(wf0.x, f0.x, fmaf(wf0.y, f0.y, d3));
+                d3 = fmaf(wf1.x, f1.x, fmaf(wf1.y, f1.y, d3));
+                d3 = fmaf(wf2.x, f2.x, fmaf(wf2.y, f2.y, d3));
+                d3 = fmaf(wf3.x, f3.x, fmaf(wf3.y, f3.y, d3));
+              }
             }
-            {
-              uint4 av = load_inter(1, off + g);
-              float2 f0 = act2_to_float2<ActT>(av.x);
-              float2 f1 = act2_to_float2<ActT>(av.y);
-              float2 f2 = act2_to_float2<ActT>(av.z);
-              float2 f3 = act2_to_float2<ActT>(av.w);
-              d1 = fmaf(wf0.x, f0.x, fmaf(wf0.y, f0.y, d1));
-              d1 = fmaf(wf1.x, f1.x, fmaf(wf1.y, f1.y, d1));
-              d1 = fmaf(wf2.x, f2.x, fmaf(wf2.y, f2.y, d1));
-              d1 = fmaf(wf3.x, f3.x, fmaf(wf3.y, f3.y, d1));
-            }
-            {
-              uint4 av = load_inter(2, off + g);
-              float2 f0 = act2_to_float2<ActT>(av.x);
-              float2 f1 = act2_to_float2<ActT>(av.y);
-              float2 f2 = act2_to_float2<ActT>(av.z);
-              float2 f3 = act2_to_float2<ActT>(av.w);
-              d2 = fmaf(wf0.x, f0.x, fmaf(wf0.y, f0.y, d2));
-              d2 = fmaf(wf1.x, f1.x, fmaf(wf1.y, f1.y, d2));
-              d2 = fmaf(wf2.x, f2.x, fmaf(wf2.y, f2.y, d2));
-              d2 = fmaf(wf3.x, f3.x, fmaf(wf3.y, f3.y, d2));
-            }
-            {
-              uint4 av = load_inter(3, off + g);
-              float2 f0 = act2_to_float2<ActT>(av.x);
-              float2 f1 = act2_to_float2<ActT>(av.y);
-              float2 f2 = act2_to_float2<ActT>(av.z);
-              float2 f3 = act2_to_float2<ActT>(av.w);
-              d3 = fmaf(wf0.x, f0.x, fmaf(wf0.y, f0.y, d3));
-              d3 = fmaf(wf1.x, f1.x, fmaf(wf1.y, f1.y, d3));
-              d3 = fmaf(wf2.x, f2.x, fmaf(wf2.y, f2.y, d3));
-              d3 = fmaf(wf3.x, f3.x, fmaf(wf3.y, f3.y, d3));
-            }
+            acc0 = fmaf(d0, scale, acc0);
+            acc1 = fmaf(d1, scale, acc1);
+            acc2 = fmaf(d2, scale, acc2);
+            acc3 = fmaf(d3, scale, acc3);
+            w_cur = w_nxt;
+            sf_cur = sf_nxt;
           }
-          acc0 = fmaf(d0, scale, acc0);
-          acc1 = fmaf(d1, scale, acc1);
-          acc2 = fmaf(d2, scale, acc2);
-          acc3 = fmaf(d3, scale, acc3);
         }
         acc0 += __shfl_xor_sync(0xffffffffu, acc0, 8);
         acc0 += __shfl_xor_sync(0xffffffffu, acc0, 4);
@@ -1732,7 +1982,7 @@ __global__ void __launch_bounds__(128)
 //     swizzled scale reads, activation unpack reused across 2 rows per warp)
 // ============================================================================
 template <typename ActT, int TILE_M, bool HAS_BIAS, bool USE_SMEM_X,
-          bool FUSE_CLAMPED_RELU2, bool PERSIST_L2 = false>
+          bool FUSE_CLAMPED_RELU2, bool PERSIST_L2 = false, int K_WARP_ROWS = 2>
 __global__ void __launch_bounds__(128)
     mxfp8_w8a16_gemv_coalesced_sm120_kernel(
         ActT* __restrict__ out, const ActT* __restrict__ x,
@@ -1741,8 +1991,7 @@ __global__ void __launch_bounds__(128)
         const ActT* __restrict__ bias, int M, int N, int K, int num_k_tiles,
         float clamp_scale) {
   constexpr int WARPS_PER_CTA = 4;
-  constexpr int K_WARP_ROWS = 2;
-  constexpr int ROWS_PER_CTA = WARPS_PER_CTA * K_WARP_ROWS;  // 8
+  constexpr int ROWS_PER_CTA = WARPS_PER_CTA * K_WARP_ROWS;  // 8 or 4
   const int tid = threadIdx.x;
   const int warp = tid >> 5;
   const int lane = tid & 31;
@@ -4045,7 +4294,7 @@ static void launch_mxfp4_moe_clamped_relu2_swiz(
     dim3 grid2((K + 7) / 8, max_u);
     size_t smem2_bytes = static_cast<size_t>(4 * N) * sizeof(ActT);
     cudaError_t err2;
-    if (smem2_bytes <= 32768) {
+    if (smem2_bytes <= 16384) {
       err2 = vllm::pdl::launch_pdl(
           vllm::basalt_sm120::mxfp4_w4a16_moe_w2_grouped_kernel<ActT,
                                                                 SWIZZLED_SF,
@@ -4442,12 +4691,18 @@ static void launch_mxfp8_gemv_smem_dispatch(
       static_cast<size_t>(TILE_M) * static_cast<size_t>(K) * sizeof(ActT);
   cudaError_t err;
   if ((K & 255) == 0 && TILE_M <= 8) {
-    dim3 grid((N + 7) / 8, (M + TILE_M - 1) / TILE_M);
+    constexpr int K_WR = (TILE_M >= 6) ? 1 : 2;
+    constexpr int ROWS_PER_CTA = 4 * K_WR;
+    dim3 grid((N + ROWS_PER_CTA - 1) / ROWS_PER_CTA,
+              (M + TILE_M - 1) / TILE_M);
     auto k_smem =
         vllm::basalt_sm120::mxfp8_w8a16_gemv_coalesced_sm120_kernel<
-            ActT, TILE_M, HAS_BIAS, true, FUSE_CLAMP, PERSIST_L2>;
-    bool use_smem = (smem_bytes <= 49152);
-    if (!use_smem && smem_bytes <= 98304) {
+            ActT, TILE_M, HAS_BIAS, true, FUSE_CLAMP, PERSIST_L2, K_WR>;
+    // For TILE_M >= 6 with K_WARP_ROWS=1, cap dynamic SMEM at 24 KiB to keep
+    // high CTA occupancy and avoid the 48 KiB SMEM cliff (larger TILE_M reads
+    // x via __ldg from L1/L2 cache); preserve 48 KiB SMEM for TILE_M < 6.
+    bool use_smem = (TILE_M >= 6) ? (smem_bytes <= 24576) : (smem_bytes <= 49152);
+    if (TILE_M < 6 && !use_smem && smem_bytes <= 98304) {
       static const bool smem_96k_ok =
           (cudaFuncSetAttribute(
                reinterpret_cast<const void*>(k_smem),
@@ -4466,7 +4721,7 @@ static void launch_mxfp8_gemv_smem_dispatch(
     } else {
       err = vllm::pdl::launch_pdl(
           vllm::basalt_sm120::mxfp8_w8a16_gemv_coalesced_sm120_kernel<
-              ActT, TILE_M, HAS_BIAS, false, FUSE_CLAMP, PERSIST_L2>,
+              ActT, TILE_M, HAS_BIAS, false, FUSE_CLAMP, PERSIST_L2, K_WR>,
           grid, block, 0, stream, static_cast<ActT*>(out.data_ptr()),
           static_cast<const ActT*>(x.data_ptr()),
           static_cast<const uint8_t*>(w_fp8.data_ptr()),
@@ -5756,7 +6011,7 @@ static void launch_bf16_w16a16_gemv_impl(
   const size_t smem_bytes =
       static_cast<size_t>(TILE_M) * static_cast<size_t>(K) * sizeof(__nv_bfloat16);
   cudaError_t err;
-  if (smem_bytes <= 32768) {
+  if (smem_bytes <= 24576) {
     err = vllm::pdl::launch_pdl(
         vllm::basalt_sm120::bf16_w16a16_gemv_sm120_kernel<TILE_M, true,
                                                           OUT_FP32, PERSIST_L2>,
@@ -5807,9 +6062,15 @@ void bf16_w16a16_gemv_sm120(torch::stable::Tensor& out,
       else if (M <= 4)
         launch_bf16_w16a16_gemv_impl<4, true, true>(out, x, weight, M, N, K,
                                                     stream);
-      else
+      else if (M <= 6)
+        launch_bf16_w16a16_gemv_impl<6, true, true>(out, x, weight, M, N, K,
+                                                    stream);
+      else if (M <= 8)
         launch_bf16_w16a16_gemv_impl<8, true, true>(out, x, weight, M, N, K,
                                                     stream);
+      else
+        launch_bf16_w16a16_gemv_impl<12, true, true>(out, x, weight, M, N, K,
+                                                     stream);
     } else {
       if (M == 1)
         launch_bf16_w16a16_gemv_impl<1, true, false>(out, x, weight, M, N, K,
@@ -5823,9 +6084,15 @@ void bf16_w16a16_gemv_sm120(torch::stable::Tensor& out,
       else if (M <= 4)
         launch_bf16_w16a16_gemv_impl<4, true, false>(out, x, weight, M, N, K,
                                                      stream);
-      else
+      else if (M <= 6)
+        launch_bf16_w16a16_gemv_impl<6, true, false>(out, x, weight, M, N, K,
+                                                     stream);
+      else if (M <= 8)
         launch_bf16_w16a16_gemv_impl<8, true, false>(out, x, weight, M, N, K,
                                                      stream);
+      else
+        launch_bf16_w16a16_gemv_impl<12, true, false>(out, x, weight, M, N, K,
+                                                      stream);
     }
   } else {
     if (persist_l2) {
@@ -5841,9 +6108,15 @@ void bf16_w16a16_gemv_sm120(torch::stable::Tensor& out,
       else if (M <= 4)
         launch_bf16_w16a16_gemv_impl<4, false, true>(out, x, weight, M, N, K,
                                                      stream);
-      else
+      else if (M <= 6)
+        launch_bf16_w16a16_gemv_impl<6, false, true>(out, x, weight, M, N, K,
+                                                     stream);
+      else if (M <= 8)
         launch_bf16_w16a16_gemv_impl<8, false, true>(out, x, weight, M, N, K,
                                                      stream);
+      else
+        launch_bf16_w16a16_gemv_impl<12, false, true>(out, x, weight, M, N, K,
+                                                      stream);
     } else {
       if (M == 1)
         launch_bf16_w16a16_gemv_impl<1, false, false>(out, x, weight, M, N, K,
@@ -5857,9 +6130,15 @@ void bf16_w16a16_gemv_sm120(torch::stable::Tensor& out,
       else if (M <= 4)
         launch_bf16_w16a16_gemv_impl<4, false, false>(out, x, weight, M, N, K,
                                                       stream);
-      else
+      else if (M <= 6)
+        launch_bf16_w16a16_gemv_impl<6, false, false>(out, x, weight, M, N, K,
+                                                      stream);
+      else if (M <= 8)
         launch_bf16_w16a16_gemv_impl<8, false, false>(out, x, weight, M, N, K,
                                                       stream);
+      else
+        launch_bf16_w16a16_gemv_impl<12, false, false>(out, x, weight, M, N, K,
+                                                       stream);
     }
   }
 }
@@ -6690,15 +6969,9 @@ static void launch_bf16_c12_gemv_impl(torch::stable::Tensor& out,
   cudaError_t err;
   auto k_smem =
       vllm::basalt_sm120::bf16_c12_gemv_sm120_kernel<TILE_M, true, PERSIST_L2>;
-  bool use_smem = (smem_bytes <= 49152);
-  if (!use_smem && smem_bytes <= 98304) {
-    static const bool smem_96k_ok =
-        (cudaFuncSetAttribute(
-             reinterpret_cast<const void*>(k_smem),
-             cudaFuncAttributeMaxDynamicSharedMemorySize, 98304) ==
-         cudaSuccess);
-    use_smem = smem_96k_ok;
-  }
+  // Cap dynamic SMEM at 24 KiB to preserve high CTA occupancy; larger TILE_M
+  // reads x via __ldg from L1/L2 cache with zero SMEM overhead.
+  const bool use_smem = (smem_bytes <= 24576);
   if (use_smem) {
     err = vllm::pdl::launch_pdl(
         k_smem, grid, dim3(128), smem_bytes, stream, out.data_ptr(),
@@ -6803,15 +7076,7 @@ static void launch_bf16_c12_dual_gemv_impl(
   cudaError_t err;
   auto k_smem =
       vllm::basalt_sm120::bf16_c12_dual_gemv_sm120_kernel<TILE_M, true>;
-  bool use_smem = (smem_bytes <= 49152);
-  if (!use_smem && smem_bytes <= 98304) {
-    static const bool smem_96k_ok =
-        (cudaFuncSetAttribute(
-             reinterpret_cast<const void*>(k_smem),
-             cudaFuncAttributeMaxDynamicSharedMemorySize, 98304) ==
-         cudaSuccess);
-    use_smem = smem_96k_ok;
-  }
+  const bool use_smem = (smem_bytes <= 24576);
   if (use_smem) {
     err = vllm::pdl::launch_pdl(
         k_smem, grid, dim3(128), smem_bytes, stream, out0.data_ptr(),

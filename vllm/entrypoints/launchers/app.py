@@ -50,6 +50,21 @@ def build_app(
     # `engine_client=None` at Phase B (see `_init_endpoint_plugins_state`).
     attach_endpoint_plugins(app, supported_tasks)
 
+    # Attach Aiko Super Inference Engine dashboard (/) and monitor (/api-monitor).
+    import os
+
+    if os.getenv("VLLM_AIKO_DASHBOARD", "1") != "0":
+        try:
+            from vllm.entrypoints.serve.aiko_dashboard import attach_aiko_dashboard
+
+            attach_aiko_dashboard(app)
+        except Exception as exc:  # pragma: no cover - never block server startup
+            warnings.warn(
+                f"Failed to attach Aiko dashboard: {exc}",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+
     init_exception_handler(app)
     init_entrypoints_middleware(args, app, supported_tasks)
     app = sagemaker_standards_bootstrap(app)

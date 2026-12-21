@@ -1687,6 +1687,8 @@ package_data = {
         "libs/*.so*",
         *(["dstorage.dll", "dstoragecore.dll"] if sys.platform == "win32" else []),
         "model_executor/layers/fused_moe/configs/*.json",
+        "entrypoints/serve/aiko_dashboard/web/*",
+        "entrypoints/serve/aiko_dashboard/web/fonts/*",
         # Tuned kernel configs must be explicit: the setuptools-scm git
         # file-finder is inactive when building from a .git-less tree
         # (e.g. tarball/sdist builds), which silently drops them from

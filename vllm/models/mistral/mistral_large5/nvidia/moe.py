@@ -69,7 +69,7 @@ def _maybe_sm120_bf16_gemv(
         or not (1 <= x.shape[0] <= max_m)
         or x.dtype != torch.bfloat16
         or x.shape[1] % 8 != 0
-        or not current_platform.has_device_capability(89)
+        or not current_platform.has_device_capability(80)
         or not hasattr(torch.ops._C, "bf16_w16a16_gemv_sm120")
         or isinstance(linear, BaseLayerWithLoRA)
         or getattr(linear, "bias", None) is not None
@@ -183,6 +183,25 @@ def sigmoid_bias_topk(
         case _:
             assert_never(bias_space)
     if num_tokens > 0:
+        if (
+            os.getenv("VLLM_SM120_CUDA_ROUTER_TOPK", "1") != "0"
+            and num_experts <= 1024
+            and topk <= 32
+            and not torch.cuda.is_current_stream_capturing()
+            and current_platform.has_device_capability(80)
+            and hasattr(torch.ops._C, "sigmoid_bias_topk_sm120")
+        ):
+            torch.ops._C.sigmoid_bias_topk_sm120(
+                topk_weights,
+                topk_ids,
+                logits,
+                bias,
+                topk,
+                float(routed_scale),
+                bias_on_logits,
+                is_padding,
+            )
+            return topk_weights, topk_ids
         bitonic, num_warps = (True, 4) if num_tokens <= 256 else (False, 1)
         _sigmoid_bias_topk_kernel[(num_tokens,)](
             logits,
@@ -357,17 +376,23 @@ class MistralLatentMoE(nn.Module):
             RMSNorm(hidden_size, eps=config.rms_norm_eps) if has_shortcut else None
         )
 
-        gate_bf16_c12 = (
-            is_bf16_c12_enabled()
+        gate_bf16 = (
+            (
+                is_bf16_c12_enabled()
+                or (
+                    os.getenv("VLLM_SM120_GATE_BF16_GEMV", "1") != "0"
+                    and os.getenv("VLLM_SM120_BF16_GEMV", "1") != "0"
+                )
+            )
             and vllm_config.parallel_config.tensor_parallel_size == 1
-            and (hidden_size % 256 == 0)
+            and (hidden_size % 8 == 0)
         )
         self.gate = GateLinear(
             hidden_size,
             num_experts,
             out_dtype=torch.float32,
-            params_dtype=torch.bfloat16 if gate_bf16_c12 else None,
-            force_fp32_compute=not gate_bf16_c12,
+            params_dtype=torch.bfloat16 if gate_bf16 else None,
+            force_fp32_compute=not gate_bf16,
             prefix=f"{prefix}.gate",
         )
         self.router_biases: nn.Parameter | None = (
@@ -396,9 +421,13 @@ class MistralLatentMoE(nn.Module):
             quant_config=quant_config,
             prefix=f"{prefix}.routed_expert_up_proj",
         )
-        maybe_enable_bf16_c12(self.gate, out_fp32=True, max_gemv_m=8)
-        maybe_enable_bf16_c12(self.routed_expert_down_proj, max_gemv_m=8)
-        maybe_enable_bf16_c12(self.routed_expert_up_proj, max_gemv_m=8)
+        c12_dual_max_m = int(os.getenv("VLLM_SM120_C12_DUAL_MAX_M", "8"))
+        c12_up_max_m = int(os.getenv("VLLM_SM120_C12_UP_MAX_M", "8"))
+        self._c12_dual_max_m = c12_dual_max_m
+        self._c12_up_max_m = c12_up_max_m
+        maybe_enable_bf16_c12(self.gate, out_fp32=True, max_gemv_m=c12_dual_max_m)
+        maybe_enable_bf16_c12(self.routed_expert_down_proj, max_gemv_m=c12_dual_max_m)
+        maybe_enable_bf16_c12(self.routed_expert_up_proj, max_gemv_m=c12_up_max_m)
 
         scoring_func = getattr(config, "scoring_func", "sigmoid")
         routed_scale = getattr(config, "routed_scaling_factor", 1.0)
@@ -477,7 +506,7 @@ class MistralLatentMoE(nn.Module):
                 router_input,
                 out0_fp32=True,
                 out1_fp32=False,
-                max_gemv_m=8,
+                max_gemv_m=self._c12_dual_max_m,
             )
             if isinstance(down_proj_input, torch.Tensor)
             and down_proj_input.data_ptr() == router_input.data_ptr()
@@ -489,10 +518,18 @@ class MistralLatentMoE(nn.Module):
         else:
             if is_bf16_c12_compressed(self.gate):
                 router_logits = bf16_c12_linear(
-                    self.gate, router_input, out_fp32=True, max_gemv_m=8
+                    self.gate,
+                    router_input,
+                    out_fp32=True,
+                    max_gemv_m=self._c12_dual_max_m,
                 )
             else:
-                rl = _maybe_sm120_bf16_gemv(self.gate, router_input, 16, out_fp32=True)
+                rl = _maybe_sm120_bf16_gemv(
+                    self.gate,
+                    router_input,
+                    int(os.getenv("VLLM_SM120_GATE_GEMV_MAX_M", "32")),
+                    out_fp32=True,
+                )
                 router_logits = rl if rl is not None else self.gate(router_input)[0]
             if isinstance(down_proj_input, torch.Tensor) and is_bf16_c12_compressed(
                 self.routed_expert_down_proj
@@ -501,7 +538,7 @@ class MistralLatentMoE(nn.Module):
                     self.routed_expert_down_proj,
                     down_proj_input,
                     out_fp32=False,
-                    max_gemv_m=8,
+                    max_gemv_m=self._c12_dual_max_m,
                 )
             else:
                 ri = _maybe_sm120_bf16_gemv(
@@ -540,18 +577,21 @@ class MistralLatentMoE(nn.Module):
                 shortcut,
                 out0_fp32=True,
                 out1_fp32=False,
-                max_gemv_m=8,
+                max_gemv_m=self._c12_dual_max_m,
             )
             if dual is not None:
                 router_logits, routed_input = dual
                 return routed_input, router_logits
         if is_bf16_c12_compressed(self.gate):
             router_logits = bf16_c12_linear(
-                self.gate, shortcut, out_fp32=True, max_gemv_m=8
+                self.gate, shortcut, out_fp32=True, max_gemv_m=self._c12_dual_max_m
             )
         else:
             router_logits = _maybe_sm120_bf16_gemv(
-                self.gate, shortcut, 16, out_fp32=True
+                self.gate,
+                shortcut,
+                int(os.getenv("VLLM_SM120_GATE_GEMV_MAX_M", "32")),
+                out_fp32=True,
             )
             if router_logits is None:
                 router_logits, _ = self.gate(shortcut)
@@ -567,7 +607,10 @@ class MistralLatentMoE(nn.Module):
             routed_input, _ = self.routed_expert_down_proj(down_in)
         elif is_bf16_c12_compressed(self.routed_expert_down_proj):
             routed_input = bf16_c12_linear(
-                self.routed_expert_down_proj, shortcut, out_fp32=False, max_gemv_m=8
+                self.routed_expert_down_proj,
+                shortcut,
+                out_fp32=False,
+                max_gemv_m=self._c12_dual_max_m,
             )
         else:
             routed_input = _maybe_sm120_bf16_gemv(
@@ -591,7 +634,7 @@ class MistralLatentMoE(nn.Module):
         shortcut = gather(local_shortcut)
         if is_bf16_c12_compressed(self.gate):
             router_logits = bf16_c12_linear(
-                self.gate, shortcut, out_fp32=True, max_gemv_m=8
+                self.gate, shortcut, out_fp32=True, max_gemv_m=self._c12_dual_max_m
             )
         else:
             router_logits, _ = self.gate(shortcut)
@@ -609,10 +652,16 @@ class MistralLatentMoE(nn.Module):
             routed_output = self.routed_expert_norm(routed_output)
         if is_bf16_c12_compressed(self.routed_expert_up_proj):
             return bf16_c12_linear(
-                self.routed_expert_up_proj, routed_output, out_fp32=False, max_gemv_m=8
+                self.routed_expert_up_proj,
+                routed_output,
+                out_fp32=False,
+                max_gemv_m=self._c12_up_max_m,
             )
         up_out = _maybe_sm120_bf16_gemv(
-            self.routed_expert_up_proj, routed_output, 3, out_fp32=False
+            self.routed_expert_up_proj,
+            routed_output,
+            int(os.getenv("VLLM_SM120_UP_PROJ_GEMV_MAX_M", "8")),
+            out_fp32=False,
         )
         if up_out is not None:
             return up_out
@@ -648,7 +697,7 @@ class MistralLatentMoE(nn.Module):
                         router_input,
                         out0_fp32=True,
                         out1_fp32=False,
-                        max_gemv_m=8,
+                        max_gemv_m=self._c12_dual_max_m,
                     )
                     if isinstance(down_proj_input, torch.Tensor)
                     and down_proj_input.data_ptr() == router_input.data_ptr()
@@ -660,11 +709,17 @@ class MistralLatentMoE(nn.Module):
                 else:
                     if is_bf16_c12_compressed(self.gate):
                         router_logits = bf16_c12_linear(
-                            self.gate, router_input, out_fp32=True, max_gemv_m=8
+                            self.gate,
+                            router_input,
+                            out_fp32=True,
+                            max_gemv_m=self._c12_dual_max_m,
                         )
                     else:
                         rl = _maybe_sm120_bf16_gemv(
-                            self.gate, router_input, 16, out_fp32=True
+                            self.gate,
+                            router_input,
+                            int(os.getenv("VLLM_SM120_GATE_GEMV_MAX_M", "32")),
+                            out_fp32=True,
                         )
                         router_logits = (
                             rl if rl is not None else self.gate(router_input)[0]
@@ -676,7 +731,7 @@ class MistralLatentMoE(nn.Module):
                             self.routed_expert_down_proj,
                             down_proj_input,
                             out_fp32=False,
-                            max_gemv_m=8,
+                            max_gemv_m=self._c12_dual_max_m,
                         )
                     else:
                         ri = _maybe_sm120_bf16_gemv(
@@ -697,11 +752,17 @@ class MistralLatentMoE(nn.Module):
             routed_output = self.routed_expert_norm(routed_output)
         if is_bf16_c12_compressed(self.routed_expert_up_proj):
             routed_output = bf16_c12_linear(
-                self.routed_expert_up_proj, routed_output, out_fp32=False, max_gemv_m=8
+                self.routed_expert_up_proj,
+                routed_output,
+                out_fp32=False,
+                max_gemv_m=self._c12_up_max_m,
             )
         else:
             uo = _maybe_sm120_bf16_gemv(
-                self.routed_expert_up_proj, routed_output, 3, out_fp32=False
+                self.routed_expert_up_proj,
+                routed_output,
+                int(os.getenv("VLLM_SM120_UP_PROJ_GEMV_MAX_M", "8")),
+                out_fp32=False,
             )
             routed_output = (
                 uo if uo is not None else self.routed_expert_up_proj(routed_output)[0]

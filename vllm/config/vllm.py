@@ -693,11 +693,31 @@ class VllmConfig:
             return {decode_query_len: max_num_seqs}
         from vllm.v1.spec_decode.dynamic.utils import build_dynamic_sd_schedule_lookup
 
-        dense_schedule = build_dynamic_sd_schedule_lookup(
-            speculative_config.num_speculative_tokens_per_batch_size,
-            vllm_max_batch_size=max_num_seqs,
-            vllm_num_speculative_tokens=self.num_speculative_tokens,
-        )
+        if speculative_config.num_speculative_tokens_per_batch_size:
+            dense_schedule = build_dynamic_sd_schedule_lookup(
+                speculative_config.num_speculative_tokens_per_batch_size,
+                vllm_max_batch_size=max_num_seqs,
+                vllm_num_speculative_tokens=self.num_speculative_tokens,
+            )
+        else:
+            dense_schedule = [0] + [self.num_speculative_tokens] * max_num_seqs
+
+        if speculative_config.dynamic_mtp_enabled:
+            from vllm.v1.spec_decode.dynamic.adaptive_mtp import (
+                reachable_k_max_batch_sizes,
+            )
+
+            reachable = reachable_k_max_batch_sizes(
+                max_num_seqs=max_num_seqs,
+                max_k=self.num_speculative_tokens,
+                min_k=speculative_config.dynamic_mtp_min_tokens,
+                batch_size_caps=dense_schedule,
+            )
+            return {
+                k + num_new_sampled_tokens: max_bs
+                for k, max_bs in sorted(reachable.items(), key=lambda x: x[1])
+            }
+
         # By ascending batch size, so each query length keeps its widest batch.
         return {
             k + num_new_sampled_tokens: batch_size
@@ -1041,11 +1061,12 @@ class VllmConfig:
             "Dynamic speculative decoding is not supported with data "
             "parallelism because data-parallel ranks can select different "
             "speculative-token counts, causing DP divergence and deadlocks. "
-            "Disabling num_speculative_tokens_per_batch_size and falling back "
-            "to static num_speculative_tokens=%d.",
+            "Disabling dynamic MTP / num_speculative_tokens_per_batch_size and "
+            "falling back to static num_speculative_tokens=%d.",
             speculative_config.num_speculative_tokens,
         )
         speculative_config.num_speculative_tokens_per_batch_size = None
+        speculative_config.dynamic_mtp_enabled = False
 
     def _normalize_piecewise_cudagraph_mode(
         self, *, breakable_cudagraph_enabled: bool

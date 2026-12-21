@@ -2828,7 +2828,7 @@ __global__ void __launch_bounds__(256)
   }
 }
 
-template <int TILE_M>
+template <int TILE_M, bool USE_SMEM_X = true>
 __global__ void __launch_bounds__(256)
     screen_int6_pass1_tiled_kernel(const __nv_bfloat16* __restrict__ x,
                                    const uint8_t* __restrict__ w_q6_lo,
@@ -2852,18 +2852,20 @@ __global__ void __launch_bounds__(256)
   const int qtr_h = H >> 2;
   extern __shared__ uint4 smem_x_i6[];
   const int h_u4 = H >> 3;
+  if constexpr (USE_SMEM_X) {
 #pragma unroll
-  for (int tm = 0; tm < TILE_M; ++tm) {
-    if (m0 + tm < M) {
-      const uint4* src = reinterpret_cast<const uint4*>(
-          x + static_cast<int64_t>(m0 + tm) * H);
-      uint4* dst = smem_x_i6 + tm * h_u4;
-      for (int idx = threadIdx.x; idx < h_u4; idx += 256) {
-        dst[idx] = src[idx];
+    for (int tm = 0; tm < TILE_M; ++tm) {
+      if (m0 + tm < M) {
+        const uint4* src = reinterpret_cast<const uint4*>(
+            x + static_cast<int64_t>(m0 + tm) * H);
+        uint4* dst = smem_x_i6 + tm * h_u4;
+        for (int idx = threadIdx.x; idx < h_u4; idx += 256) {
+          dst[idx] = src[idx];
+        }
       }
     }
+    __syncthreads();
   }
-  __syncthreads();
 
   float xn[TILE_M];
   float local_max_lb[TILE_M];
@@ -2951,7 +2953,14 @@ __global__ void __launch_bounds__(256)
 #pragma unroll
         for (int tm = 0; tm < TILE_M; ++tm) {
           if (m0 + tm < M) {
-            const uint4 xv = smem_x_i6[tm * h_u4 + u4_off + q_idx];
+            uint4 xv;
+            if constexpr (USE_SMEM_X) {
+              xv = smem_x_i6[tm * h_u4 + u4_off + q_idx];
+            } else {
+              const uint4* x_row_u4 = reinterpret_cast<const uint4*>(
+                  x + static_cast<int64_t>(m0 + tm) * H);
+              xv = __ldg(x_row_u4 + u4_off + q_idx);
+            }
             float2 a0 = __bfloat1622float2(
                 *reinterpret_cast<const __nv_bfloat162*>(&xv.x));
             float2 a1 = __bfloat1622float2(
@@ -4110,6 +4119,33 @@ static void launch_g32_screen_pass1(
           <<<dim3(grid_x, (M + 3) / 4), 256, smem_for(4), stream>>>(
               xq_p, xs_p, wq_p, ws_p, wr_p, wqn_p, x_norm_ptr, xrn_p,
               max_lb_ptr, ub_p, M, V, H, bm_ptr, bm_row_map, bm_stride);
+    } else if (M <= 8) {
+      vllm::basalt_lmhead::screen_q8_g32_dp4a_pass1_tiled_kernel<8>
+          <<<dim3(grid_x, (M + 7) / 8), 256, smem_for(8), stream>>>(
+              xq_p, xs_p, wq_p, ws_p, wr_p, wqn_p, x_norm_ptr, xrn_p,
+              max_lb_ptr, ub_p, M, V, H, bm_ptr, bm_row_map, bm_stride);
+    } else if (M <= 12 && smem_for(12) <= 49152) {
+      vllm::basalt_lmhead::screen_q8_g32_dp4a_pass1_tiled_kernel<12>
+          <<<dim3(grid_x, (M + 11) / 12), 256, smem_for(12), stream>>>(
+              xq_p, xs_p, wq_p, ws_p, wr_p, wqn_p, x_norm_ptr, xrn_p,
+              max_lb_ptr, ub_p, M, V, H, bm_ptr, bm_row_map, bm_stride);
+    } else if (M <= 16 && smem_for(16) <= 65536) {
+      auto k16 = vllm::basalt_lmhead::screen_q8_g32_dp4a_pass1_tiled_kernel<16>;
+      static const bool smem_64k_ok =
+          (cudaFuncSetAttribute(
+               reinterpret_cast<const void*>(k16),
+               cudaFuncAttributeMaxDynamicSharedMemorySize, 65536) ==
+           cudaSuccess);
+      if (smem_64k_ok) {
+        k16<<<dim3(grid_x, (M + 15) / 16), 256, smem_for(16), stream>>>(
+            xq_p, xs_p, wq_p, ws_p, wr_p, wqn_p, x_norm_ptr, xrn_p,
+            max_lb_ptr, ub_p, M, V, H, bm_ptr, bm_row_map, bm_stride);
+      } else {
+        vllm::basalt_lmhead::screen_q8_g32_dp4a_pass1_tiled_kernel<8>
+            <<<dim3(grid_x, (M + 7) / 8), 256, smem_for(8), stream>>>(
+                xq_p, xs_p, wq_p, ws_p, wr_p, wqn_p, x_norm_ptr, xrn_p,
+                max_lb_ptr, ub_p, M, V, H, bm_ptr, bm_row_map, bm_stride);
+      }
     } else {
       vllm::basalt_lmhead::screen_q8_g32_dp4a_pass1_tiled_kernel<8>
           <<<dim3(grid_x, (M + 7) / 8), 256, smem_for(8), stream>>>(
@@ -4466,6 +4502,68 @@ void bf16_screened_lm_head_minp_sample(
                   "bf16_screened_lm_head_minp_sample launch failed");
 }
 
+namespace {
+template <int TILE_M>
+static inline void launch_screen_int6_pass1_tile(
+    const __nv_bfloat16* x_p, const uint8_t* lo_p, const uint8_t* hi_p,
+    const __half* ws_p, const float* wr_p, const float* x_norm_ptr,
+    uint32_t* max_lb_ptr, float* ub_p, int grid_x, int M, int V, int H,
+    const int32_t* bm_ptr, const int32_t* bm_row_map, int bm_stride,
+    cudaStream_t stream) {
+  const size_t smem = static_cast<size_t>(TILE_M) * H * sizeof(__nv_bfloat16);
+  const int grid_y = (M + TILE_M - 1) / TILE_M;
+  if (TILE_M <= 3 && smem <= 18432) {
+    vllm::basalt_lmhead::screen_int6_pass1_tiled_kernel<TILE_M, true>
+        <<<dim3(grid_x, grid_y), 256, smem, stream>>>(
+            x_p, lo_p, hi_p, ws_p, wr_p, x_norm_ptr, max_lb_ptr, ub_p, M, V, H,
+            bm_ptr, bm_row_map, bm_stride);
+  } else {
+    vllm::basalt_lmhead::screen_int6_pass1_tiled_kernel<TILE_M, false>
+        <<<dim3(grid_x, grid_y), 256, 0, stream>>>(
+            x_p, lo_p, hi_p, ws_p, wr_p, x_norm_ptr, max_lb_ptr, ub_p, M, V, H,
+            bm_ptr, bm_row_map, bm_stride);
+  }
+}
+
+static inline void launch_screen_int6_pass1(
+    const __nv_bfloat16* x_p, const uint8_t* lo_p, const uint8_t* hi_p,
+    const __half* ws_p, const float* wr_p, const float* x_norm_ptr,
+    uint32_t* max_lb_ptr, float* ub_p, int M, int V, int H,
+    const int32_t* bm_ptr, const int32_t* bm_row_map, int bm_stride,
+    cudaStream_t stream) {
+  // Wave-matched to 3 * 188 = 564 CTAs on RTX PRO 6000 Blackwell.
+  const int grid_x = min((V + 7) / 8, 564);
+  if (M == 1)
+    launch_screen_int6_pass1_tile<1>(x_p, lo_p, hi_p, ws_p, wr_p, x_norm_ptr,
+                                     max_lb_ptr, ub_p, grid_x, M, V, H, bm_ptr,
+                                     bm_row_map, bm_stride, stream);
+  else if (M <= 2)
+    launch_screen_int6_pass1_tile<2>(x_p, lo_p, hi_p, ws_p, wr_p, x_norm_ptr,
+                                     max_lb_ptr, ub_p, grid_x, M, V, H, bm_ptr,
+                                     bm_row_map, bm_stride, stream);
+  else if (M == 3)
+    launch_screen_int6_pass1_tile<3>(x_p, lo_p, hi_p, ws_p, wr_p, x_norm_ptr,
+                                     max_lb_ptr, ub_p, grid_x, M, V, H, bm_ptr,
+                                     bm_row_map, bm_stride, stream);
+  else if (M == 4)
+    launch_screen_int6_pass1_tile<4>(x_p, lo_p, hi_p, ws_p, wr_p, x_norm_ptr,
+                                     max_lb_ptr, ub_p, grid_x, M, V, H, bm_ptr,
+                                     bm_row_map, bm_stride, stream);
+  else if (M == 5)
+    launch_screen_int6_pass1_tile<5>(x_p, lo_p, hi_p, ws_p, wr_p, x_norm_ptr,
+                                     max_lb_ptr, ub_p, grid_x, M, V, H, bm_ptr,
+                                     bm_row_map, bm_stride, stream);
+  else if (M == 6)
+    launch_screen_int6_pass1_tile<6>(x_p, lo_p, hi_p, ws_p, wr_p, x_norm_ptr,
+                                     max_lb_ptr, ub_p, grid_x, M, V, H, bm_ptr,
+                                     bm_row_map, bm_stride, stream);
+  else
+    launch_screen_int6_pass1_tile<8>(x_p, lo_p, hi_p, ws_p, wr_p, x_norm_ptr,
+                                     max_lb_ptr, ub_p, grid_x, M, V, H, bm_ptr,
+                                     bm_row_map, bm_stride, stream);
+}
+}  // namespace
+
 void bf16_screened_lm_head_minp_sample_int6(
     torch::stable::Tensor const& x, torch::stable::Tensor const& w_bf16,
     torch::stable::Tensor const& w_q6_lo, torch::stable::Tensor const& w_q6_hi,
@@ -4551,38 +4649,9 @@ void bf16_screened_lm_head_minp_sample_int6(
   vllm::basalt_lmhead::compute_x_norm_and_init_kernel<<<M, 256, 0, stream>>>(
       x_p, x_norm_ptr, max_lb_ptr, cand_cnt_ptr, M, H);
 
-  int grid_x = min((V + 7) / 8, 512);
-  if (M == 1) {
-    size_t smem = static_cast<size_t>(1) * H * sizeof(__nv_bfloat16);
-    vllm::basalt_lmhead::screen_int6_pass1_tiled_kernel<1>
-        <<<dim3(grid_x, M), 256, smem, stream>>>(
-            x_p, lo_p, hi_p, ws_p, wr_p, x_norm_ptr, max_lb_ptr, ub_p, M, V, H,
-            bm_ptr, bm_row_map, bm_stride);
-  } else if (M <= 2) {
-    size_t smem = static_cast<size_t>(2) * H * sizeof(__nv_bfloat16);
-    vllm::basalt_lmhead::screen_int6_pass1_tiled_kernel<2>
-        <<<dim3(grid_x, (M + 1) / 2), 256, smem, stream>>>(
-            x_p, lo_p, hi_p, ws_p, wr_p, x_norm_ptr, max_lb_ptr, ub_p, M, V, H,
-            bm_ptr, bm_row_map, bm_stride);
-  } else if (M == 3) {
-    size_t smem = static_cast<size_t>(3) * H * sizeof(__nv_bfloat16);
-    vllm::basalt_lmhead::screen_int6_pass1_tiled_kernel<3>
-        <<<dim3(grid_x, 1), 256, smem, stream>>>(
-            x_p, lo_p, hi_p, ws_p, wr_p, x_norm_ptr, max_lb_ptr, ub_p, M, V, H,
-            bm_ptr, bm_row_map, bm_stride);
-  } else if (M <= 4) {
-    size_t smem = static_cast<size_t>(4) * H * sizeof(__nv_bfloat16);
-    vllm::basalt_lmhead::screen_int6_pass1_tiled_kernel<4>
-        <<<dim3(grid_x, (M + 3) / 4), 256, smem, stream>>>(
-            x_p, lo_p, hi_p, ws_p, wr_p, x_norm_ptr, max_lb_ptr, ub_p, M, V, H,
-            bm_ptr, bm_row_map, bm_stride);
-  } else {
-    size_t smem = static_cast<size_t>(8) * H * sizeof(__nv_bfloat16);
-    vllm::basalt_lmhead::screen_int6_pass1_tiled_kernel<8>
-        <<<dim3(grid_x, (M + 7) / 8), 256, smem, stream>>>(
-            x_p, lo_p, hi_p, ws_p, wr_p, x_norm_ptr, max_lb_ptr, ub_p, M, V, H,
-            bm_ptr, bm_row_map, bm_stride);
-  }
+  launch_screen_int6_pass1(x_p, lo_p, hi_p, ws_p, wr_p, x_norm_ptr, max_lb_ptr,
+                           ub_p, M, V, H, bm_ptr, bm_row_map, bm_stride,
+                           stream);
 
   const int filter_grid = min((V + 255) / 256, 256);
   vllm::basalt_lmhead::filter_minp_candidates_kernel<<<
@@ -4708,44 +4777,15 @@ void bf16_screened_lm_head_argmax_int6(
       static_cast<const __nv_bfloat16*>(x.data_ptr()), x_norm_ptr, max_lb_ptr,
       cand_cnt_ptr, M, H);
 
-  int grid_x = min((V + 7) / 8, 512);
   const __nv_bfloat16* x_p = static_cast<const __nv_bfloat16*>(x.data_ptr());
   const uint8_t* lo_p = static_cast<const uint8_t*>(w_q6_lo.data_ptr());
   const uint8_t* hi_p = static_cast<const uint8_t*>(w_q6_hi.data_ptr());
   const __half* ws_p = static_cast<const __half*>(w_scale_g64.data_ptr());
   const float* wr_p = static_cast<const float*>(w_res_norm.data_ptr());
   float* ub_p = static_cast<float*>(ws_ub.data_ptr());
-  if (M == 1) {
-    size_t smem = static_cast<size_t>(1) * H * sizeof(__nv_bfloat16);
-    vllm::basalt_lmhead::screen_int6_pass1_tiled_kernel<1>
-        <<<dim3(grid_x, M), 256, smem, stream>>>(
-            x_p, lo_p, hi_p, ws_p, wr_p, x_norm_ptr, max_lb_ptr, ub_p, M, V, H,
-            bm_ptr, bm_row_map, bm_stride);
-  } else if (M <= 2) {
-    size_t smem = static_cast<size_t>(2) * H * sizeof(__nv_bfloat16);
-    vllm::basalt_lmhead::screen_int6_pass1_tiled_kernel<2>
-        <<<dim3(grid_x, (M + 1) / 2), 256, smem, stream>>>(
-            x_p, lo_p, hi_p, ws_p, wr_p, x_norm_ptr, max_lb_ptr, ub_p, M, V, H,
-            bm_ptr, bm_row_map, bm_stride);
-  } else if (M == 3) {
-    size_t smem = static_cast<size_t>(3) * H * sizeof(__nv_bfloat16);
-    vllm::basalt_lmhead::screen_int6_pass1_tiled_kernel<3>
-        <<<dim3(grid_x, 1), 256, smem, stream>>>(
-            x_p, lo_p, hi_p, ws_p, wr_p, x_norm_ptr, max_lb_ptr, ub_p, M, V, H,
-            bm_ptr, bm_row_map, bm_stride);
-  } else if (M <= 4) {
-    size_t smem = static_cast<size_t>(4) * H * sizeof(__nv_bfloat16);
-    vllm::basalt_lmhead::screen_int6_pass1_tiled_kernel<4>
-        <<<dim3(grid_x, (M + 3) / 4), 256, smem, stream>>>(
-            x_p, lo_p, hi_p, ws_p, wr_p, x_norm_ptr, max_lb_ptr, ub_p, M, V, H,
-            bm_ptr, bm_row_map, bm_stride);
-  } else {
-    size_t smem = static_cast<size_t>(8) * H * sizeof(__nv_bfloat16);
-    vllm::basalt_lmhead::screen_int6_pass1_tiled_kernel<8>
-        <<<dim3(grid_x, (M + 7) / 8), 256, smem, stream>>>(
-            x_p, lo_p, hi_p, ws_p, wr_p, x_norm_ptr, max_lb_ptr, ub_p, M, V, H,
-            bm_ptr, bm_row_map, bm_stride);
-  }
+  launch_screen_int6_pass1(x_p, lo_p, hi_p, ws_p, wr_p, x_norm_ptr, max_lb_ptr,
+                           ub_p, M, V, H, bm_ptr, bm_row_map, bm_stride,
+                           stream);
 
   int filter_grid = min((V + 255) / 256, 256);
   vllm::basalt_lmhead::filter_candidates_kernel<<<dim3(filter_grid, M), 256, 0, stream>>>(

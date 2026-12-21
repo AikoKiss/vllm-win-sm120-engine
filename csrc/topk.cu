@@ -15,6 +15,17 @@
 namespace {
 
 #ifndef USE_ROCM
+// Stream-ordered compute-engine zeroing kernel replacing cudaMemsetAsync so
+// Windows MCDM/WDDM CUDA graphs avoid Copy<->Compute engine-switch stalls.
+__global__ void __launch_bounds__(256)
+zero_u32_compute_kernel(uint32_t* __restrict__ ptr, uint32_t n_u32) {
+  const uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+  const uint32_t stride = gridDim.x * blockDim.x;
+  for (uint32_t i = idx; i < n_u32; i += stride) {
+    ptr[i] = 0u;
+  }
+}
+
 template <int TopK, typename InT>
 void launch_persistent_topk(const torch::stable::Tensor& logits,
                             const torch::stable::Tensor& lengths,
@@ -223,10 +234,18 @@ void launch_persistent_topk(const torch::stable::Tensor& logits,
     //      first red_release. cudaMemsetAsync is stream-ordered: the zero
     //      is globally visible before any CTA runs.
     {
-      cudaError_t mz_err = cudaMemsetAsync(
-          workspace.mutable_data_ptr<uint8_t>(), 0, state_bytes, stream);
+      const uint32_t n_u32 = static_cast<uint32_t>((state_bytes + 3) >> 2);
+      STD_TORCH_CHECK(
+          workspace.size(0) >= static_cast<int64_t>(n_u32) * 4,
+          "workspace too small for u32 zero");
+      const uint32_t blocks = std::min<uint32_t>((n_u32 + 255u) / 256u, 16u);
+      zero_u32_compute_kernel<<<blocks, 256, 0, stream>>>(
+          reinterpret_cast<uint32_t*>(workspace.mutable_data_ptr<uint8_t>()),
+          n_u32);
+      cudaError_t mz_err = cudaGetLastError();
       STD_TORCH_CHECK(mz_err == cudaSuccess,
-                      "row_states memset failed: ", cudaGetErrorString(mz_err));
+                      "row_states compute zero failed: ",
+                      cudaGetErrorString(mz_err));
     }
 
     P::PersistentTopKParams<InT> params;

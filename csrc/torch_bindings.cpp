@@ -314,6 +314,40 @@ STABLE_TORCH_LIBRARY_FRAGMENT(_C, ops) {
       "l2_persist_set_stream_window_sm120("
       "    int stream_handle, int base_ptr, int num_bytes, bool enable) -> int");
   ops.def(
+      "dsa_radix_topk_prefill_sm120("
+      "    Tensor! out_indices, Tensor scores, Tensor row_ends,"
+      "    int topk) -> ()");
+  ops.def(
+      "mxfp4_wmma_moe_prefill_sm80("
+      "    Tensor! out, Tensor a, Tensor w1_fp4, Tensor w1_sf,"
+      "    Tensor w2_fp4, Tensor w2_sf, Tensor topk_weights_f32,"
+      "    Tensor topk_ids, float clamp_scale, bool sf_is_swizzled=False,"
+      "    Tensor? norm_weight=None, float norm_eps=1e-6) -> ()");
+  ops.def(
+      "win_shm_open(str name, int rank, int world_size, int slot_bytes,"
+      "             int timeout_ms) -> int");
+  ops.def("win_shm_close(int handle) -> ()");
+  ops.def("win_shm_allreduce(int handle, Tensor! tensor) -> ()");
+  ops.def("win_shm_broadcast(int handle, Tensor! tensor, int root) -> ()");
+  ops.def("win_shm_allgather(int handle, Tensor! out, Tensor inp) -> ()");
+  ops.def("win_shm_send(int handle, Tensor tensor, int dst_rank) -> ()");
+  ops.def("win_shm_recv(int handle, Tensor! tensor, int src_rank) -> ()");
+  ops.def(
+      "sigmoid_bias_topk_sm120("
+      "    Tensor! out_weights, Tensor! out_ids, Tensor logits, Tensor bias,"
+      "    int topk, float routed_scale, bool bias_on_logits,"
+      "    Tensor? is_padding=None) -> ()");
+  ops.def(
+      "clamped_relu2_sm120(Tensor! out, Tensor x, float clamp_scale) -> ()");
+  ops.def(
+      "megatron_norm_concat_sm120("
+      "    Tensor! out, Tensor embed, Tensor hidden, Tensor norm_e,"
+      "    Tensor norm_h, float eps, int col_start, int col_end) -> ()");
+  ops.def(
+      "residual_add_two_rms_norm_sm120("
+      "    Tensor! out, Tensor residual, Tensor routed, Tensor shared,"
+      "    Tensor weight, float eps) -> ()");
+  ops.def(
       "gdp_decode_sm120(Tensor! out, Tensor q, Tensor k, Tensor v,"
       "                 Tensor decay, Tensor beta_logits, Tensor a_log,"
       "                 Tensor dt_bias, Tensor! ssm_state,"

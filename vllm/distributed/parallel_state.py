@@ -69,11 +69,17 @@ if TYPE_CHECKING:
     from vllm.distributed.stateless_coordinator import StatelessGroupCoordinator
 
 
-def _get_cpu_backend() -> str:
+def _get_cpu_backend(world_size: int | None = None) -> str:
     """Get the CPU communication backend for the current platform.
-    Gloo transport (TCP/UV) is not compiled in PyTorch Windows builds,
-    so we use the 'fake' backend for single-GPU operation on Windows."""
+    On Windows, use 'fake' for single-GPU operation (fast boot, zero socket
+    overhead) and 'gloo' for multi-GPU TP/PP coordination (FileStore-backed)."""
     if sys.platform == "win32":
+        use_gloo = (
+            os.getenv("VLLM_WIN_USE_GLOO", "0") == "1"
+            or (world_size is not None and world_size > 1)
+        )
+        if use_gloo and torch.distributed.is_gloo_available():
+            return "gloo"
         # Importing FakeProcessGroup registers the 'fake' backend
         from torch.testing._internal.distributed.fake_pg import FakeProcessGroup  # noqa: F401
         return "fake"
@@ -523,7 +529,9 @@ class GroupCoordinator:
                 # processes through the CPU.
                 with suppress_stdout():
                     cpu_group = torch.distributed.new_group(
-                        ranks, backend=_get_cpu_backend(), timeout=self.cpu_timeout
+                        ranks,
+                        backend=_get_cpu_backend(len(ranks)),
+                        timeout=self.cpu_timeout,
                     )
                 if self.rank in ranks:
                     self.ranks = ranks
@@ -1959,16 +1967,17 @@ def init_distributed_environment(
             "distributed environment"
         )
         if not torch.distributed.is_backend_available(backend):
+            cpu_backend = _get_cpu_backend(world_size)
             logger.warning(
                 "Distributed backend %s is not available; falling back to %s.",
                 backend,
-                _get_cpu_backend(),
+                cpu_backend,
             )
             if sys.platform != "win32":
                 assert torch.distributed.is_gloo_available(), (
                     "Fallback Gloo backend is not available."
                 )
-            backend = _get_cpu_backend()
+            backend = cpu_backend
         store = world_pg_store
         if store is None and distributed_init_method.startswith("file://"):
             store = torch.distributed.FileStore(
@@ -2010,7 +2019,7 @@ def init_distributed_environment(
             )
         if enable_elastic_ep:
             tp_pp_cpu_group = torch.distributed.new_group(
-                backend=_get_cpu_backend(), timeout=timeout
+                backend=_get_cpu_backend(world_size), timeout=timeout
             )
             if _node_count(tp_pp_cpu_group) > 1:
                 # NOTE(yongji): StatelessGroupCoordinator uses data_parallel_master_ip

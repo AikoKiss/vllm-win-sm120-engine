@@ -117,12 +117,17 @@ class TorchMxFp8LinearKernel(Mxfp8LinearKernel):
             # 2-6x faster than quant+cuBLASLt and Marlin for small batches (M<=8)
             # with zero activation quantization loss.
             w8a16_max_m = int(os.getenv("VLLM_SM120_W8A16_MAX_M", "4"))
+            if K <= 2048:
+                w8a16_max_m = max(
+                    w8a16_max_m,
+                    int(os.getenv("VLLM_SM120_W8A16_SMALL_K_MAX_M", "16")),
+                )
             if (
                 1 <= M <= w8a16_max_m
                 and K % MXFP8_BLOCK_SIZE == 0
                 and input_2d.dtype in (torch.bfloat16, torch.float16)
                 and out_dtype == input_2d.dtype
-                and current_platform.is_device_capability_family(120)
+                and current_platform.has_device_capability(80)
                 and hasattr(torch.ops._C, "mxfp8_w8a16_gemv_sm120")
             ):
                 out = torch.empty((M, N), dtype=out_dtype, device=input_2d.device)

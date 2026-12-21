@@ -1,0 +1,236 @@
+{
+  "timestamp": "2026-12-21T11:01:45",
+  "host": "AikoPC",
+  "hardware": {
+    "cuda_device": 0,
+    "name": "NVIDIA RTX PRO 6000 Blackwell Workstation Edition",
+    "cc": "12.0",
+    "arch_tag": "sm120",
+    "sm_count": 188,
+    "vram_total_gib": 95.32,
+    "l2_mib": 128,
+    "driver_model": "MCDM",
+    "host_ram_gb": 189.4,
+    "driver_version": "621.61",
+    "vram_total_mib": 97887,
+    "vram_free_mib": 96312,
+    "pcie_gen": 4,
+    "pcie_width": 16,
+    "power_limit_w": 600.0
+  },
+  "benchmarks": {
+    "w8a16": {
+      "supported": true,
+      "large_k": {
+        "1": {
+          "w8a16_us": 14.72,
+          "mxfp8_scaled_mm_us": 26.37
+        },
+        "2": {
+          "w8a16_us": 16.22,
+          "mxfp8_scaled_mm_us": 26.34
+        },
+        "3": {
+          "w8a16_us": 16.38,
+          "mxfp8_scaled_mm_us": 26.43
+        },
+        "4": {
+          "w8a16_us": 18.4,
+          "mxfp8_scaled_mm_us": 26.3
+        },
+        "5": {
+          "w8a16_us": 22.5,
+          "mxfp8_scaled_mm_us": 26.3
+        },
+        "6": {
+          "w8a16_us": 23.26,
+          "mxfp8_scaled_mm_us": 26.85
+        },
+        "8": {
+          "w8a16_us": 26.62,
+          "mxfp8_scaled_mm_us": 26.37
+        },
+        "12": {
+          "w8a16_us": 39.3,
+          "mxfp8_scaled_mm_us": 26.43
+        }
+      },
+      "small_k": {
+        "4": {
+          "w8a16_us": 8.19,
+          "cublas_bf16_us": 8.99
+        },
+        "6": {
+          "w8a16_us": 10.05,
+          "cublas_bf16_us": 10.24
+        },
+        "8": {
+          "w8a16_us": 10.21,
+          "cublas_bf16_us": 10.24
+        },
+        "12": {
+          "w8a16_us": 18.4,
+          "cublas_bf16_us": 10.24
+        },
+        "16": {
+          "w8a16_us": 22.53,
+          "cublas_bf16_us": 10.24
+        }
+      }
+    },
+    "bf16_gemv": {
+      "supported": true,
+      "points": {
+        "1": {
+          "gemv_us": 10.21,
+          "cublas_us": 13.15
+        },
+        "2": {
+          "gemv_us": 12.16,
+          "cublas_us": 16.35
+        },
+        "3": {
+          "gemv_us": 12.26,
+          "cublas_us": 15.17
+        },
+        "4": {
+          "gemv_us": 12.29,
+          "cublas_us": 16.35
+        },
+        "6": {
+          "gemv_us": 14.34,
+          "cublas_us": 16.38
+        },
+        "8": {
+          "gemv_us": 20.48,
+          "cublas_us": 16.35
+        },
+        "12": {
+          "gemv_us": 20.48,
+          "cublas_us": 16.35
+        }
+      }
+    },
+    "screened_lm_head": {
+      "supported": false
+    },
+    "h2d_pinned_gbps": 14.35
+  },
+  "env": {
+    "CUDA_DEVICE_ORDER": "PCI_BUS_ID",
+    "PYTHONUTF8": "1",
+    "VLLM_CACHE_ROOT": "D:\\v",
+    "TORCHINDUCTOR_CACHE_DIR": "D:\\t",
+    "TRITON_CACHE_DIR": "D:\\tr",
+    "TRITON_DEFAULT_FP_FUSION": "1",
+    "PYTORCH_CUDA_ALLOC_CONF": "garbage_collection_threshold:0.96,max_split_size_mb:512",
+    "VLLM_SPARSE_INDEXER_MAX_LOGITS_MB": "64",
+    "VLLM_SM120_CUDA_ROUTER_TOPK": "1",
+    "VLLM_SM120_CUDA_CLAMPED_RELU2": "1",
+    "VLLM_SM120_CUDA_MTP_FUSIONS": "1",
+    "VLLM_SM120_BF16_C12": "1",
+    "VLLM_SM120_BF16_C12_KEEP_RAW": "1",
+    "VLLM_SM120_BF16_C12_DUAL": "1",
+    "VLLM_SM120_C12_QKV_MAX_M": "6",
+    "VLLM_SM120_C12_OPROJ_MAX_M": "6",
+    "VLLM_SM120_C12_DUAL_MAX_M": "6",
+    "VLLM_SM120_C12_UP_MAX_M": "6",
+    "VLLM_SM120_GDP_QKV_GEMV": "0",
+    "VLLM_SM120_MOE_GROUPED_MIN_M": "4",
+    "VLLM_SM120_GATE_GEMV_MAX_M": "1",
+    "VLLM_SM120_UP_PROJ_GEMV_MAX_M": "4",
+    "VLLM_SM120_W8A16_MAX_M": "6",
+    "VLLM_SM120_W8A16_SMALL_K_MAX_M": "8",
+    "VLLM_SM120_SCREENED_DP4A": "1",
+    "VLLM_WIN_MINP_SCREENED_MAX_M": "12",
+    "VLLM_SM120_SCREENED_INT6_MINP": "1",
+    "VLLM_SM120_SCREENED_INT6_MAX_M": "3",
+    "VLLM_SM120_UNIFIED_DECODE_GRAPH": "0",
+    "VLLM_SM120_CUDA_WIDE_RES": "1",
+    "VLLM_SM120_CUDA_WIDE_RES_MAX_M": "64",
+    "VLLM_SM120_MTP_L2_PERSIST_MB": "16",
+    "VLLM_MISTRAL_ROUTED_MOE_OVERLAP": "1",
+    "VLLM_SM120_CUTLASS_MOE_PREFILL": "1",
+    "VLLM_SM80_WMMA_MOE_PREFILL": "0",
+    "VLLM_DYNAMIC_MTP_PROBE_STEPS": "8",
+    "VLLM_DYNAMIC_MTP_PROBE_THRESHOLD": "0.55",
+    "VLLM_DYNAMIC_MTP_DRAFT_COST_RATIO": "0.050",
+    "VLLM_DYNAMIC_MTP_BS1_VERIFY_COST_RATIO": "0.025",
+    "VLLM_DYNAMIC_MTP_VERIFY_COST_RATIO": "0.14",
+    "VLLM_DYNAMIC_MTP_BATCH_SLOPE": "0.45"
+  },
+  "tuning": {
+    "spec_config": {
+      "method": "mtp",
+      "num_speculative_tokens": 5,
+      "dynamic_mtp_enabled": true,
+      "dynamic_mtp_min_tokens": 1,
+      "num_speculative_tokens_per_batch_size": [
+        [
+          1,
+          1,
+          5
+        ],
+        [
+          2,
+          8,
+          2
+        ],
+        [
+          9,
+          32,
+          1
+        ],
+        [
+          33,
+          64,
+          0
+        ]
+      ]
+    },
+    "comp_config": {
+      "mode": 0,
+      "cudagraph_mode": "FULL_DECODE_ONLY",
+      "decode_cudagraph_capture_request_sizes": [
+        1,
+        2,
+        4,
+        6,
+        8,
+        12,
+        16,
+        24,
+        32,
+        48,
+        64
+      ],
+      "prefill_cudagraph_capture_token_sizes": [
+        1,
+        2,
+        4,
+        8,
+        16,
+        32,
+        64,
+        128,
+        256
+      ]
+    },
+    "memory_plan": {
+      "mode": "full_vram",
+      "gpu_memory_utilization": 0.93,
+      "max_num_seqs": 64,
+      "max_num_batched_tokens": 8192,
+      "recommended_ram_kv_gib": 64,
+      "ssd_streaming_needed": false
+    }
+  },
+  "recommended_backends": {
+    "nemochonk_mxfp4": "sm120_cutlass_w4a16",
+    "block_fp8_128x128": "triton",
+    "nvfp4_w4a4": "flashinfer_b12x",
+    "fp8_per_tensor": "triton",
+    "dense_bf16": "bf16_c12_hybrid",
+    "sparse_mqa": "triton_fp8_direct"
+  }
+}

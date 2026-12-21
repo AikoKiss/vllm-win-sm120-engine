@@ -307,7 +307,7 @@ class DraftModelSpeculator(BaseSpeculator):
             and self.vllm_config.parallel_config.tensor_parallel_size == 1
             and os.getenv("VLLM_WIN_MTP_SCREENED_LM_HEAD", "1") != "0"
             and current_platform.is_cuda()
-            and current_platform.is_device_capability_family(120)
+            and current_platform.has_device_capability(80)
         ):
             from vllm.model_executor.layers.logits_processor import (
                 preinit_screened_bf16_head,

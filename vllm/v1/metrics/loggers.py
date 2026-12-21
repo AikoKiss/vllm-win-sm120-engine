@@ -626,6 +626,21 @@ class PrometheusStatLogger(AggregateStatLoggerBase):
             gauge_kv_cache_usage, per_engine_labelvalues
         )
 
+        self.gauge_dynamic_mtp_current_k: dict[int, Gauge] | None = None
+        if vllm_config.speculative_config is not None:
+            gauge_dynamic_mtp_current_k = self._gauge_cls(
+                name="vllm:dynamic_mtp_current_k",
+                documentation=(
+                    "Current adaptive MTP draft depth k chosen by "
+                    "DynamicMtpController."
+                ),
+                multiprocess_mode="mostrecent",
+                labelnames=labelnames,
+            )
+            self.gauge_dynamic_mtp_current_k = create_metric_per_engine(
+                gauge_dynamic_mtp_current_k, per_engine_labelvalues
+            )
+
         if envs.VLLM_COMPUTE_NANS_IN_LOGITS:
             counter_corrupted_requests = self._counter_cls(
                 name="vllm:corrupted_requests",
@@ -1192,6 +1207,14 @@ class PrometheusStatLogger(AggregateStatLoggerBase):
             if scheduler_stats.spec_decoding_stats is not None:
                 self.spec_decoding_prom.observe(
                     scheduler_stats.spec_decoding_stats, engine_idx
+                )
+
+            if (
+                self.gauge_dynamic_mtp_current_k is not None
+                and scheduler_stats.dynamic_mtp_current_k is not None
+            ):
+                self.gauge_dynamic_mtp_current_k[engine_idx].set(
+                    scheduler_stats.dynamic_mtp_current_k
                 )
 
             if scheduler_stats.kv_connector_stats is not None:

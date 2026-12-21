@@ -280,3 +280,46 @@ class SensitivityCachePolicy(CachePolicy):
     @override
     def mark_non_evictable(self, key: OffloadKey) -> None:
         self._evictable.discard(key)
+
+
+def estimate_ram_kv_budget(
+    *,
+    num_layers: int,
+    num_kv_heads: int = 1,
+    head_dim: int = 128,
+    kv_dtype_bytes: int = 2,
+    mla_latent_dim: int | None = None,
+    host_ram_gb: float = 0.0,
+    expert_ram_cache_gb: float = 0.0,
+    reserved_os_ram_gb: float = 24.0,
+    target_kv_ram_gb: float | None = None,
+) -> dict[str, float | int]:
+    """Estimate Tier 1 host RAM KV-cache capacity in tokens per GiB and max tokens.
+
+    Supports both standard GQA/MHA (2 * num_layers * num_kv_heads * head_dim * dtype_bytes)
+    and MLA / compressed-KV models (num_layers * mla_latent_dim * dtype_bytes).
+    For NemoChonk-Nano-95B-A7B-Preview (sparse MQA / MLA-like latent KV), pass
+    `mla_latent_dim` for exact sizing.
+    """
+    if mla_latent_dim is not None and mla_latent_dim > 0:
+        bytes_per_token = int(num_layers) * int(mla_latent_dim) * int(kv_dtype_bytes)
+    else:
+        bytes_per_token = (
+            2 * int(num_layers) * int(num_kv_heads) * int(head_dim) * int(kv_dtype_bytes)
+        )
+    bytes_per_token = max(1, bytes_per_token)
+    gib = float(1024**3)
+    tokens_per_gib = gib / float(bytes_per_token)
+    free_for_kv = max(0.0, float(host_ram_gb) - float(reserved_os_ram_gb) - float(expert_ram_cache_gb))
+    chosen_gb = (
+        max(0.0, min(float(target_kv_ram_gb), free_for_kv))
+        if target_kv_ram_gb is not None
+        else min(free_for_kv, 64.0)
+    )
+    return {
+        "bytes_per_token": bytes_per_token,
+        "tokens_per_gib": round(tokens_per_gib, 1),
+        "available_ram_for_kv_gb": round(free_for_kv, 2),
+        "recommended_ram_kv_gb": round(chosen_gb, 2),
+        "max_tokens_in_recommended_ram": int(chosen_gb * tokens_per_gib),
+    }

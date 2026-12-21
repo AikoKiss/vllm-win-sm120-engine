@@ -37,7 +37,7 @@ def _bf16_c12_enabled() -> bool:
     return (
         os.getenv("VLLM_SM120_BF16_C12", "1") != "0"
         and current_platform.is_cuda()
-        and current_platform.has_device_capability(89)
+        and current_platform.has_device_capability(80)
         and hasattr(torch.ops._C, "bf16_c12_encode_sm120")
         and hasattr(torch.ops._C, "bf16_c12_decode_sm120")
         and hasattr(torch.ops._C, "bf16_c12_gemv_sm120")
@@ -48,10 +48,19 @@ def is_bf16_c12_enabled() -> bool:
     return _bf16_c12_enabled()
 
 
+def _bf16_c12_keep_raw() -> bool:
+    return os.getenv("VLLM_SM120_BF16_C12_KEEP_RAW", "0") != "0"
+
+
+_ENV_MAX_GEMV_M_RAW = os.getenv("VLLM_SM120_BF16_C12_MAX_M")
+_ENV_MAX_GEMV_M: int | None = (
+    int(_ENV_MAX_GEMV_M_RAW) if _ENV_MAX_GEMV_M_RAW is not None else None
+)
+
+
 def _resolve_max_gemv_m(default_max_m: int) -> int:
-    env_val = os.getenv("VLLM_SM120_BF16_C12_MAX_M")
-    if env_val is not None:
-        return int(env_val)
+    if _ENV_MAX_GEMV_M is not None:
+        return _ENV_MAX_GEMV_M
     return default_max_m
 
 
@@ -104,9 +113,16 @@ def bf16_c12_linear(
             bool(getattr(layer, "_sm120_l2_persist", False)),
         )
     else:
-        ws = _get_decode_workspace(x.device, n_out * k_in)
-        w_bf16 = ws[: n_out * k_in].view(n_out, k_in)
-        torch.ops._C.bf16_c12_decode_sm120(w_bf16, w_c12, k_in)
+        if (
+            getattr(layer, "_bf16_c12_has_raw", False)
+            and isinstance(getattr(layer, "weight", None), torch.Tensor)
+            and layer.weight.ndim == 2
+        ):
+            w_bf16 = layer.weight
+        else:
+            ws = _get_decode_workspace(x.device, n_out * k_in)
+            w_bf16 = ws[: n_out * k_in].view(n_out, k_in)
+            torch.ops._C.bf16_c12_decode_sm120(w_bf16, w_c12, k_in)
         if out_fp32:
             out_2d = torch.mm(x_2d, w_bf16.t(), out_dtype=torch.float32)
         else:
@@ -190,29 +206,45 @@ class Bf16C12LinearMethod(UnquantizedLinearMethod):
             if int(fail_flag.item()) == 0:
                 layer.register_buffer("_bf16_c12_weight", out_c12, persistent=False)
                 layer._bf16_c12_shape = (n_out, k_in)
-                # Ensure shared workspace on default stream is accounted for
-                # ahead of KV cache memory profiling.
-                _get_decode_workspace(w_c.device, n_out * k_in)
-                # Free the raw BF16 parameter storage (keeps dtype/device intact).
-                layer.weight = nn.Parameter(
-                    torch.empty((0,), dtype=torch.bfloat16, device=w_c.device),
-                    requires_grad=False,
-                )
+                keep_raw = _bf16_c12_keep_raw()
+                if keep_raw:
+                    if not w.is_contiguous():
+                        layer.weight = nn.Parameter(w_c, requires_grad=False)
+                    layer._bf16_c12_has_raw = True
+                else:
+                    # Ensure shared workspace on default stream is accounted for
+                    # ahead of KV cache memory profiling.
+                    _get_decode_workspace(w_c.device, n_out * k_in)
+                    # Free the raw BF16 parameter storage (keeps dtype/device intact).
+                    layer.weight = nn.Parameter(
+                        torch.empty((0,), dtype=torch.bfloat16, device=w_c.device),
+                        requires_grad=False,
+                    )
+                    layer._bf16_c12_has_raw = False
                 _C12_STATS["count"] += 1
                 _C12_STATS["raw_bytes"] += n_out * k_in * 2
                 _C12_STATS["c12_bytes"] += out_c12.numel()
                 if _C12_STATS["count"] in (1, 64, 128, 148, 151, 152):
-                    saved_mb = (
-                        _C12_STATS["raw_bytes"] - _C12_STATS["c12_bytes"]
-                    ) / 1e6
-                    logger.info(
-                        "SM120 bf16_c12_g256 lossless compression: %d matrices "
-                        "(%.1f MB -> %.1f MB, saved %.1f MB)",
-                        _C12_STATS["count"],
-                        _C12_STATS["raw_bytes"] / 1e6,
-                        _C12_STATS["c12_bytes"] / 1e6,
-                        saved_mb,
-                    )
+                    if keep_raw:
+                        logger.info(
+                            "SM120 bf16_c12_g256 hybrid dual-storage (keep_raw=1): "
+                            "%d matrices (raw %.1f MB + c12 %.1f MB)",
+                            _C12_STATS["count"],
+                            _C12_STATS["raw_bytes"] / 1e6,
+                            _C12_STATS["c12_bytes"] / 1e6,
+                        )
+                    else:
+                        saved_mb = (
+                            _C12_STATS["raw_bytes"] - _C12_STATS["c12_bytes"]
+                        ) / 1e6
+                        logger.info(
+                            "SM120 bf16_c12_g256 lossless compression: %d matrices "
+                            "(%.1f MB -> %.1f MB, saved %.1f MB)",
+                            _C12_STATS["count"],
+                            _C12_STATS["raw_bytes"] / 1e6,
+                            _C12_STATS["c12_bytes"] / 1e6,
+                            saved_mb,
+                        )
                 return
             _C12_STATS["failed"] += 1
             logger.warning(

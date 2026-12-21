@@ -53,6 +53,16 @@ def _clamped_relu2(hidden_states: torch.Tensor, clamp_scale: float) -> torch.Ten
     num_elements = hidden_states.numel()
     if num_elements == 0:
         return out
+    if (
+        hidden_states.is_cuda
+        and hidden_states.dtype in (torch.bfloat16, torch.float16)
+        and os.getenv("VLLM_SM120_CUDA_CLAMPED_RELU2", "1") != "0"
+        and not torch.cuda.is_current_stream_capturing()
+        and current_platform.has_device_capability(80)
+        and hasattr(torch.ops._C, "clamped_relu2_sm120")
+    ):
+        torch.ops._C.clamped_relu2_sm120(out, hidden_states, float(clamp_scale))
+        return out
     block_size = 1024
     _clamped_relu2_kernel[(triton.cdiv(num_elements, block_size),)](
         hidden_states,
@@ -118,7 +128,7 @@ class ClampedReLU2FeedForward(nn.Module):
             isinstance(hidden_states, torch.Tensor)
             and hidden_states.is_cuda
             and hidden_states.dtype in (torch.bfloat16, torch.float16)
-            and current_platform.is_device_capability_family(120)
+            and current_platform.has_device_capability(80)
             and hasattr(torch.ops._C, "mxfp8_w8a16_gemv_sm120")
             and hasattr(self.w1, "weight")
             and hasattr(self.w1, "weight_scale")

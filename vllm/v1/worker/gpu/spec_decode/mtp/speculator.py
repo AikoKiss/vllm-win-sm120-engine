@@ -1,8 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from typing import Any
+
+import torch
 import torch.nn as nn
 
+from vllm.config import VllmConfig
 from vllm.v1.worker.gpu.spec_decode.eagle.utils import load_eagle_model
 from vllm.v1.worker.gpu.spec_decode.l2_persist import (
     MTPL2PersistArena,
@@ -16,6 +20,14 @@ from vllm.v1.worker.gpu.spec_decode.target_dependent_ar.speculator import (
 class MTPSpeculator(TargetDependentARSpeculator):
     share_mtp_topk_indices: bool = False
     _l2_persist_arena: MTPL2PersistArena | None = None
+
+    def __init__(
+        self,
+        vllm_config: VllmConfig,
+        device: torch.device,
+        req_states: Any = None,
+    ):
+        super().__init__(vllm_config, device, req_states=req_states)
 
     def load_draft_model(
         self,

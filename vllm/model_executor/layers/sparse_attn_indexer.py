@@ -1001,6 +1001,28 @@ def sparse_attn_indexer(
                             end=row_ends,
                             output_idx=topk_indices[rows],
                         )
+                    elif (
+                        row_starts is None
+                        and logits.is_cuda
+                        and logits.dtype == torch.float32
+                        and logits.stride(1) == 1
+                        and hasattr(torch.ops._C, "dsa_radix_topk_prefill_sm120")
+                        and os.getenv("VLLM_SM120_RADIX_TOPK", "0") == "1"
+                    ):
+                        # Strata deterministic 11+11+10-bit radix Top-K (opt-in:
+                        # exact ascending lowest-index ties & tie-heavy robustness;
+                        # top_k_per_row_prefill is faster on typical non-tie rows).
+                        re_i32 = (
+                            row_ends
+                            if row_ends.dtype == torch.int32 and row_ends.is_contiguous()
+                            else row_ends.to(torch.int32).contiguous()
+                        )
+                        torch.ops._C.dsa_radix_topk_prefill_sm120(
+                            topk_indices[rows],
+                            logits,
+                            re_i32,
+                            topk_tokens,
+                        )
                     else:
                         ops.top_k_per_row_prefill(
                             logits,

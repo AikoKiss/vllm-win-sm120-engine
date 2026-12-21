@@ -167,8 +167,9 @@ class ScreenedBF16LMHead:
         self._ws_xq8: torch.Tensor | None = None
         self._ws_xs: torch.Tensor | None = None
         self._ws_xrn: torch.Tensor | None = None
-        # Pre-allocate decode workspace so CUDA graph capture never mallocs.
-        self._ensure_ws(16, need_lb=False, need_cand_logits=self._use_g32)
+        # Pre-allocate decode workspace (including ws_lb) so CUDA graph capture
+        # never mallocs or reallocates buffers referenced by earlier graphs.
+        self._ensure_ws(16, need_lb=True, need_cand_logits=self._use_g32)
 
     def _ensure_ws(
         self, m: int, need_lb: bool = False, need_cand_logits: bool = False
