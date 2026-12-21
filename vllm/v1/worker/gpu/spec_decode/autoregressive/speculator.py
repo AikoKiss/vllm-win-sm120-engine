@@ -127,6 +127,10 @@ class AutoRegressiveSpeculator(DraftModelSpeculator):
         if self.prefill_cudagraph_manager.use_breakable_cg:
             self.prefill_cudagraph_manager.init_breakable_cg_runner(self.model)
 
+        l2_arena = getattr(self, "_l2_persist_arena", None)
+        on_capture_stream = (
+            l2_arena.capture_context if l2_arena is not None else None
+        )
         input_buffers, attn_groups = self._prefill_capture_inputs()
         self.on_prefill_begin(self.max_num_reqs)
         self.prefill_cudagraph_manager.capture(
@@ -138,6 +142,7 @@ class AutoRegressiveSpeculator(DraftModelSpeculator):
             self.kv_cache_config,
             progress_bar_desc="Capturing prefill CUDA graphs",
             slot_mappings_buffer=self._prefill_capture_slot_mappings(),
+            on_capture_stream=on_capture_stream,
         )
         self.on_prefill_end(self.max_num_reqs)
 
@@ -161,6 +166,7 @@ class AutoRegressiveSpeculator(DraftModelSpeculator):
             progress_bar_desc="Capturing decode CUDA graphs",
             specialize_spec_tokens=self.supports_decode_metadata_update
             and self.speculative_config.uses_dynamic_speculative_decoding(),
+            on_capture_stream=on_capture_stream,
         )
         self.on_multi_step_decode_end(self.max_num_reqs)
 

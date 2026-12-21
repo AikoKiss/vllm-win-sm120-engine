@@ -11,6 +11,7 @@ they're used in every process. Custom speculators are registered with
 `register_speculative_method`.
 """
 
+import os
 from typing import TYPE_CHECKING, Any, ClassVar, final, get_args
 
 from vllm.utils.import_utils import resolve_obj_by_qualname
@@ -188,6 +189,14 @@ class DraftModelSpeculatorConfig(SpeculatorConfig):
         draft_hf_overrides = SpeculativeConfig.compose_draft_hf_overrides(
             target.hf_overrides, cls.transformers_backend_hf_overrides(spec)
         )
+        draft_config_format = target.config_format
+        if (
+            draft_config_format == "mistral"
+            and os.path.isdir(spec.model)
+            and not os.path.exists(os.path.join(spec.model, "params.json"))
+            and os.path.exists(os.path.join(spec.model, "config.json"))
+        ):
+            draft_config_format = "hf"
         spec.draft_model_config = ModelConfig(
             model=spec.model,
             runner="draft",
@@ -207,7 +216,7 @@ class DraftModelSpeculatorConfig(SpeculatorConfig):
             enforce_eager=target.enforce_eager,
             max_logprobs=target.max_logprobs,
             hf_overrides=draft_hf_overrides,
-            config_format=target.config_format,
+            config_format=draft_config_format,
         )
 
         config_cls = _resolve_checkpoint_config_class(spec, cls)

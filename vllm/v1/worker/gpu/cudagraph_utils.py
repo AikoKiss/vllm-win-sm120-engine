@@ -4,7 +4,7 @@ import gc
 import itertools
 from collections import defaultdict
 from collections.abc import Callable, Hashable, Iterable, Mapping, Sequence
-from contextlib import ExitStack
+from contextlib import AbstractContextManager, ExitStack
 from dataclasses import dataclass, replace
 from itertools import groupby, product
 from typing import TYPE_CHECKING, Any, NamedTuple, Protocol
@@ -462,6 +462,9 @@ class CudaGraphManager:
         create_forward_fn: CreateForwardFn,
         progress_bar_desc: str = "Capturing CUDA graphs",
         stream: torch.cuda.Stream | None = None,
+        on_capture_stream: (
+            Callable[[torch.cuda.Stream], AbstractContextManager[None]] | None
+        ) = None,
     ) -> None:
         """Capture CUDA graphs.
 
@@ -473,10 +476,15 @@ class CudaGraphManager:
                 metadata during warmup.
             progress_bar_desc: Description shown on the capture progress bar.
             stream: Capture on this stream instead of a new one.
+            on_capture_stream: Optional context manager factory invoked with
+                the capture stream (e.g., to enable persisting L2 cache windows
+                for MTP draft graphs only).
 
         """
         with graph_capture(self.device, stream) as context, ExitStack() as stack:
             self.capture_stream = context.stream
+            if on_capture_stream is not None:
+                stack.enter_context(on_capture_stream(self.capture_stream))
             if self.ubatch_runner is not None:
                 # Join parked threads on failure to avoid blocking later captures.
                 stack.callback(self.ubatch_runner.abort_pending_run)

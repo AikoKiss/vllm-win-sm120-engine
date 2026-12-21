@@ -16,12 +16,13 @@ def main() -> None:
     # hits free=0 and spills VRAM allocations to Shared System RAM over PCIe.
     os.environ.setdefault(
         "PYTORCH_CUDA_ALLOC_CONF",
-        "garbage_collection_threshold:0.8,max_split_size_mb:128",
+        "garbage_collection_threshold:0.96,max_split_size_mb:512",
     )
+    os.environ.setdefault("VLLM_SPARSE_INDEXER_MAX_LOGITS_MB", "64")
 
     spec_config = {
         "method": "mtp",
-        "num_speculative_tokens": 3,
+        "num_speculative_tokens": 2,
     }
     comp_config = {
         "mode": 0,
@@ -53,7 +54,7 @@ def main() -> None:
         "--max-num-seqs",
         "16",
         "--max-num-batched-tokens",
-        "4096",
+        "8192",
         "--max-model-len",
         "1048576",
         "--reasoning-parser",
@@ -61,6 +62,8 @@ def main() -> None:
         "--enable-auto-tool-choice",
         "--tool-call-parser",
         "mistral",
+        "--override-generation-config",
+        json.dumps({"temperature": 1.0, "top_p": 1.0, "min_p": 0.005}),
         "--speculative-config",
         json.dumps(spec_config),
         "--compilation-config",

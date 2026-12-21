@@ -60,6 +60,11 @@ from vllm.models.mistral.mistral_large5.nvidia.gdp_log_decay import (
     bounded_log_decay,
 )
 from vllm.models.mistral.mistral_large5.nvidia.sp_residual import call_row_parallel
+from vllm.models.mistral.mistral_large5.nvidia.bf16_c12 import (
+    bf16_c12_linear,
+    is_bf16_c12_compressed,
+    maybe_enable_bf16_c12,
+)
 from vllm.platforms import current_platform
 from vllm.third_party.flash_linear_attention.ops import (
     chunk_gated_delta_rule,
@@ -891,6 +896,8 @@ class MistralGDPAttention(GatedDeltaNetAttention):
             quant_config=quant_config,
             prefix=f"{prefix}.o_proj",
         )
+        maybe_enable_bf16_c12(self.wqkv_gate, max_gemv_m=16)
+        maybe_enable_bf16_c12(self.o_proj, max_gemv_m=8)
 
         # The checkpoint's q_conv1d, k_conv1d and v_conv1d, stacked like the q, k
         # and v that the convolution runs over.
@@ -1679,6 +1686,40 @@ class MistralGDPAttention(GatedDeltaNetAttention):
                 Hh,
                 NULL_BLOCK_ID,
             )
+            scan_max_t = int(os.getenv("VLLM_SM120_GDP_SCAN_MAX_T", "384"))
+            if (
+                Hh == 3
+                and T <= scan_max_t
+                and ssm_state.dtype == torch.float32
+                and ssm_state.stride(3) == 1
+                and (ssm_state.stride(2) % 4 == 0)
+                and output.is_contiguous()
+                and hasattr(torch.ops._C, "gdp_prefill_scan_sm120")
+                and os.getenv("VLLM_SM120_GDP_PREFILL_SCAN", "1") != "0"
+            ):
+                ws_needed = T * H * 8
+                ws_rec = getattr(self, "_gdp_scan_ws", None)
+                if ws_rec is None or ws_rec.numel() < ws_needed:
+                    ws_rec = torch.empty(
+                        (ws_needed,), dtype=torch.float32, device=mixed_qkv.device
+                    )
+                    self._gdp_scan_ws = ws_rec
+                torch.ops._C.gdp_prefill_scan_sm120(
+                    output,
+                    ssm_state,
+                    ws_rec,
+                    q_norm,
+                    k_exp,
+                    v_exp,
+                    g_exp,
+                    beta_exp,
+                    prefill_starts_c,
+                    prefill_indices_c,
+                    prefill_has_state_c,
+                    NULL_BLOCK_ID,
+                    16,
+                )
+                return
             initial_state = torch.where(
                 prefill_has_state_c.view(-1, 1, 1, 1),
                 ssm_state[prefill_indices_c],
@@ -1821,7 +1862,44 @@ class MistralGDPAttention(GatedDeltaNetAttention):
         """Gated DeltaNet reads no positions. `qkv_gate_input` is wqkv_gate's input:
         hidden_states, or the same tensor pre-quantized."""
         del positions
-        qkv_gate, _ = self.wqkv_gate(qkv_gate_input)
+        if (
+            self.tp_size == 1
+            and isinstance(qkv_gate_input, torch.Tensor)
+            and is_bf16_c12_compressed(self.wqkv_gate)
+        ):
+            qkv_gate = bf16_c12_linear(self.wqkv_gate, qkv_gate_input, max_gemv_m=16)
+        elif (
+            self.tp_size == 1
+            and isinstance(qkv_gate_input, torch.Tensor)
+            and qkv_gate_input.is_cuda
+            and qkv_gate_input.ndim == 2
+            and 1 <= qkv_gate_input.shape[0] <= 6
+            and qkv_gate_input.dtype == torch.bfloat16
+            and qkv_gate_input.shape[1] % 8 == 0
+            and os.getenv("VLLM_SM120_GDP_QKV_GEMV", "1") != "0"
+            and os.getenv("VLLM_SM120_BF16_GEMV", "1") != "0"
+            and current_platform.has_device_capability(89)
+            and hasattr(torch.ops._C, "bf16_w16a16_gemv_sm120")
+            and not isinstance(self.wqkv_gate, BaseLayerWithLoRA)
+            and getattr(self.wqkv_gate, "bias", None) is None
+            and isinstance(
+                getattr(self.wqkv_gate, "quant_method", None), UnquantizedLinearMethod
+            )
+            and getattr(self.wqkv_gate, "weight", None) is not None
+            and self.wqkv_gate.weight.dtype == torch.bfloat16
+            and self.wqkv_gate.weight.is_contiguous()
+        ):
+            qi_c = qkv_gate_input.contiguous()
+            qkv_gate = torch.empty(
+                (qi_c.shape[0], self.wqkv_gate.weight.shape[0]),
+                dtype=torch.bfloat16,
+                device=qi_c.device,
+            )
+            torch.ops._C.bf16_w16a16_gemv_sm120(
+                qkv_gate, qi_c, self.wqkv_gate.weight, False
+            )
+        else:
+            qkv_gate, _ = self.wqkv_gate(qkv_gate_input)
         mixed_qkv, gate = qkv_gate.split(
             [
                 (self.q_dim + self.k_dim + self.v_dim) // self.tp_size,
@@ -1879,11 +1957,13 @@ class MistralGDPAttention(GatedDeltaNetAttention):
             o_in = normed_out
         else:
             o_in = self.o_norm(output, gate)
+        if self.tp_size == 1 and is_bf16_c12_compressed(self.o_proj):
+            return bf16_c12_linear(self.o_proj, o_in, max_gemv_m=8)
         if (
             self.tp_size == 1
             and o_in.is_cuda
             and o_in.ndim == 2
-            and 1 <= o_in.shape[0] <= 4
+            and 1 <= o_in.shape[0] <= 2
             and o_in.dtype == torch.bfloat16
             and o_in.shape[1] % 8 == 0
             and os.getenv("VLLM_SM120_BF16_GEMV", "1") != "0"

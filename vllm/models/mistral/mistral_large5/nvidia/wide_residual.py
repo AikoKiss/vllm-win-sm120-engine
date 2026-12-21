@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Wide residual streams for ML5: fused write + read + RMSNorm (+ MXFP8 quant)."""
 
+import os
 from typing import NamedTuple, Protocol
 
 import torch
@@ -357,7 +358,57 @@ def _fused_wide_write_read_rms_norm(
             update.shape,
             update.stride(),
         )
-    else:
+    if (
+        1 <= num_tokens <= 16
+        and num_streams == 3
+        and hidden_size == 3072
+        and streams.dtype == torch.bfloat16
+        and weight.dtype == torch.bfloat16
+        and weight2.dtype == torch.bfloat16
+        and not quantize
+        and not quantize2
+        and store_normed
+        and (not read2 or store_normed2)
+        and read_logit.dtype == torch.float32
+        and (not read2 or read_logit2.dtype == torch.float32)
+        and (
+            not write
+            or (
+                update.dtype == torch.bfloat16
+                and write_logit is not None
+                and retention_logit is not None
+                and write_logit.dtype == torch.float32
+                and retention_logit.dtype == torch.float32
+                and (extra_update is None or extra_update.dtype == torch.bfloat16)
+                and update.stride(0) % 8 == 0
+                and (extra_update is None or extra_update.stride(0) % 8 == 0)
+            )
+        )
+        and streams.stride(0) % 8 == 0
+        and out.stride(0) % 8 == 0
+        and (not read2 or out2.stride(0) % 8 == 0)
+        and hasattr(torch.ops._C, "wide_write_read_rms_norm_sm120")
+        and os.getenv("VLLM_SM120_CUDA_WIDE_RES", "0") != "0"
+    ):
+        torch.ops._C.wide_write_read_rms_norm_sm120(
+            new_streams,
+            out,
+            out2,
+            streams,
+            update if write else None,
+            extra_update if write else None,
+            write_logit if write else None,
+            retention_logit if write else None,
+            float(max_forget),
+            read_logit,
+            weight,
+            float(eps),
+            read_logit2 if read2 else None,
+            weight2 if read2 else None,
+            float(eps2),
+        )
+        return outputs
+    if update is None:
         update = streams
     if extra_update is not None:
         assert extra_update.shape == update.shape and extra_update.stride(1) == 1, (
@@ -529,8 +580,9 @@ def wide_reads(
     # On SM120 Blackwell, small decode/MTP batches (M <= 8) are 2-6x faster
     # running exact BF16 W8A16 GEMV directly (skipping FP8 quant + 128-row
     # swizzled scale padding and avoiding activation quantization loss).
+    w8a16_max_m = int(os.getenv("VLLM_SM120_W8A16_MAX_M", "4"))
     prefer_sm120_gemv = (
-        1 <= streams.shape[0] <= 8
+        1 <= streams.shape[0] <= w8a16_max_m
         and current_platform.is_device_capability_family(120)
         and hasattr(torch.ops._C, "mxfp8_w8a16_gemv_sm120")
     )

@@ -33,6 +33,18 @@ __device__ __forceinline__ uint4 ld_global_cs_u4(const uint4* ptr) {
 #endif
 }
 
+__device__ __forceinline__ uint4 ld_global_ca_u4(const uint4* ptr) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+  uint4 v;
+  asm volatile("ld.global.ca.v4.u32 {%0, %1, %2, %3}, [%4];"
+               : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+               : "l"(ptr));
+  return v;
+#else
+  return *ptr;
+#endif
+}
+
 __device__ __forceinline__ uint32_t ld_global_cs_u32(const uint32_t* ptr) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
   uint32_t v;

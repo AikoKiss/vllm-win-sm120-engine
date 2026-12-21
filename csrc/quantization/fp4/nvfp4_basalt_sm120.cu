@@ -726,6 +726,8 @@ STABLE_TORCH_LIBRARY_IMPL(_C, CUDA, m) {
          TORCH_BOX(&clamped_relu2_mxfp8_quantize_swizzled_sm120));
   m.impl("moe_count_sort_meta_sm120",
          TORCH_BOX(&moe_count_sort_meta_sm120));
+  m.impl("moe_weighted_gather_rmsnorm_sm120",
+         TORCH_BOX(&moe_weighted_gather_rmsnorm_sm120));
   m.impl("gdp_conv1d_prep_prefill_sm120",
          TORCH_BOX(&gdp_conv1d_prep_prefill_sm120));
   m.impl("mxfp8_w8a16_gemv_sm120", TORCH_BOX(&mxfp8_w8a16_gemv_sm120));
@@ -735,4 +737,20 @@ STABLE_TORCH_LIBRARY_IMPL(_C, CUDA, m) {
          TORCH_BOX(&fp8_paged_mqa_logits_sm120));
   m.impl("sparse_mqa_fp8_decode_sm120",
          TORCH_BOX(&sparse_mqa_fp8_decode_sm120));
+  m.impl("wide_write_read_rms_norm_sm120",
+         TORCH_BOX(&wide_write_read_rms_norm_sm120));
+  m.impl("bf16_c12_encode_sm120", TORCH_BOX(&bf16_c12_encode_sm120));
+  m.impl("bf16_c12_decode_sm120", TORCH_BOX(&bf16_c12_decode_sm120));
+  m.impl("bf16_c12_gemv_sm120", TORCH_BOX(&bf16_c12_gemv_sm120));
+  m.impl("bf16_c12_dual_gemv_sm120", TORCH_BOX(&bf16_c12_dual_gemv_sm120));
+  m.impl("gdp_prefill_scan_sm120", TORCH_BOX(&gdp_prefill_scan_sm120));
+}
+
+STABLE_TORCH_LIBRARY_IMPL(_C, CompositeExplicitAutograd, m) {
+  m.impl("l2_persist_max_bytes_sm120",
+         TORCH_BOX(&l2_persist_max_bytes_sm120));
+  m.impl("l2_persist_set_limit_sm120",
+         TORCH_BOX(&l2_persist_set_limit_sm120));
+  m.impl("l2_persist_set_stream_window_sm120",
+         TORCH_BOX(&l2_persist_set_stream_window_sm120));
 }

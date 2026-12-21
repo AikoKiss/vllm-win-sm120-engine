@@ -49,9 +49,11 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
     VocabParallelEmbedding,
 )
 from vllm.model_executor.models.interfaces import (
+    EagleModelMixin,
     HasInnerState,
     IsHybrid,
     MixtureOfExperts,
+    SupportsEagle3,
     SupportsMambaPrefixCaching,
     SupportsPP,
 )
@@ -76,6 +78,7 @@ from vllm.models.mistral.common.layer_pattern import (
 )
 from vllm.models.mistral.mistral_large5.nvidia.abliteration import (
     maybe_create_ml5_abliterator,
+    maybe_create_ml5_heal_patcher,
 )
 from vllm.models.mistral.mistral_large5.nvidia.all_reduce_wide_residual import (
     is_fused_allreduce_wide_residual_enabled,
@@ -711,7 +714,7 @@ class MistralLarge5DecoderLayer(nn.Module):
 
 
 @support_torch_compile
-class MistralLarge5Model(nn.Module):
+class MistralLarge5Model(nn.Module, EagleModelMixin):
     """ML5 decoder trunk with wide-residual streams and hybrid GDP/DSA blocks."""
 
     sp_residual: SPResidual | None = None
@@ -719,6 +722,11 @@ class MistralLarge5Model(nn.Module):
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         super().__init__()
         config = vllm_config.model_config.hf_text_config
+        _idx_topk_env = os.getenv("VLLM_ML5_INDEX_TOPK", "").strip()
+        if _idx_topk_env:
+            _idx_topk_val = int(_idx_topk_env)
+            if _idx_topk_val > 0 and getattr(config, "index_topk", None) is not None:
+                config.index_topk = _idx_topk_val
         self.config = config
         self.layer_specs = get_ml5_layer_specs(config)
         self.num_residual_streams = config.num_residual_streams
@@ -805,6 +813,192 @@ class MistralLarge5Model(nn.Module):
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.embed_tokens(input_ids)
 
+    def _ml5_stream_read_weights(self, idx: int) -> torch.Tensor:
+        if idx < self.end_layer - 1:
+            next_layer = cast(MistralLarge5DecoderLayer, self.layers[idx + 1])
+            w = torch.sigmoid(next_layer.attention_wide_residual.read_logit.float())
+        else:
+            w = torch.sigmoid(self.wide_residual_readout.read_logit.float())
+        return w / w.sum().clamp_min(1e-8)
+
+    def _ml5_ensure_heal_hooks(
+        self, role: str, capture_b39: bool, joint: bool, b_start: int, b_end: int
+    ) -> None:
+        cfg_key = (role, capture_b39, joint, b_start, b_end)
+        if getattr(self, "_ml5_heal_hooks_registered", None) == cfg_key:
+            return
+        for h in getattr(self, "_ml5_heal_handles", []):
+            h.remove()
+        self._ml5_heal_handles: list = []
+        self._ml5_heal_inputs: dict[int, torch.Tensor] = {}
+        self._ml5_heal_attn_inputs: dict[int, torch.Tensor] = {}
+        self._ml5_heal_b39_x: torch.Tensor | None = None
+        if role == "strip":
+            lo = max(b_start, self.start_layer)
+            hi = min(b_end + 1, self.end_layer)
+            for idx in range(lo, hi):
+                layer = cast(MistralLarge5DecoderLayer, self.layers[idx])
+                if isinstance(layer.mlp, MistralLatentMoE):
+                    def _make_moe_hook(b_idx: int):
+                        def _hook(_m, inputs):
+                            x = inputs[0]
+                            if isinstance(x, torch.Tensor):
+                                self._ml5_heal_inputs[b_idx] = x.detach()
+                            elif hasattr(x, "data"):
+                                self._ml5_heal_inputs[b_idx] = x.data.detach()
+                        return _hook
+                    self._ml5_heal_handles.append(
+                        layer.mlp.routed_expert_up_proj.register_forward_pre_hook(_make_moe_hook(idx))
+                    )
+                if joint and isinstance(layer.self_attn, MistralGDPAttention):
+                    def _make_attn_hook(b_idx: int):
+                        def _hook(_m, inputs):
+                            x = inputs[0]
+                            if isinstance(x, torch.Tensor):
+                                self._ml5_heal_attn_inputs[b_idx] = x.detach()
+                            elif hasattr(x, "data"):
+                                self._ml5_heal_attn_inputs[b_idx] = x.data.detach()
+                        return _hook
+                    self._ml5_heal_handles.append(
+                        layer.self_attn.o_proj.register_forward_pre_hook(_make_attn_hook(idx))
+                    )
+                elif (not joint) and layer.mlp is None:
+                    def _make_gdp_hook(b_idx: int):
+                        def _hook(_m, inputs):
+                            x = inputs[0]
+                            if isinstance(x, torch.Tensor):
+                                self._ml5_heal_inputs[b_idx] = x.detach()
+                            elif hasattr(x, "data"):
+                                self._ml5_heal_inputs[b_idx] = x.data.detach()
+                        return _hook
+                    self._ml5_heal_handles.append(
+                        layer.self_attn.o_proj.register_forward_pre_hook(_make_gdp_hook(idx))
+                    )
+            if capture_b39 and self.end_layer > 39:
+                layer39 = cast(MistralLarge5DecoderLayer, self.layers[39])
+
+                def _b39_hook(_m, inputs):
+                    x = inputs[0]
+                    if isinstance(x, torch.Tensor):
+                        self._ml5_heal_b39_x = x.detach()
+                self._ml5_heal_handles.append(
+                    layer39.mlp.w2.register_forward_pre_hook(_b39_hook)
+                )
+        self._ml5_heal_hooks_registered = cfg_key
+
+    def _ml5_handle_heal_reset(
+        self, heal_dir: str, role: str, capture_b39: bool, joint: bool
+    ) -> None:
+        self._ml5_heal_stock_lists: dict[int, list[torch.Tensor]] = {}
+        self._ml5_heal_seq_lens: list[int] = []
+        self._ml5_heal_G: dict[int, torch.Tensor] = {}
+        self._ml5_heal_R: dict[int, torch.Tensor] = {}
+        self._ml5_heal_role_id: dict[int, int] = {}
+        self._ml5_heal_stock_D: dict[int, torch.Tensor] = {}
+        self._ml5_heal_offset = 0
+        self._ml5_heal_total_tokens = 0
+        self._ml5_heal_b39_x_list: list[torch.Tensor] = []
+        self._ml5_heal_b39_h_list: list[torch.Tensor] = []
+        self._ml5_heal_b39_keep_lens: list[int] = []
+        self._ml5_heal_b39_alpha: torch.Tensor | None = None
+        if role == "strip" and not capture_b39:
+            from safetensors.torch import load_file
+
+            fname = "stock_deltas_raw.safetensors" if joint else "stock_deltas.safetensors"
+            stock_path = os.path.join(heal_dir, fname)
+            raw = load_file(stock_path, device="cpu")
+            for k, v in raw.items():
+                if k.startswith("D."):
+                    self._ml5_heal_stock_D[int(k.split(".", 1)[1])] = v
+            self._ml5_heal_expected_tokens = int(raw["meta.seq_lens"].sum().item())
+            logger.info(
+                "ML5 heal capture (strip, joint=%s): loaded %s with %d blocks, %d expected tokens",
+                joint,
+                fname,
+                len(self._ml5_heal_stock_D),
+                self._ml5_heal_expected_tokens,
+            )
+        self._ml5_heal_active = True
+
+    def _ml5_handle_heal_save(
+        self, heal_dir: str, role: str, capture_b39: bool, joint: bool, b_start: int, b_end: int
+    ) -> None:
+        from safetensors.torch import save_file
+
+        os.makedirs(heal_dir, exist_ok=True)
+        if role == "stock":
+            payload: dict[str, torch.Tensor] = {}
+            for b_idx, chunks in sorted(self._ml5_heal_stock_lists.items()):
+                payload[f"D.{b_idx}"] = torch.cat(chunks, dim=0).contiguous()
+            payload["meta.seq_lens"] = torch.tensor(
+                self._ml5_heal_seq_lens, dtype=torch.int64
+            )
+            fname = "stock_deltas_raw.safetensors" if joint else "stock_deltas.safetensors"
+            out_path = os.path.join(heal_dir, fname)
+            save_file(payload, out_path)
+            logger.info(
+                "ML5 heal capture (stock, joint=%s): saved %s (%d blocks, %d seqs, %d tokens)",
+                joint,
+                out_path,
+                len(self._ml5_heal_stock_lists),
+                len(self._ml5_heal_seq_lens),
+                sum(self._ml5_heal_seq_lens),
+            )
+        elif role == "strip":
+            if capture_b39:
+                assert self._ml5_heal_b39_x_list, "No block-39 tokens captured!"
+                assert self._ml5_heal_b39_alpha is not None
+                b39_payload = {
+                    "x71": torch.cat(self._ml5_heal_b39_x_list, dim=0).contiguous(),
+                    "h_base": torch.cat(self._ml5_heal_b39_h_list, dim=0).contiguous(),
+                    "alpha": self._ml5_heal_b39_alpha.detach().to("cpu", dtype=torch.float32).reshape(1).contiguous(),
+                    "seq_lens": torch.tensor(self._ml5_heal_seq_lens, dtype=torch.int64),
+                    "keep_lens": torch.tensor(self._ml5_heal_b39_keep_lens, dtype=torch.int64),
+                }
+                out_b39 = os.path.join(heal_dir, "b39_capture.safetensors")
+                save_file(b39_payload, out_b39)
+                logger.info(
+                    "ML5 heal capture (strip b39): saved %s (%d seqs, %d kept tokens, x71=%s)",
+                    out_b39,
+                    len(self._ml5_heal_seq_lens),
+                    int(b39_payload["keep_lens"].sum().item()),
+                    tuple(b39_payload["x71"].shape),
+                )
+            else:
+                expected = getattr(self, "_ml5_heal_expected_tokens", -1)
+                assert self._ml5_heal_offset == expected, (
+                    f"Token alignment mismatch in strip capture: got {self._ml5_heal_offset}, expected {expected}"
+                )
+                payload = {}
+                id_key = "mode_id" if joint else "role_id"
+                for b_idx in sorted(self._ml5_heal_G):
+                    payload[f"G.{b_idx}"] = self._ml5_heal_G[b_idx].to("cpu", dtype=torch.float64).contiguous()
+                    payload[f"R.{b_idx}"] = self._ml5_heal_R[b_idx].to("cpu", dtype=torch.float64).contiguous()
+                    payload[f"{id_key}.{b_idx}"] = torch.tensor(
+                        [self._ml5_heal_role_id[b_idx]], dtype=torch.int64
+                    )
+                payload["meta.tokens"] = torch.tensor(
+                    [self._ml5_heal_offset], dtype=torch.int64
+                )
+                payload["meta.seq_lens"] = torch.tensor(
+                    self._ml5_heal_seq_lens, dtype=torch.int64
+                )
+                fname = (
+                    f"strip_stats_joint_b{b_start}_{b_end}.safetensors"
+                    if joint
+                    else "strip_stats.safetensors"
+                )
+                out_stats = os.path.join(heal_dir, fname)
+                save_file(payload, out_stats)
+                logger.info(
+                    "ML5 heal capture (strip stats, joint=%s): saved %s (%d blocks, %d tokens)",
+                    joint,
+                    out_stats,
+                    len(self._ml5_heal_G),
+                    self._ml5_heal_offset,
+                )
+        self._ml5_heal_active = False
+
     def forward(
         self,
         input_ids: torch.Tensor | None,
@@ -854,25 +1048,299 @@ class MistralLarge5Model(nn.Module):
                 except OSError:
                     pass
 
+        heal_dir = os.getenv("VLLM_ML5_HEAL_CAPTURE_DIR", "").strip()
+        heal_role = os.getenv("VLLM_ML5_HEAL_CAPTURE_ROLE", "").strip()
+        capture_b39 = os.getenv("VLLM_ML5_HEAL_CAPTURE_B39", "0").strip() == "1"
+        heal_joint = os.getenv("VLLM_ML5_HEAL_JOINT", "0").strip() == "1"
+        heal_b_start = int(os.getenv("VLLM_ML5_HEAL_BLOCK_START", "8"))
+        heal_b_end = int(os.getenv("VLLM_ML5_HEAL_BLOCK_END", "39" if heal_joint else "37"))
+        heal_enabled = bool(heal_dir) and heal_role in ("stock", "strip") and num_tokens > 8
+        do_heal_step = False
+        if heal_enabled:
+            self._ml5_ensure_heal_hooks(heal_role, capture_b39, heal_joint, heal_b_start, heal_b_end)
+            reset_flag = os.path.join(heal_dir, f"{heal_role}.reset")
+            save_flag = os.path.join(heal_dir, f"{heal_role}.save")
+            if os.path.exists(reset_flag):
+                self._ml5_handle_heal_reset(heal_dir, heal_role, capture_b39, heal_joint)
+                try:
+                    os.remove(reset_flag)
+                except OSError:
+                    pass
+                do_heal_step = False
+            elif os.path.exists(save_flag):
+                self._ml5_handle_heal_save(heal_dir, heal_role, capture_b39, heal_joint, heal_b_start, heal_b_end)
+                try:
+                    os.remove(save_flag)
+                except OSError:
+                    pass
+                do_heal_step = False
+            else:
+                do_heal_step = bool(getattr(self, "_ml5_heal_active", False))
+            if do_heal_step:
+                self._ml5_heal_inputs.clear()
+                self._ml5_heal_attn_inputs.clear()
+                self._ml5_heal_b39_x = None
+
+        think_mean_path = os.getenv("VLLM_ML5_CAPTURE_THINK_MEAN_PATH", "").strip()
+        think_enabled = bool(think_mean_path) and num_tokens > 8
+        do_think_step = False
+        think_mask: torch.Tensor | None = None
+        if think_enabled:
+            t_reset = think_mean_path + ".reset"
+            t_save = think_mean_path + ".save"
+            t_mask = think_mean_path + ".mask"
+            if os.path.exists(t_reset):
+                self._ml5_think_sum: dict[int, torch.Tensor] = {}
+                self._ml5_think_tokens = 0
+                self._ml5_think_active = True
+                try:
+                    os.remove(t_reset)
+                except OSError:
+                    pass
+                try:
+                    if os.path.exists(t_mask):
+                        os.remove(t_mask)
+                except OSError:
+                    pass
+            elif os.path.exists(t_save):
+                from safetensors.torch import save_file
+
+                cnt = max(int(getattr(self, "_ml5_think_tokens", 0)), 1)
+                t_payload = {
+                    f"M.{k}": (v / cnt).to("cpu", dtype=torch.float64).contiguous()
+                    for k, v in getattr(self, "_ml5_think_sum", {}).items()
+                }
+                t_payload["meta.tokens"] = torch.tensor(
+                    [int(getattr(self, "_ml5_think_tokens", 0))], dtype=torch.int64
+                )
+                save_file(t_payload, think_mean_path)
+                self._ml5_think_active = False
+                try:
+                    os.remove(t_save)
+                except OSError:
+                    pass
+            else:
+                do_think_step = bool(getattr(self, "_ml5_think_active", False))
+            if do_think_step:
+                mask_list: list[bool] | None = None
+                if os.path.exists(t_mask):
+                    import json as _json
+                    with open(t_mask, encoding="utf-8") as _mf:
+                        raw_m = _json.load(_mf)
+                    try:
+                        os.remove(t_mask)
+                    except OSError:
+                        pass
+                    if len(raw_m) == int(num_tokens):
+                        mask_list = [bool(x) for x in raw_m]
+                elif input_ids is not None:
+                    ids_flat = input_ids.reshape(-1).detach().to("cpu").tolist()
+                    mask_list = [False] * len(ids_flat)
+                    in_think = False
+                    for ti, tid in enumerate(ids_flat):
+                        if tid == 34:  # [THINK]
+                            in_think = True
+                            continue
+                        if tid == 35:  # [/THINK]
+                            in_think = False
+                            continue
+                        if in_think:
+                            mask_list[ti] = True
+                if mask_list and any(mask_list):
+                    think_mask = torch.tensor(mask_list, dtype=torch.bool, device=residual_streams.device)
+                    self._ml5_think_tokens += int(sum(mask_list))
+                else:
+                    do_think_step = False
+
+        capture_taps_dir = os.getenv("VLLM_ML5_CAPTURE_DFLASH_TAPS_DIR", "").strip()
+        capture_taps = bool(capture_taps_dir) and num_tokens > 8
+        do_tap_step = False
+        if capture_taps:
+            taps_reset = os.path.join(capture_taps_dir, ".reset")
+            taps_stop = os.path.join(capture_taps_dir, ".stop")
+            if os.path.exists(taps_reset):
+                self._ml5_tap_counter = 0
+                self._ml5_tap_active = True
+                try:
+                    os.remove(taps_reset)
+                except OSError:
+                    pass
+            elif os.path.exists(taps_stop):
+                self._ml5_tap_active = False
+                try:
+                    os.remove(taps_stop)
+                except OSError:
+                    pass
+            else:
+                do_tap_step = bool(getattr(self, "_ml5_tap_active", False))
+
+        cap_b_end = int(os.getenv("VLLM_ML5_CAPTURE_BLOCK_END", "35")) if (capture_cov or think_enabled) else 35
+        aux_hidden_states: list[torch.Tensor] = []
+        collect_aux = bool(self.aux_hidden_state_layers)
         for idx in range(self.start_layer, self.end_layer):
-            layer = self.layers[idx]
+            layer = cast(MistralLarge5DecoderLayer, self.layers[idx])
+            track_delta = (
+                do_heal_step
+                and heal_b_start <= idx <= heal_b_end
+                and not (heal_role == "strip" and capture_b39)
+            )
+            pre_streams = residual_streams.detach() if track_delta else None
             residual_streams, block_input = layer(
                 positions, residual_streams, block_input
             )
-            if capture_cov and 8 <= idx <= 35:
+            if collect_aux and (idx + 1) in self.aux_hidden_state_layers:
+                if block_input is not None and block_input[0][0] is not None:
+                    tap = block_input[0][0]
+                elif idx < self.end_layer - 1:
+                    next_layer = cast(MistralLarge5DecoderLayer, self.layers[idx + 1])
+                    tap = next_layer.attention_wide_residual.read_normed(
+                        residual_streams, next_layer.input_layernorm
+                    )
+                else:
+                    tap = self.wide_residual_readout.read_normed(
+                        residual_streams, self.norm
+                    )
+                aux_hidden_states.append(tap)
+            if track_delta and pre_streams is not None:
+                T_cur = int(num_tokens)
+                H_dim = self.config.hidden_size
+                w_read = self._ml5_stream_read_weights(idx)
+                ret_attn = 1.0 - layer.attention_wide_residual.max_forget * torch.sigmoid(
+                    -layer.attention_wide_residual.retention_logit.float()
+                )
+                if layer.ffn_wide_residual is not None:
+                    ret_ffn = 1.0 - layer.ffn_wide_residual.max_forget * torch.sigmoid(
+                        -layer.ffn_wide_residual.retention_logit.float()
+                    )
+                    ret_tot = ret_attn * ret_ffn
+                    write_ffn = 2.0 * torch.sigmoid(
+                        layer.ffn_wide_residual.write_logit.float()
+                    )
+                    write_attn = 2.0 * torch.sigmoid(
+                        layer.attention_wide_residual.write_logit.float()
+                    )
+                    alpha_ffn = (w_read * write_ffn).sum().clamp_min(1e-6)
+                    alpha_attn = (w_read * ret_ffn * write_attn).sum().clamp_min(1e-6)
+                else:
+                    ret_tot = ret_attn
+                    write_attn = 2.0 * torch.sigmoid(
+                        layer.attention_wide_residual.write_logit.float()
+                    )
+                    alpha_ffn = (w_read * write_attn).sum().clamp_min(1e-6)
+                    alpha_attn = alpha_ffn
+
+                delta_s = (
+                    residual_streams.detach().view(T_cur, self.num_residual_streams, H_dim).float()
+                    - pre_streams.view(T_cur, self.num_residual_streams, H_dim).float()
+                    * ret_tot[None, :, None]
+                )
+                delta_h_raw = (delta_s * w_read[None, :, None]).sum(dim=1)
+                if heal_role == "stock":
+                    store_h = delta_h_raw if heal_joint else (delta_h_raw / alpha_ffn)
+                    self._ml5_heal_stock_lists.setdefault(idx, []).append(
+                        store_h.to(torch.bfloat16).cpu()
+                    )
+                elif heal_role == "strip" and heal_joint:
+                    has_moe = idx in self._ml5_heal_inputs
+                    has_attn = idx in self._ml5_heal_attn_inputs
+                    if has_moe or has_attn:
+                        d_stock = self._ml5_heal_stock_D[idx][
+                            self._ml5_heal_offset : self._ml5_heal_offset + T_cur
+                        ].to(device=delta_h_raw.device, dtype=torch.float32)
+                        err = (d_stock - delta_h_raw).to(torch.float64)
+                        if has_moe and has_attn:
+                            xm = self._ml5_heal_inputs[idx].reshape(T_cur, -1).to(torch.float64)
+                            xa = self._ml5_heal_attn_inputs[idx].reshape(T_cur, -1).to(torch.float64)
+                            Z = torch.cat([xm * float(alpha_ffn.item()), xa * float(alpha_attn.item())], dim=-1)
+                            mode_id = 2
+                        elif has_moe:
+                            xm = self._ml5_heal_inputs[idx].reshape(T_cur, -1).to(torch.float64)
+                            Z = xm * float(alpha_ffn.item())
+                            mode_id = 0
+                        else:
+                            xa = self._ml5_heal_attn_inputs[idx].reshape(T_cur, -1).to(torch.float64)
+                            Z = xa * float(alpha_attn.item())
+                            mode_id = 1
+                        g_add = Z.transpose(0, 1) @ Z
+                        r_add = err.transpose(0, 1) @ Z
+                        if idx not in self._ml5_heal_G:
+                            self._ml5_heal_G[idx] = g_add.clone()
+                            self._ml5_heal_R[idx] = r_add.clone()
+                            self._ml5_heal_role_id[idx] = mode_id
+                        else:
+                            self._ml5_heal_G[idx].add_(g_add)
+                            self._ml5_heal_R[idx].add_(r_add)
+                elif heal_role == "strip" and idx in self._ml5_heal_inputs:
+                    delta_h = delta_h_raw / alpha_ffn
+                    x_in = self._ml5_heal_inputs[idx]
+                    d_stock = self._ml5_heal_stock_D[idx][
+                        self._ml5_heal_offset : self._ml5_heal_offset + T_cur
+                    ].to(device=delta_h.device, dtype=torch.float32)
+                    err = (d_stock - delta_h).to(torch.float64)
+                    x64 = x_in.reshape(T_cur, -1).to(torch.float64)
+                    g_add = x64.transpose(0, 1) @ x64
+                    r_add = err.transpose(0, 1) @ x64
+                    if idx not in self._ml5_heal_G:
+                        self._ml5_heal_G[idx] = g_add.clone()
+                        self._ml5_heal_R[idx] = r_add.clone()
+                        self._ml5_heal_role_id[idx] = (
+                            0 if isinstance(layer.mlp, MistralLatentMoE) else 1
+                        )
+                    else:
+                        self._ml5_heal_G[idx].add_(g_add)
+                        self._ml5_heal_R[idx].add_(r_add)
+
+            if do_think_step and think_mask is not None and 8 <= idx <= cap_b_end:
+                w_th = self._ml5_stream_read_weights(idx)
+                h_th = (
+                    residual_streams.detach()
+                    .view(-1, self.num_residual_streams, self.config.hidden_size)
+                    .float()
+                    * w_th[None, :, None]
+                ).sum(dim=1)
+                s_vec = h_th[think_mask].to(torch.float64).sum(dim=0)
+                prev_t = self._ml5_think_sum.get(idx)
+                if prev_t is None:
+                    self._ml5_think_sum[idx] = s_vec.detach().clone()
+                else:
+                    prev_t.add_(s_vec.detach())
+
+            if capture_cov and 8 <= idx <= cap_b_end:
+                w_cov = self._ml5_stream_read_weights(idx)
                 h = (
                     residual_streams.view(
                         -1, self.num_residual_streams, self.config.hidden_size
-                    )
-                    .mean(dim=1)
-                    .float()
-                )
+                    ).float()
+                    * w_cov[None, :, None]
+                ).sum(dim=1)
                 gram = h.transpose(0, 1) @ h
                 prev = self._ml5_cov_accum.get(idx)
                 if prev is None:
                     self._ml5_cov_accum[idx] = gram.detach().clone()
                 else:
                     prev.add_(gram.detach())
+
+        if do_heal_step:
+            T_cur = int(num_tokens)
+            self._ml5_heal_seq_lens.append(T_cur)
+            if heal_role == "strip" and capture_b39:
+                assert self._ml5_heal_b39_x is not None, (
+                    "b39 pre-hook did not fire; ensure VLLM_SM120_FUSED_MLP_ACT_QUANT=0 and --enforce-eager"
+                )
+                k_keep = min(T_cur, 64)
+                x_slice = self._ml5_heal_b39_x.reshape(T_cur, -1)[-k_keep:].to(torch.bfloat16).cpu()
+                h_base_39 = self.wide_residual_readout.read(residual_streams.detach()).float()
+                h_slice = h_base_39[-k_keep:].to(torch.bfloat16).cpu()
+                if self._ml5_heal_b39_alpha is None:
+                    layer39 = cast(MistralLarge5DecoderLayer, self.layers[39])
+                    w_ro = torch.sigmoid(self.wide_residual_readout.read_logit.float())
+                    wr39 = 2.0 * torch.sigmoid(layer39.ffn_wide_residual.write_logit.float())
+                    self._ml5_heal_b39_alpha = (w_ro * wr39).sum().detach().clone()
+                self._ml5_heal_b39_x_list.append(x_slice)
+                self._ml5_heal_b39_h_list.append(h_slice)
+                self._ml5_heal_b39_keep_lens.append(k_keep)
+            elif heal_role == "strip":
+                self._ml5_heal_offset += T_cur
 
         if capture_cov:
             self._ml5_cov_tokens += int(num_tokens)
@@ -892,14 +1360,37 @@ class MistralLarge5Model(nn.Module):
                 except OSError:
                     pass
 
+        if do_tap_step and aux_hidden_states:
+            os.makedirs(capture_taps_dir, exist_ok=True)
+            tap_idx = int(getattr(self, "_ml5_tap_counter", 0))
+            self._ml5_tap_counter = tap_idx + 1
+            tap_payload: dict[str, object] = {
+                "num_tokens": int(num_tokens),
+                "taps": torch.stack(aux_hidden_states, dim=0)
+                .detach()
+                .to("cpu", dtype=torch.bfloat16)
+                .contiguous(),
+            }
+            if input_ids is not None:
+                tap_payload["input_ids"] = (
+                    input_ids.detach().to("cpu", dtype=torch.int32).contiguous()
+                )
+            torch.save(
+                tap_payload,
+                os.path.join(capture_taps_dir, f"seq_{tap_idx:05d}.pt"),
+            )
+
         if not get_pp_group().is_last_rank:
             return IntermediateTensors({"hidden_states": residual_streams})
 
         if block_input is not None:
             output = block_input[0][0]
             assert output is not None
-            return output
-        return self.wide_residual_readout.read_normed(residual_streams, self.norm)
+        else:
+            output = self.wide_residual_readout.read_normed(residual_streams, self.norm)
+        if collect_aux:
+            return output, aux_hidden_states
+        return output
 
 
 class MistralLarge5HybridState(HasInnerState, IsHybrid, SupportsMambaPrefixCaching):
@@ -1001,6 +1492,7 @@ def prepare_ml5_weights(
     pending_bf16_fp8_weights: dict[str, torch.Tensor] = {}
     pending_bf16_scales: dict[str, torch.Tensor] = {}
     abliterator = maybe_create_ml5_abliterator()
+    heal_patcher = maybe_create_ml5_heal_patcher()
 
     for raw_name, tensor in weights:
         mapped_name = map_name(raw_name)
@@ -1020,6 +1512,8 @@ def prepare_ml5_weights(
                     bf16_w = pending_bf16.pop(layer)
                     if abliterator is not None:
                         bf16_w, tensor = abliterator.maybe_apply(layer, bf16_w, tensor)
+                    if heal_patcher is not None:
+                        bf16_w, tensor = heal_patcher.maybe_apply(layer, bf16_w, tensor)
                     qweight, qscale = quantize_weight_to_mxfp8(bf16_w, tensor)
                     yield f"{layer}.weight", qweight
                     yield f"{layer}.weight_scale", qscale
@@ -1043,6 +1537,10 @@ def prepare_ml5_weights(
                         scale = pending_scales.pop(layer)
                         if abliterator is not None:
                             tensor, scale = abliterator.maybe_apply(
+                                layer, tensor, scale
+                            )
+                        if heal_patcher is not None:
+                            tensor, scale = heal_patcher.maybe_apply(
                                 layer, tensor, scale
                             )
                         qweight, qscale = quantize_weight_to_mxfp8(tensor, scale)
@@ -1097,6 +1595,8 @@ def prepare_ml5_weights(
                 already_bf16.add(layer)
                 if abliterator is not None:
                     tensor, _ = abliterator.maybe_apply(layer, tensor, None)
+                if heal_patcher is not None:
+                    tensor, _ = heal_patcher.maybe_apply(layer, tensor, None)
                 yield mapped_name, tensor
                 continue
 
@@ -1113,12 +1613,15 @@ def prepare_ml5_weights(
     )
     if abliterator is not None:
         abliterator.log_summary()
+    if heal_patcher is not None:
+        heal_patcher.log_summary()
 
 
 class MistralLarge5ForCausalLM(
     nn.Module,
     MistralLarge5HybridState,
     SupportsPP,
+    SupportsEagle3,
     MixtureOfExperts,
 ):
     """vLLM-native text CausalLM for Mistral Large 5."""
@@ -1134,6 +1637,11 @@ class MistralLarge5ForCausalLM(
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         super().__init__()
         config = vllm_config.model_config.hf_text_config
+        _idx_topk_env = os.getenv("VLLM_ML5_INDEX_TOPK", "").strip()
+        if _idx_topk_env:
+            _idx_topk_val = int(_idx_topk_env)
+            if _idx_topk_val > 0 and getattr(config, "index_topk", None) is not None:
+                config.index_topk = _idx_topk_val
         self.config = config
         self.quant_config = vllm_config.quant_config
         self.model = MistralLarge5Model(
@@ -1230,6 +1738,9 @@ class MistralLarge5ForCausalLM(
             layer.moe_config.num_experts = num_physical_experts
             layer.expert_map_manager.num_redundant_experts = self.num_redundant_experts
             layer.update_expert_map()
+
+    def get_eagle3_default_aux_hidden_state_layers(self) -> tuple[int, ...]:
+        return (1, 11, 20, 30, 40)
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.model.embed_input_ids(input_ids)

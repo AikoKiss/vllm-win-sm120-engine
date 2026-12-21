@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from collections.abc import Callable
+from contextlib import AbstractContextManager
 from dataclasses import dataclass, replace
 
 import torch
@@ -57,6 +58,9 @@ class SpeculatorCudaGraphManager(CudaGraphManager):
         progress_bar_desc: str = "Capturing CUDA graphs",
         specialize_spec_tokens: bool = False,
         slot_mappings_buffer: torch.Tensor | None = None,
+        on_capture_stream: (
+            Callable[[torch.cuda.Stream], AbstractContextManager[None]] | None
+        ) = None,
     ) -> None:
         if specialize_spec_tokens:
             speculative_config = self.vllm_config.speculative_config
@@ -116,4 +120,8 @@ class SpeculatorCudaGraphManager(CudaGraphManager):
                 **forward_kwargs,
             )
 
-        super().capture(create_forward_fn, progress_bar_desc)
+        super().capture(
+            create_forward_fn,
+            progress_bar_desc,
+            on_capture_stream=on_capture_stream,
+        )

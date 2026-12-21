@@ -1,6 +1,6 @@
 # Handoff — `vllm-win-sm120-engine` (Private Full-Source Fork)
 
-_Snapshot: 2026-12-18. See [README.md](README.md) for the full feature and benchmark summary._
+_Snapshot: 2026-12-21. See [README.md](README.md) for the full feature and benchmark summary._
 
 ## Git Remotes & Branching
 
@@ -55,8 +55,12 @@ uv pip install --python .\.venv\Scripts\python.exe --reinstall --no-deps .\dist\
 | `VLLM_WIN_BASALT_NVFP4` | `1` | `0` falls back to stock W4A4 CUTLASS NVFP4 paths for A/B checks. |
 | `VLLM_WIN_MTP_SCREENED_LM_HEAD` | `1` | Bit-exact INT8-screened BF16 `greedy_argmax` for MTP drafting (`0` to disable). |
 | `VLLM_MISTRAL_ROUTED_MOE_OVERLAP` | `1` (SM120) | Overlap routed MXFP4 MoE on a side CUDA stream with mixer + shared expert. |
-| `VLLM_SM120_MOE_GROUPED` | `1` | Expert-deduplicated grouped MXFP4 MoE for `2 <= M <= 32` (`0` for ungrouped). |
-| `VLLM_SM120_CUDA_SPARSE_MQA` | `1` | Native SM120a CUDA `fp8_ds_mla` SparseMQA decode kernel (`0` for Triton). |
+| `VLLM_SM120_MOE_GROUPED` | `1` | Expert-deduplicated grouped MXFP4 MoE for `2 <= M <= 64` (`0` for ungrouped). |
+| `VLLM_SM120_CUDA_SPARSE_MQA` | `0` | Optional native SM120a CUDA `fp8_ds_mla` SparseMQA decode kernel (Triton default). |
+| `VLLM_SM120_BF16_C12` | `1` | Lossless `bf16_c12_g256` weight compression & dual GEMVs (`0` to disable). |
+| `VLLM_SM120_DRAFT_LM_HEAD` | `had1bit` | Sparse draft LM head mode (`had1bit`, `mxfp4`, `int6`, or `int8`). |
+| `VLLM_SM120_TRIVIAL_SHORT_INDEXER` | `1` | Bypass DSA indexer gather/logits/top-k when `max_seqlen_k <= topk_tokens`. |
+| `VLLM_SPARSE_INDEXER_MAX_LOGITS_MB` | `64` | DSA sparse indexer prefill logits chunk budget in MiB. |
 | `VLLM_SM120_CUDA_INDEXER` | `0` | Optional scalar CUDA `H=4` indexer (Triton FP8 Tensor Core `tl.dot` is faster). |
 | `VLLM_PLE_IO_BACKEND` | — | `direct_gpu` (`dstorage_gpu` on WDDM, zero-copy `ioring_mt` on MCDM) or `auto`. |
 | `VLLM_PLE_DIRECT_SLAB_DIR(S)` | — | Slab dir or `;`-separated list for `striped` / `mirrored`. |

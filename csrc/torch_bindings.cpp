@@ -246,7 +246,29 @@ STABLE_TORCH_LIBRARY_FRAGMENT(_C, ops) {
       "    int null_block_id=0) -> ()");
   ops.def(
       "bf16_w16a16_gemv_sm120("
-      "    Tensor! out, Tensor x, Tensor weight, bool out_fp32=False) -> ()");
+      "    Tensor! out, Tensor x, Tensor weight, bool out_fp32=False,"
+      "    bool persist_l2=False) -> ()");
+  ops.def(
+      "bf16_c12_encode_sm120("
+      "    Tensor! out_c12, Tensor! fail_flag, Tensor weight_bf16) -> ()");
+  ops.def(
+      "bf16_c12_decode_sm120("
+      "    Tensor! out_bf16, Tensor w_c12, int K) -> ()");
+  ops.def(
+      "bf16_c12_gemv_sm120("
+      "    Tensor! out, Tensor x, Tensor w_c12, int K,"
+      "    bool out_fp32=False, bool persist_l2=False) -> ()");
+  ops.def(
+      "bf16_c12_dual_gemv_sm120("
+      "    Tensor! out0, Tensor! out1, Tensor x, Tensor w0_c12, Tensor w1_c12,"
+      "    int K, bool out0_fp32=True, bool out1_fp32=False) -> ()");
+  ops.def(
+      "gdp_prefill_scan_sm120("
+      "    Tensor! out, Tensor! ssm_state, Tensor! workspace_records,"
+      "    Tensor q_norm, Tensor k_exp, Tensor v_exp, Tensor g_exp,"
+      "    Tensor beta_exp, Tensor query_start_loc, Tensor state_indices,"
+      "    Tensor has_initial_state, int null_block_id=0,"
+      "    int rows_per_cta=0) -> ()");
   ops.def(
       "mxfp4_dequant_experts_sm120(Tensor! out, Tensor w_fp4, Tensor w_sf,"
       "                            Tensor expert_ids) -> ()");
@@ -263,7 +285,13 @@ STABLE_TORCH_LIBRARY_FRAGMENT(_C, ops) {
       "    Tensor! expert_offsets, Tensor! sf_offsets, Tensor! problem_sizes1,"
       "    Tensor! problem_sizes2, Tensor! active_expert_ids, Tensor! block_hist,"
       "    Tensor topk_ids, Tensor topk_weights,"
-      "    int num_experts, int N, int K) -> ()");
+      "    int num_experts, int N, int K,"
+      "    Tensor? tok_to_sorted_pos=None) -> ()");
+  ops.def(
+      "moe_weighted_gather_rmsnorm_sm120("
+      "    Tensor! out_bf16, Tensor y_bf16, Tensor tok_to_sorted_pos,"
+      "    Tensor topk_weights, Tensor? norm_weight=None,"
+      "    float norm_eps=1e-6) -> ()");
   ops.def(
       "gdp_conv1d_prep_prefill_sm120("
       "    Tensor! q_norm, Tensor! k_exp, Tensor! v_exp, Tensor! g_exp,"
@@ -277,7 +305,14 @@ STABLE_TORCH_LIBRARY_FRAGMENT(_C, ops) {
   ops.def(
       "mxfp8_w8a16_gemv_sm120(Tensor! out, Tensor x, Tensor w_fp8,"
       "                       Tensor w_sf_swizzled, Tensor? bias=None,"
-      "                       float clamp_scale=0.0) -> ()");
+      "                       float clamp_scale=0.0,"
+      "                       bool persist_l2=False) -> ()");
+  ops.def("l2_persist_max_bytes_sm120(int device_idx) -> int");
+  ops.def(
+      "l2_persist_set_limit_sm120(int device_idx, int limit_bytes) -> int");
+  ops.def(
+      "l2_persist_set_stream_window_sm120("
+      "    int stream_handle, int base_ptr, int num_bytes, bool enable) -> int");
   ops.def(
       "gdp_decode_sm120(Tensor! out, Tensor q, Tensor k, Tensor v,"
       "                 Tensor decay, Tensor beta_logits, Tensor a_log,"
@@ -360,6 +395,29 @@ STABLE_TORCH_LIBRARY_FRAGMENT(_C, ops) {
       "    Tensor? ws_xs=None,"
       "    Tensor? ws_xrn=None) -> ()");
   ops.def(
+      "bf16_screened_lm_head_minp_sample_int6("
+      "    Tensor x, Tensor w_bf16, Tensor w_q6_lo, Tensor w_q6_hi,"
+      "    Tensor w_scale_g64, Tensor w_res_norm,"
+      "    Tensor expanded_idx_mapping,"
+      "    Tensor temperature, Tensor min_p, Tensor seeds, Tensor pos,"
+      "    Tensor draft_sampled, Tensor cu_num_logits, Tensor idx_mapping,"
+      "    Tensor prefill_len, int num_spec_steps,"
+      "    Tensor? draft_cand_cnt, Tensor? draft_cand_ids,"
+      "    Tensor? draft_cand_probs, Tensor? ws_q_dense,"
+      "    bool use_block_verification,"
+      "    Tensor! ws_ub, Tensor! ws_meta_u32, Tensor! ws_cand_ids,"
+      "    Tensor! ws_cand_logits, Tensor! out_sampled,"
+      "    Tensor! out_num_sampled,"
+      "    Tensor? grammar_bitmask=None,"
+      "    Tensor? logit_bitmask_row=None) -> ()");
+  ops.def(
+      "wide_write_read_rms_norm_sm120("
+      "    Tensor! new_streams, Tensor! out1, Tensor! out2,"
+      "    Tensor streams, Tensor? update, Tensor? extra_update,"
+      "    Tensor? write_logit, Tensor? retention_logit, float max_forget,"
+      "    Tensor read_logit1, Tensor weight1, float eps1,"
+      "    Tensor? read_logit2, Tensor? weight2, float eps2) -> ()");
+  ops.def(
       "bf16_lm_head_prepare_screen_int6(Tensor w_bf16, Tensor! w_q6_lo,"
       "                                 Tensor! w_q6_hi, Tensor! w_scale_g64,"
       "                                 Tensor! w_res_norm) -> ()");
@@ -395,6 +453,20 @@ STABLE_TORCH_LIBRARY_FRAGMENT(_C, ops) {
       "    Tensor! draft_cand_cnt, Tensor! draft_cand_ids,"
       "    Tensor! draft_cand_probs, Tensor! out_draft_tokens,"
       "    Tensor? out_top1_prob=None) -> ()");
+  ops.def(
+      "bf16_lm_head_prepare_had1bit(Tensor w_bf16, Tensor! w_1bit,"
+      "                             Tensor! w_alpha) -> ()");
+  ops.def(
+      "had1bit_lm_head_sparse_draft("
+      "    Tensor x, Tensor w_bf16, Tensor w_1bit, Tensor w_alpha,"
+      "    Tensor idx_mapping, Tensor allow_sparse,"
+      "    Tensor temperature, Tensor min_p, Tensor seeds, Tensor pos,"
+      "    Tensor draft_step, Tensor! ws_ub, Tensor! ws_meta_u32,"
+      "    Tensor! ws_cand_ids, Tensor! ws_cand_logits,"
+      "    Tensor! draft_cand_cnt, Tensor! draft_cand_ids,"
+      "    Tensor! draft_cand_probs, Tensor! out_draft_tokens,"
+      "    Tensor? out_top1_prob=None, bool cache_l2=True,"
+      "    float greedy_delta=5.5, float minp_pad=2.5) -> ()");
   ops.def(
       "bf16_screened_lm_head_topk(Tensor x, Tensor w_bf16, Tensor w_q8,"
       "                           Tensor w_scale, Tensor w_res_norm,"

@@ -496,6 +496,7 @@ def _get_cutlass_prefill_ws(
         "sorted_e": torch.empty(max_s, dtype=torch.int32, device=dev),
         "sorted_tok": torch.empty(max_s, dtype=torch.int32, device=dev),
         "sorted_wts": torch.empty(max_s, dtype=torch.float32, device=dev),
+        "tok_to_sorted_pos": torch.empty(max_s, dtype=torch.int32, device=dev),
         "block_hist": torch.empty((32, E), dtype=torch.int32, device=dev),
     }
     _SM120_CUTLASS_PREFILL_WS[key] = ws
@@ -737,12 +738,12 @@ class MistralSm120Mxfp4MoEMethod(FusedMoEMethodBase):
         decode_max_m = int(os.getenv("VLLM_SM120_MOE_DECODE_MAX_M", str(_SM120_MOE_DECODE_MAX_M)))
         if M <= decode_max_m:
             out = torch.empty((M, K), dtype=x_contig.dtype, device=x_contig.device)
-            if M <= 32:
+            if M <= 64:
                 ws_key = (x_contig.device, topk, N, x_contig.dtype)
                 ws_full = _SM120_DECODE_WS.get(ws_key)
                 if ws_full is None:
                     ws_full = torch.empty(
-                        (32 * topk, N), dtype=x_contig.dtype, device=x_contig.device
+                        (64 * topk, N), dtype=x_contig.dtype, device=x_contig.device
                     )
                     _SM120_DECODE_WS[ws_key] = ws_full
                 ws = ws_full[: M * topk]
@@ -752,8 +753,8 @@ class MistralSm120Mxfp4MoEMethod(FusedMoEMethodBase):
                 )
             meta_ws: torch.Tensor | None = None
             if (
-                2 <= M <= 32
-                and M * topk <= 512
+                2 <= M <= 64
+                and M * topk <= 1024
                 and K <= 4096
                 and os.getenv("VLLM_SM120_MOE_GROUPED", "1") != "0"
             ):
@@ -761,7 +762,7 @@ class MistralSm120Mxfp4MoEMethod(FusedMoEMethodBase):
                 needed = ((3 * M * topk + 4 + 3) & ~3) + M * K
                 if meta_ws is None or meta_ws.numel() < needed:
                     meta_ws = torch.empty(
-                        max(needed, (3 * 512 + 8) + 32 * 4096),
+                        max(needed, (3 * 1024 + 8) + 64 * 4096),
                         dtype=torch.int32,
                         device=x_contig.device,
                     )
@@ -823,6 +824,23 @@ class MistralSm120Mxfp4MoEMethod(FusedMoEMethodBase):
             sorted_e_full = cast("torch.Tensor", pws["sorted_e"])
             sorted_tok_full = cast("torch.Tensor", pws["sorted_tok"])
             sorted_wts_full = cast("torch.Tensor", pws["sorted_wts"])
+            tok_to_sorted_full = cast("torch.Tensor", pws["tok_to_sorted_pos"])
+            use_fused_gather = (
+                use_count_sort
+                and K == 768
+                and os.getenv("VLLM_SM120_FUSED_MOE_GATHER", "1") != "0"
+                and hasattr(torch.ops._C, "moe_weighted_gather_rmsnorm_sm120")
+            )
+            fused_norm = getattr(layer, "_sm120_fused_norm", None)
+            prefill_norm_w = None
+            prefill_norm_eps = 1e-6
+            if (
+                use_fused_gather
+                and fused_norm is not None
+                and os.getenv("VLLM_SM120_FUSED_MOE_NORM", "1") != "0"
+            ):
+                prefill_norm_w, prefill_norm_eps = fused_norm
+                cast("Any", layer)._sm120_fused_norm_applied = True
             block_hist = cast("torch.Tensor", pws["block_hist"])
 
             out = torch.empty((M, K), dtype=x_contig.dtype, device=x_contig.device)
@@ -836,6 +854,9 @@ class MistralSm120Mxfp4MoEMethod(FusedMoEMethodBase):
                     sorted_e = sorted_e_full[:S]
                     sorted_tok = sorted_tok_full[:S]
                     sorted_wts = sorted_wts_full[:S]
+                    t2s_slice = tok_to_sorted_full[:S] if use_fused_gather else None
+                    topk_i_c = topk_i[m0:m1].contiguous()
+                    topk_w_c = topk_w[m0:m1].contiguous()
                     torch.ops._C.moe_count_sort_meta_sm120(
                         sorted_e,
                         sorted_tok,
@@ -846,11 +867,12 @@ class MistralSm120Mxfp4MoEMethod(FusedMoEMethodBase):
                         ps2,
                         act1,
                         block_hist,
-                        topk_i[m0:m1].contiguous(),
-                        topk_w[m0:m1].contiguous(),
+                        topk_i_c,
+                        topk_w_c,
                         E,
                         N,
                         K,
+                        t2s_slice,
                     )
                     e_off_b, sf_off_b, act_b = e_off1, sf_off1, act1
                 else:
@@ -894,9 +916,19 @@ class MistralSm120Mxfp4MoEMethod(FusedMoEMethodBase):
                     y_bf16, h_fp8, layer.w2_weight, h_sf, layer.w2_weight_scale,
                     ps2, e_off_b, sf_off_b, act_b,
                 )
-                torch.ops._C.moe_weighted_scatter_add_sm120(
-                    out_c, out_f32, y_bf16, sorted_tok, sorted_wts
-                )
+                if use_fused_gather:
+                    torch.ops._C.moe_weighted_gather_rmsnorm_sm120(
+                        out_c,
+                        y_bf16,
+                        t2s_slice,
+                        topk_w_c,
+                        prefill_norm_w,
+                        float(prefill_norm_eps),
+                    )
+                else:
+                    torch.ops._C.moe_weighted_scatter_add_sm120(
+                        out_c, out_f32, y_bf16, sorted_tok, sorted_wts
+                    )
             return out
 
         assert not sf_is_swizzled, (
@@ -1105,12 +1137,12 @@ class MistralStreamingMxfp4MoEMethod(FusedMoEMethodBase):
             else:
                 slot_topk_i = mgr.acquire_decode_sync(self._slab_layer_idx, topk_i)
             out = torch.empty((M, K), dtype=x_contig.dtype, device=x_contig.device)
-            if M <= 32:
+            if M <= 64:
                 ws_key = (x_contig.device, topk, N, x_contig.dtype)
                 ws_full = _SM120_DECODE_WS.get(ws_key)
                 if ws_full is None:
                     ws_full = torch.empty(
-                        (32 * topk, N), dtype=x_contig.dtype, device=x_contig.device
+                        (64 * topk, N), dtype=x_contig.dtype, device=x_contig.device
                     )
                     _SM120_DECODE_WS[ws_key] = ws_full
                 ws = ws_full[: M * topk]
@@ -1120,8 +1152,8 @@ class MistralStreamingMxfp4MoEMethod(FusedMoEMethodBase):
                 )
             meta_ws: torch.Tensor | None = None
             if (
-                2 <= M <= 32
-                and M * topk <= 512
+                2 <= M <= 64
+                and M * topk <= 1024
                 and K <= 4096
                 and os.getenv("VLLM_SM120_MOE_GROUPED", "1") != "0"
             ):
@@ -1129,7 +1161,7 @@ class MistralStreamingMxfp4MoEMethod(FusedMoEMethodBase):
                 needed = ((3 * M * topk + 4 + 3) & ~3) + M * K
                 if meta_ws is None or meta_ws.numel() < needed:
                     meta_ws = torch.empty(
-                        max(needed, (3 * 512 + 8) + 32 * 4096),
+                        max(needed, (3 * 1024 + 8) + 64 * 4096),
                         dtype=torch.int32,
                         device=x_contig.device,
                     )

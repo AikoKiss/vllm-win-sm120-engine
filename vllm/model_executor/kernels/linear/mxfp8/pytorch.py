@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import os
+
 import torch
 
 from vllm.model_executor.layers.fusion.quant_activation import (
@@ -114,8 +116,9 @@ class TorchMxFp8LinearKernel(Mxfp8LinearKernel):
             # Native SM120a W8A16 decode GEMV directly over swizzled scales:
             # 2-6x faster than quant+cuBLASLt and Marlin for small batches (M<=8)
             # with zero activation quantization loss.
+            w8a16_max_m = int(os.getenv("VLLM_SM120_W8A16_MAX_M", "4"))
             if (
-                1 <= M <= 8
+                1 <= M <= w8a16_max_m
                 and K % MXFP8_BLOCK_SIZE == 0
                 and input_2d.dtype in (torch.bfloat16, torch.float16)
                 and out_dtype == input_2d.dtype
@@ -129,6 +132,8 @@ class TorchMxFp8LinearKernel(Mxfp8LinearKernel):
                     weight,
                     weight_scale.view(torch.uint8),
                     bias,
+                    0.0,
+                    bool(getattr(layer, "_sm120_l2_persist", False)),
                 )
                 return out.reshape(*input_shape[:-1], N)
 

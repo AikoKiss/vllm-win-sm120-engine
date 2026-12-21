@@ -104,7 +104,38 @@ class ScreenedBF16LMHead:
             self.w_scale_g64 = None
             self.w_res_norm_int6 = None
 
-        self._draft_mode = os.getenv("VLLM_SM120_DRAFT_LM_HEAD", "mxfp4").lower()
+        self._draft_mode = os.getenv("VLLM_SM120_DRAFT_LM_HEAD", "had1bit").lower()
+        self._use_had1bit_draft = (
+            self._draft_mode == "had1bit"
+            and h % 1024 == 0
+            and hasattr(torch.ops._C, "bf16_lm_head_prepare_had1bit")
+            and hasattr(torch.ops._C, "had1bit_lm_head_sparse_draft")
+        )
+        if self._use_had1bit_draft:
+            self.w_had1bit: torch.Tensor | None = torch.empty(
+                (v, h // 32), dtype=torch.int32, device=dev
+            )
+            self.w_had1bit_alpha: torch.Tensor | None = torch.empty(
+                (v,), dtype=torch.float16, device=dev
+            )
+            torch.ops._C.bf16_lm_head_prepare_had1bit(
+                weight_bf16, self.w_had1bit, self.w_had1bit_alpha
+            )
+            self._had1bit_cache_l2 = (
+                os.getenv("VLLM_SM120_HAD1BIT_L2_CACHE", "1") != "0"
+            )
+            self._had1bit_greedy_delta = float(
+                os.getenv("VLLM_SM120_HAD1BIT_GREEDY_DELTA", "5.5")
+            )
+            self._had1bit_minp_pad = float(
+                os.getenv("VLLM_SM120_HAD1BIT_MINP_PAD", "2.5")
+            )
+        else:
+            self.w_had1bit = None
+            self.w_had1bit_alpha = None
+            self._had1bit_cache_l2 = True
+            self._had1bit_greedy_delta = 5.5
+            self._had1bit_minp_pad = 2.5
         self._use_mxfp4_draft = (
             self._draft_mode == "mxfp4"
             and h % 32 == 0
@@ -124,7 +155,7 @@ class ScreenedBF16LMHead:
         else:
             self.w_fp4 = None
             self.w_sf_e8m0 = None
-        self._int6_max_m = int(os.getenv("VLLM_SM120_SCREENED_INT6_MAX_M", "4"))
+        self._int6_max_m = int(os.getenv("VLLM_SM120_SCREENED_INT6_MAX_M", "2"))
 
         self._ws_m = 0
         self._ws_ub: torch.Tensor | None = None
@@ -265,7 +296,8 @@ class ScreenedBF16LMHead:
 
     def supports_sparse_draft(self) -> bool:
         return (
-            self._use_mxfp4_draft
+            self._use_had1bit_draft
+            or self._use_mxfp4_draft
             or (
                 self._draft_mode == "int6"
                 and self._use_int6
@@ -345,6 +377,34 @@ class ScreenedBF16LMHead:
                     out_top1_prob=out_top1_prob,
                     out_draft=out_draft[i:j],
                 )
+            return out_draft
+        if self._use_had1bit_draft:
+            assert self.w_had1bit is not None and self.w_had1bit_alpha is not None
+            torch.ops._C.had1bit_lm_head_sparse_draft(
+                x,
+                self.weight_bf16,
+                self.w_had1bit,
+                self.w_had1bit_alpha,
+                idx_i64,
+                allow_sparse,
+                temperature,
+                min_p,
+                seeds,
+                pos_i64,
+                draft_step,
+                self._ws_ub,
+                self._ws_meta,
+                self._ws_cand,
+                self._ws_cand_logits,
+                draft_cand_cnt,
+                draft_cand_ids,
+                draft_cand_probs,
+                out_draft,
+                out_top1_prob,
+                self._had1bit_cache_l2,
+                self._had1bit_greedy_delta,
+                self._had1bit_minp_pad,
+            )
             return out_draft
         if self._use_mxfp4_draft:
             assert self.w_fp4 is not None and self.w_sf_e8m0 is not None
@@ -507,6 +567,49 @@ class ScreenedBF16LMHead:
             if prefill_len.dtype == torch.int32 and prefill_len.is_contiguous()
             else prefill_len.to(torch.int32).contiguous()
         )
+        use_int6_minp = (
+            self._use_int6
+            and m <= self._int6_max_m
+            and self.w_q6_lo is not None
+            and self.w_q6_hi is not None
+            and self.w_scale_g64 is not None
+            and self.w_res_norm_int6 is not None
+            and hasattr(torch.ops._C, "bf16_screened_lm_head_minp_sample_int6")
+            and os.getenv("VLLM_SM120_SCREENED_INT6_MINP", "0") != "0"
+        )
+        if use_int6_minp:
+            torch.ops._C.bf16_screened_lm_head_minp_sample_int6(
+                x,
+                self.weight_bf16,
+                self.w_q6_lo,
+                self.w_q6_hi,
+                self.w_scale_g64,
+                self.w_res_norm_int6,
+                exp_i32,
+                temperature,
+                min_p,
+                seeds,
+                pos_i64,
+                ds_native,
+                cu_i32,
+                idx_i32,
+                pf_i32,
+                num_spec_steps,
+                draft_cand_cnt,
+                draft_cand_ids,
+                draft_cand_probs,
+                ws_q_dense,
+                use_block_verification,
+                self._ws_ub,
+                self._ws_meta,
+                self._ws_cand,
+                self._ws_cand_logits,
+                out_sampled,
+                out_num_sampled,
+                grammar_bitmask if has_bm else None,
+                logit_bitmask_row if has_bm else None,
+            )
+            return out_sampled, out_num_sampled
         use_dp4a = self._use_dp4a and m >= 2 and self.w_q8_norm_g32 is not None
         torch.ops._C.bf16_screened_lm_head_minp_sample(
             x,

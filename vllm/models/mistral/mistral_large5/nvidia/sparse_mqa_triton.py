@@ -35,9 +35,9 @@ _MAX_NUM_HEADS = 128
 
 _BLOCK_N = 64
 _MERGE_BLOCK_DV = 128
-_KV_SPLITS_CANDIDATES = (1, 2, 4, 8, 16)
-_MIN_TOPK_PER_SPLIT = 128
-_MIN_TOPK_PER_EXTRA_SPLIT = 256
+_KV_SPLITS_CANDIDATES = (1, 2, 4, 8, 16, 32)
+_MIN_TOPK_PER_SPLIT = int(os.getenv("VLLM_SM120_SPARSE_MQA_MIN_TOPK_SPLIT", "64"))
+_MIN_TOPK_PER_EXTRA_SPLIT = int(os.getenv("VLLM_SM120_SPARSE_MQA_MIN_TOPK_EXTRA", "128"))
 
 
 @triton.jit
@@ -852,7 +852,29 @@ def _run_sparse_mqa(
         and current_platform.is_device_capability_family(120)
         and os.getenv("VLLM_SM120_TUNED_SPARSE_MQA", "1") != "0"
     )
-    fp8_block_n = 32 if tuned_fp8_sm120 else _BLOCK_N
+    fp8_block_n = (
+        int(os.getenv("VLLM_SM120_SPARSE_MQA_FP8_BLOCK_N", "32"))
+        if tuned_fp8_sm120
+        else _BLOCK_N
+    )
+    tuned_bf16_sm120 = (
+        not is_fp8
+        and current_platform.is_device_capability_family(120)
+        and os.getenv("VLLM_SM120_TUNED_SPARSE_MQA", "1") != "0"
+    )
+    bf16_block_n = int(
+        os.getenv(
+            "VLLM_SM120_SPARSE_MQA_BF16_BLOCK_N",
+            "32" if tuned_bf16_sm120 else str(_BLOCK_N),
+        )
+    )
+    fp8_num_stages = int(os.getenv("VLLM_SM120_SPARSE_MQA_FP8_NUM_STAGES", "2"))
+    bf16_num_stages = int(
+        os.getenv(
+            "VLLM_SM120_SPARSE_MQA_BF16_NUM_STAGES",
+            "3" if tuned_bf16_sm120 else "2",
+        )
+    )
 
     if num_splits == 1:
         grid = (s_q, num_head_groups)
@@ -885,7 +907,7 @@ def _run_sparse_mqa(
                 LOGE2_VAL=LOGE2,
                 COALESCED_K=tuned_fp8_sm120,
                 num_warps=num_warps,
-                num_stages=2,
+                num_stages=fp8_num_stages,
             )
         else:
             _sparse_mqa_bf16_final_kernel[grid](
@@ -909,12 +931,12 @@ def _run_sparse_mqa(
                 lse.stride(1),
                 sm_scale_log2,
                 BLOCK_H=block_h,
-                BLOCK_N=_BLOCK_N,
+                BLOCK_N=bf16_block_n,
                 HEAD_DIM=_HEAD_DIM,
                 HAS_TOPK_LENGTH=has_topk_length,
                 LOGE2_VAL=LOGE2,
                 num_warps=num_warps,
-                num_stages=2,
+                num_stages=bf16_num_stages,
             )
         return out, max_logits, lse
 
@@ -956,7 +978,7 @@ def _run_sparse_mqa(
             LOGE2_VAL=LOGE2,
             COALESCED_K=tuned_fp8_sm120,
             num_warps=num_warps,
-            num_stages=2,
+            num_stages=fp8_num_stages,
         )
     else:
         _sparse_mqa_bf16_split_kernel[split_grid](
@@ -983,12 +1005,12 @@ def _run_sparse_mqa(
             sm_scale_log2,
             NUM_KV_SPLITS=num_splits,
             BLOCK_H=block_h,
-            BLOCK_N=_BLOCK_N,
+            BLOCK_N=bf16_block_n,
             HEAD_DIM=_HEAD_DIM,
             HAS_TOPK_LENGTH=has_topk_length,
             LOGE2_VAL=LOGE2,
             num_warps=num_warps,
-            num_stages=2,
+            num_stages=bf16_num_stages,
         )
 
     num_dv_tiles = _HEAD_DIM // _MERGE_BLOCK_DV
@@ -1016,6 +1038,112 @@ def _run_sparse_mqa(
         num_warps=4,
     )
     return out, max_logits, lse
+
+
+@triton.jit(do_not_specialize=["S", "sm_scale_log2"])
+def _dense_causal_mqa_bf16_kernel(
+    q_ptr: tl.tensor,
+    kv_ptr: tl.tensor,
+    out_ptr: tl.tensor,
+    S: tl.tensor,
+    sq_t: tl.tensor,
+    sq_h: tl.tensor,
+    skv_t: tl.tensor,
+    so_t: tl.tensor,
+    so_h: tl.tensor,
+    sm_scale_log2: tl.tensor,
+    BLOCK_Q: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    D_HEAD: tl.constexpr,
+) -> None:
+    pid_q = tl.program_id(0)
+    pid_h = tl.program_id(1)
+    offs_q = pid_q * BLOCK_Q + tl.arange(0, BLOCK_Q)
+    offs_d = tl.arange(0, D_HEAD)
+    mask_q = offs_q < S
+    q = tl.load(
+        q_ptr + offs_q[:, None] * sq_t + pid_h * sq_h + offs_d[None, :],
+        mask=mask_q[:, None],
+        other=0.0,
+    )
+    m_i = tl.full([BLOCK_Q], -float("inf"), dtype=tl.float32)
+    l_i = tl.zeros([BLOCK_Q], dtype=tl.float32)
+    acc = tl.zeros([BLOCK_Q, D_HEAD], dtype=tl.float32)
+    q_max = tl.minimum((pid_q + 1) * BLOCK_Q, S)
+    # Full (unmasked) causal prefix blocks
+    for n0 in range(0, pid_q * BLOCK_Q, BLOCK_N):
+        offs_n = n0 + tl.arange(0, BLOCK_N)
+        k = tl.load(kv_ptr + offs_n[:, None] * skv_t + offs_d[None, :])
+        v = tl.load(kv_ptr + offs_n[:, None] * skv_t + D_HEAD + offs_d[None, :])
+        qk = tl.dot(q, tl.trans(k)) * sm_scale_log2
+        m_ij = tl.maximum(m_i, tl.max(qk, 1))
+        p = tl.math.exp2(qk - m_ij[:, None])
+        alpha = tl.math.exp2(m_i - m_ij)
+        l_i = l_i * alpha + tl.sum(p, 1)
+        acc = acc * alpha[:, None] + tl.dot(p.to(q.dtype), v)
+        m_i = m_ij
+    # Diagonal causal blocks
+    for n0 in range(pid_q * BLOCK_Q, q_max, BLOCK_N):
+        offs_n = n0 + tl.arange(0, BLOCK_N)
+        mask_n = offs_n < S
+        k = tl.load(
+            kv_ptr + offs_n[:, None] * skv_t + offs_d[None, :],
+            mask=mask_n[:, None],
+            other=0.0,
+        )
+        v = tl.load(
+            kv_ptr + offs_n[:, None] * skv_t + D_HEAD + offs_d[None, :],
+            mask=mask_n[:, None],
+            other=0.0,
+        )
+        qk = tl.dot(q, tl.trans(k)) * sm_scale_log2
+        causal = offs_n[None, :] <= offs_q[:, None]
+        qk = tl.where(causal & mask_n[None, :], qk, -float("inf"))
+        m_ij = tl.maximum(m_i, tl.max(qk, 1))
+        p = tl.math.exp2(qk - m_ij[:, None])
+        alpha = tl.math.exp2(m_i - m_ij)
+        l_i = l_i * alpha + tl.sum(p, 1)
+        acc = acc * alpha[:, None] + tl.dot(p.to(q.dtype), v)
+        m_i = m_ij
+    out = tl.where(l_i[:, None] > 0.0, acc / l_i[:, None], 0.0)
+    tl.store(
+        out_ptr + offs_q[:, None] * so_t + pid_h * so_h + offs_d[None, :],
+        out.to(q.dtype),
+        mask=mask_q[:, None],
+    )
+
+
+def triton_dense_causal_mqa_bf16_fwd(
+    q: torch.Tensor,
+    kv: torch.Tensor,
+    sm_scale: float,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Query-tiled causal BF16 MQA attention (`BLOCK_Q=64, BLOCK_N=32`)."""
+    s_q, h_q, d = q.shape
+    if out is None:
+        out = torch.empty_like(q)
+    if s_q == 0:
+        return out
+    kv_2d = kv[:, 0, :] if kv.ndim == 3 else kv
+    _dense_causal_mqa_bf16_kernel[(triton.cdiv(s_q, 64), h_q)](
+        q,
+        kv_2d,
+        out,
+        s_q,
+        q.stride(0),
+        q.stride(1),
+        kv_2d.stride(0),
+        out.stride(0),
+        out.stride(1),
+        float(sm_scale) * LOG2E,
+        BLOCK_Q=64,
+        BLOCK_N=32,
+        D_HEAD=d,
+        num_warps=4,
+        num_stages=2,
+    )
+    return out
 
 
 def triton_sparse_mqa_fwd(

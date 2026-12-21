@@ -292,13 +292,20 @@ def _install_node_priorities() -> None:
         create_forward_fn: CreateForwardFn,
         progress_bar_desc: str = "Capturing CUDA graphs",
         stream: torch.cuda.Stream | None = None,
+        on_capture_stream: Any = None,
     ) -> None:
         # Breakable captures begin on this stream, not through torch.cuda.graph.
         if stream is None:
             stream = _graph_capture_stream(
                 torch.accelerator.current_device_index(), highest_priority=True
             )
-        vllm_capture(self, create_forward_fn, progress_bar_desc, stream)
+        vllm_capture(
+            self,
+            create_forward_fn,
+            progress_bar_desc,
+            stream,
+            on_capture_stream=on_capture_stream,
+        )
 
     torch.cuda.graph.__init__ = init  # type: ignore[method-assign]
     CudaGraphManager._capture_stream = capture_stream  # type: ignore[method-assign]

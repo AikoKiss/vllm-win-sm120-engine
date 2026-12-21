@@ -36,6 +36,13 @@ from vllm.lora.layers import BaseLayerWithLoRA
 from vllm.model_executor.layers.linear import ReplicatedLinear, UnquantizedLinearMethod
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp8Dynamic
+from vllm.models.mistral.mistral_large5.nvidia.bf16_c12 import (
+    bf16_c12_dual_linear,
+    bf16_c12_linear,
+    is_bf16_c12_compressed,
+    is_bf16_c12_enabled,
+    maybe_enable_bf16_c12,
+)
 from vllm.models.mistral.mistral_large5.nvidia.mlp import ClampedReLU2FeedForward
 from vllm.models.mistral.mistral_large5.nvidia.sp_residual import local_router_logits
 from vllm.models.mistral.mistral_large5.nvidia.wide_residual import WideResidualReadout
@@ -84,7 +91,13 @@ def _maybe_sm120_bf16_gemv(
         dtype=torch.float32 if out_fp32 else torch.bfloat16,
         device=x_c.device,
     )
-    torch.ops._C.bf16_w16a16_gemv_sm120(out, x_c, w, out_fp32)
+    torch.ops._C.bf16_w16a16_gemv_sm120(
+        out,
+        x_c,
+        w,
+        out_fp32,
+        bool(getattr(linear, "_sm120_l2_persist", False)),
+    )
     return out
 
 
@@ -344,11 +357,17 @@ class MistralLatentMoE(nn.Module):
             RMSNorm(hidden_size, eps=config.rms_norm_eps) if has_shortcut else None
         )
 
+        gate_bf16_c12 = (
+            is_bf16_c12_enabled()
+            and vllm_config.parallel_config.tensor_parallel_size == 1
+            and (hidden_size % 256 == 0)
+        )
         self.gate = GateLinear(
             hidden_size,
             num_experts,
             out_dtype=torch.float32,
-            force_fp32_compute=True,
+            params_dtype=torch.bfloat16 if gate_bf16_c12 else None,
+            force_fp32_compute=not gate_bf16_c12,
             prefix=f"{prefix}.gate",
         )
         self.router_biases: nn.Parameter | None = (
@@ -377,6 +396,9 @@ class MistralLatentMoE(nn.Module):
             quant_config=quant_config,
             prefix=f"{prefix}.routed_expert_up_proj",
         )
+        maybe_enable_bf16_c12(self.gate, out_fp32=True, max_gemv_m=8)
+        maybe_enable_bf16_c12(self.routed_expert_down_proj, max_gemv_m=8)
+        maybe_enable_bf16_c12(self.routed_expert_up_proj, max_gemv_m=8)
 
         scoring_func = getattr(config, "scoring_func", "sigmoid")
         routed_scale = getattr(config, "routed_scaling_factor", 1.0)
@@ -448,14 +470,48 @@ class MistralLatentMoE(nn.Module):
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, object]:
         """shortcut_moe_pos1 hook: compute router + kick off async 3-SSD prefetch
         before GDP/SparseMQA attention and shared experts execute."""
-        rl = _maybe_sm120_bf16_gemv(self.gate, router_input, 16, out_fp32=True)
-        router_logits = rl if rl is not None else self.gate(router_input)[0]
-        ri = _maybe_sm120_bf16_gemv(
-            self.routed_expert_down_proj, down_proj_input, 16, out_fp32=False
+        dual = (
+            bf16_c12_dual_linear(
+                self.gate,
+                self.routed_expert_down_proj,
+                router_input,
+                out0_fp32=True,
+                out1_fp32=False,
+                max_gemv_m=8,
+            )
+            if isinstance(down_proj_input, torch.Tensor)
+            and down_proj_input.data_ptr() == router_input.data_ptr()
+            and down_proj_input.shape == router_input.shape
+            else None
         )
-        routed_input = (
-            ri if ri is not None else self.routed_expert_down_proj(down_proj_input)[0]
-        )
+        if dual is not None:
+            router_logits, routed_input = dual
+        else:
+            if is_bf16_c12_compressed(self.gate):
+                router_logits = bf16_c12_linear(
+                    self.gate, router_input, out_fp32=True, max_gemv_m=8
+                )
+            else:
+                rl = _maybe_sm120_bf16_gemv(self.gate, router_input, 16, out_fp32=True)
+                router_logits = rl if rl is not None else self.gate(router_input)[0]
+            if isinstance(down_proj_input, torch.Tensor) and is_bf16_c12_compressed(
+                self.routed_expert_down_proj
+            ):
+                routed_input = bf16_c12_linear(
+                    self.routed_expert_down_proj,
+                    down_proj_input,
+                    out_fp32=False,
+                    max_gemv_m=8,
+                )
+            else:
+                ri = _maybe_sm120_bf16_gemv(
+                    self.routed_expert_down_proj, down_proj_input, 16, out_fp32=False
+                )
+                routed_input = (
+                    ri
+                    if ri is not None
+                    else self.routed_expert_down_proj(down_proj_input)[0]
+                )
         topk_weights, topk_ids = sigmoid_bias_routing(
             routed_input,
             router_logits,
@@ -477,11 +533,28 @@ class MistralLatentMoE(nn.Module):
         quantized: tuple[torch.Tensor, torch.Tensor] | None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Compute `(routed_input, router_logits)` from the normed shortcut."""
-        router_logits = _maybe_sm120_bf16_gemv(
-            self.gate, shortcut, 16, out_fp32=True
-        )
-        if router_logits is None:
-            router_logits, _ = self.gate(shortcut)
+        if quantized is None:
+            dual = bf16_c12_dual_linear(
+                self.gate,
+                self.routed_expert_down_proj,
+                shortcut,
+                out0_fp32=True,
+                out1_fp32=False,
+                max_gemv_m=8,
+            )
+            if dual is not None:
+                router_logits, routed_input = dual
+                return routed_input, router_logits
+        if is_bf16_c12_compressed(self.gate):
+            router_logits = bf16_c12_linear(
+                self.gate, shortcut, out_fp32=True, max_gemv_m=8
+            )
+        else:
+            router_logits = _maybe_sm120_bf16_gemv(
+                self.gate, shortcut, 16, out_fp32=True
+            )
+            if router_logits is None:
+                router_logits, _ = self.gate(shortcut)
         if quantized is not None:
             data, scale = quantized
             down_in: torch.Tensor | QuantizedActivation = QuantizedActivation(
@@ -492,6 +565,10 @@ class MistralLatentMoE(nn.Module):
                 quant_key=kMxfp8Dynamic,
             )
             routed_input, _ = self.routed_expert_down_proj(down_in)
+        elif is_bf16_c12_compressed(self.routed_expert_down_proj):
+            routed_input = bf16_c12_linear(
+                self.routed_expert_down_proj, shortcut, out_fp32=False, max_gemv_m=8
+            )
         else:
             routed_input = _maybe_sm120_bf16_gemv(
                 self.routed_expert_down_proj, shortcut, 16, out_fp32=False
@@ -512,7 +589,12 @@ class MistralLatentMoE(nn.Module):
             routed_input, _ = self.routed_expert_down_proj(local_shortcut)
             return gather(routed_input), router_logits
         shortcut = gather(local_shortcut)
-        router_logits, _ = self.gate(shortcut)
+        if is_bf16_c12_compressed(self.gate):
+            router_logits = bf16_c12_linear(
+                self.gate, shortcut, out_fp32=True, max_gemv_m=8
+            )
+        else:
+            router_logits, _ = self.gate(shortcut)
         routed_input, _ = self.routed_expert_down_proj(shortcut)
         return routed_input, router_logits
 
@@ -525,8 +607,12 @@ class MistralLatentMoE(nn.Module):
         re_mod = getattr(self.experts, "routed_experts", self.experts)
         if not getattr(re_mod, "_sm120_fused_norm_applied", False):
             routed_output = self.routed_expert_norm(routed_output)
+        if is_bf16_c12_compressed(self.routed_expert_up_proj):
+            return bf16_c12_linear(
+                self.routed_expert_up_proj, routed_output, out_fp32=False, max_gemv_m=8
+            )
         up_out = _maybe_sm120_bf16_gemv(
-            self.routed_expert_up_proj, routed_output, 1, out_fp32=False
+            self.routed_expert_up_proj, routed_output, 3, out_fp32=False
         )
         if up_out is not None:
             return up_out
@@ -555,24 +641,70 @@ class MistralLatentMoE(nn.Module):
                 routed_input, _ = self.routed_expert_down_proj(down_proj_input)
                 routed_input = gather_routed(routed_input)
             else:
-                rl = _maybe_sm120_bf16_gemv(self.gate, router_input, 16, out_fp32=True)
-                router_logits = rl if rl is not None else self.gate(router_input)[0]
-                ri = _maybe_sm120_bf16_gemv(
-                    self.routed_expert_down_proj, down_proj_input, 16, out_fp32=False
+                dual = (
+                    bf16_c12_dual_linear(
+                        self.gate,
+                        self.routed_expert_down_proj,
+                        router_input,
+                        out0_fp32=True,
+                        out1_fp32=False,
+                        max_gemv_m=8,
+                    )
+                    if isinstance(down_proj_input, torch.Tensor)
+                    and down_proj_input.data_ptr() == router_input.data_ptr()
+                    and down_proj_input.shape == router_input.shape
+                    else None
                 )
-                routed_input = (
-                    ri if ri is not None else self.routed_expert_down_proj(down_proj_input)[0]
-                )
+                if dual is not None:
+                    router_logits, routed_input = dual
+                else:
+                    if is_bf16_c12_compressed(self.gate):
+                        router_logits = bf16_c12_linear(
+                            self.gate, router_input, out_fp32=True, max_gemv_m=8
+                        )
+                    else:
+                        rl = _maybe_sm120_bf16_gemv(
+                            self.gate, router_input, 16, out_fp32=True
+                        )
+                        router_logits = (
+                            rl if rl is not None else self.gate(router_input)[0]
+                        )
+                    if isinstance(
+                        down_proj_input, torch.Tensor
+                    ) and is_bf16_c12_compressed(self.routed_expert_down_proj):
+                        routed_input = bf16_c12_linear(
+                            self.routed_expert_down_proj,
+                            down_proj_input,
+                            out_fp32=False,
+                            max_gemv_m=8,
+                        )
+                    else:
+                        ri = _maybe_sm120_bf16_gemv(
+                            self.routed_expert_down_proj,
+                            down_proj_input,
+                            16,
+                            out_fp32=False,
+                        )
+                        routed_input = (
+                            ri
+                            if ri is not None
+                            else self.routed_expert_down_proj(down_proj_input)[0]
+                        )
             routed_output = self.experts(routed_input, router_logits)
         if scatter is not None:
             routed_output = scatter(routed_output)
         if not getattr(re_mod, "_sm120_fused_norm_applied", False):
             routed_output = self.routed_expert_norm(routed_output)
-        uo = _maybe_sm120_bf16_gemv(
-            self.routed_expert_up_proj, routed_output, 1, out_fp32=False
-        )
-        routed_output = (
-            uo if uo is not None else self.routed_expert_up_proj(routed_output)[0]
-        )
+        if is_bf16_c12_compressed(self.routed_expert_up_proj):
+            routed_output = bf16_c12_linear(
+                self.routed_expert_up_proj, routed_output, out_fp32=False, max_gemv_m=8
+            )
+        else:
+            uo = _maybe_sm120_bf16_gemv(
+                self.routed_expert_up_proj, routed_output, 3, out_fp32=False
+            )
+            routed_output = (
+                uo if uo is not None else self.routed_expert_up_proj(routed_output)[0]
+            )
         shared_output = self.shared_experts(ffn_input)
         return routed_output, shared_output

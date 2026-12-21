@@ -397,6 +397,80 @@ def triton_fp8_mqa_logits(
     return logits
 
 
+@triton.jit
+def _fp8_paged_mqa_logits_shared_n_kernel(
+    q_ptr, kv_val_ptr, kv_scale_ptr, weights_ptr, ctx_lens_ptr, bt_ptr, out_ptr,
+    sq_b, sq_n, sq_h, sw_row, skv_fp8, skv_f32, scale_off, sbt_b, sout_row,
+    max_blocks, max_model_len,
+    NEXT_N: tl.constexpr, NUM_HEADS: tl.constexpr, H_PAD: tl.constexpr,
+    HEAD_DIM: tl.constexpr, BLOCK_KV: tl.constexpr, N_SPLITS: tl.constexpr,
+    CTX_PER_ROW: tl.constexpr, SKIP_BELOW: tl.constexpr,
+):
+    b = tl.program_id(0)
+    split = tl.program_id(1)
+    nh = tl.arange(0, H_PAD)
+    n_idx = nh // NUM_HEADS
+    h_idx = nh % NUM_HEADS
+    valid_nh = nh < (NEXT_N * NUM_HEADS)
+    if CTX_PER_ROW:
+        sl_nh = tl.load(ctx_lens_ptr + b * NEXT_N + n_idx, mask=valid_nh, other=0)
+        sl_nh = tl.minimum(tl.maximum(sl_nh, 0), max_model_len)
+        max_len = tl.max(sl_nh, axis=0)
+    else:
+        cl = tl.load(ctx_lens_ptr + b)
+        max_len = tl.minimum(tl.maximum(cl, 0), max_model_len)
+    if max_len == 0 or (SKIP_BELOW > 0 and max_len <= SKIP_BELOW):
+        return
+    d = tl.arange(0, HEAD_DIM)
+    q = tl.load(
+        q_ptr + b * sq_b + n_idx[:, None] * sq_n + h_idx[:, None] * sq_h + d[None, :],
+        mask=valid_nh[:, None],
+        other=0.0,
+    )
+    w = tl.load(
+        weights_ptr + (b * NEXT_N + n_idx) * sw_row + h_idx,
+        mask=valid_nh,
+        other=0.0,
+    ).to(tl.float32)
+    bt_base = bt_ptr + b.to(tl.int64) * sbt_b
+    kv_start = split * BLOCK_KV
+    step = N_SPLITS * BLOCK_KV
+    offs_t = tl.arange(0, BLOCK_KV)
+    while kv_start < max_len:
+        lblk = kv_start // BLOCK_KV
+        if lblk < max_blocks:
+            page = tl.load(bt_base + lblk).to(tl.int64)
+            pos = kv_start + offs_t
+            m_pos = pos < max_len
+            k = tl.load(
+                kv_val_ptr + page * skv_fp8 + offs_t[:, None] * HEAD_DIM + d[None, :],
+                mask=m_pos[:, None],
+                other=0.0,
+            )
+            k_sc = tl.load(
+                kv_scale_ptr + page * skv_f32 + scale_off + offs_t,
+                mask=m_pos,
+                other=0.0,
+            ).to(tl.float32)
+            s = tl.dot(k, tl.trans(q))
+            s = tl.maximum(s, 0.0) * w[None, :]
+            for nn in tl.static_range(NEXT_N):
+                m_n = n_idx == nn
+                row_s = tl.sum(tl.where(m_n[None, :], s, 0.0), axis=1) * k_sc
+                sl_n = (
+                    tl.load(ctx_lens_ptr + b * NEXT_N + nn)
+                    if CTX_PER_ROW
+                    else (tl.load(ctx_lens_ptr + b) - (NEXT_N - 1 - nn))
+                )
+                sl_n = tl.minimum(tl.maximum(sl_n, 0), max_model_len)
+                tl.store(
+                    out_ptr + (b * NEXT_N + nn).to(tl.int64) * sout_row + pos,
+                    row_s.to(out_ptr.dtype.element_ty),
+                    mask=pos < sl_n,
+                )
+        kv_start += step
+
+
 def triton_fp8_paged_mqa_logits(
     q: tuple[torch.Tensor, torch.Tensor | None],
     kv_cache: torch.Tensor,
@@ -456,9 +530,8 @@ def triton_fp8_paged_mqa_logits(
         and block_size == 64
         and logits_dtype in (torch.float32, torch.bfloat16)
         and q_fp8.stride(-1) == 1
-        and (next_n == 1 or max_model_len <= 32768)
         and hasattr(torch.ops._C, "fp8_paged_mqa_logits_sm120")
-        and os.getenv("VLLM_SM120_CUDA_INDEXER", "1") != "0"
+        and os.getenv("VLLM_SM120_CUDA_INDEXER", "0") != "0"
     ):
         torch.ops._C.fp8_paged_mqa_logits_sm120(
             out_logits,
@@ -475,6 +548,47 @@ def triton_fp8_paged_mqa_logits(
             next_n,
             ctx_per_row,
             int(skip_below_seq_len),
+        )
+        return out_logits
+
+    if (
+        not has_indices
+        and next_n in (3, 4)
+        and num_heads == 4
+        and head_size == 128
+        and block_size == 64
+        and BLOCK_KV == 64
+        and os.getenv("VLLM_SM120_SHARED_MQA_LOGITS", "1") != "0"
+    ):
+        shared_splits = max(1, min(cu_count, tiles_cap, max(1, 1024 // batch_size)))
+        _fp8_paged_mqa_logits_shared_n_kernel[(batch_size, shared_splits)](
+            q_fp8,
+            kv_val,
+            kv_scale,
+            weights,
+            cl,
+            block_tables,
+            out_logits,
+            q_fp8.stride(0),
+            q_fp8.stride(1),
+            q_fp8.stride(2),
+            weights.stride(0),
+            kv_val.stride(0),
+            kv_scale.stride(0),
+            (block_size * head_size) // 4,
+            block_tables.stride(0),
+            out_logits.stride(0),
+            max_blocks,
+            max_model_len,
+            NEXT_N=next_n,
+            NUM_HEADS=num_heads,
+            H_PAD=16,
+            HEAD_DIM=head_size,
+            BLOCK_KV=64,
+            N_SPLITS=shared_splits,
+            CTX_PER_ROW=ctx_per_row,
+            SKIP_BELOW=int(skip_below_seq_len),
+            num_warps=4,
         )
         return out_logits
 

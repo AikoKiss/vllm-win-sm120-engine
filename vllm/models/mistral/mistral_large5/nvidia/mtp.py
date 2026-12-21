@@ -36,6 +36,9 @@ from vllm.model_executor.models.utils import (
 from vllm.models.mistral.mistral_large5.nvidia.fp8_scales import (
     exclude_ml5_draft_latent_projections_without_fp8_scales,
 )
+from vllm.models.mistral.mistral_large5.nvidia.bf16_c12 import (
+    maybe_enable_bf16_c12,
+)
 from vllm.models.mistral.mistral_large5.nvidia.mlp import ClampedReLU2FeedForward
 from vllm.models.mistral.mistral_large5.nvidia.model import (
     _map_ml5_layer_subname,
@@ -471,6 +474,11 @@ class MistralLarge5MTPModel(nn.Module):
         prefix: str = "",
     ) -> None:
         super().__init__()
+        _idx_topk_env = os.getenv("VLLM_ML5_INDEX_TOPK", "").strip()
+        if _idx_topk_env:
+            _idx_topk_val = int(_idx_topk_env)
+            if _idx_topk_val > 0 and getattr(config, "index_topk", None) is not None:
+                config.index_topk = _idx_topk_val
         self.config = config
         self.layer_offset = layer_offset
         hidden_size = config.hidden_size
@@ -499,6 +507,7 @@ class MistralLarge5MTPModel(nn.Module):
             quant_config=vllm_config.quant_config,
             prefix=maybe_prefix(prefix, "eagle_linear"),
         )
+        maybe_enable_bf16_c12(self.eagle_linear, max_gemv_m=6)
 
         topk = getattr(config, "index_topk", None)
         max_tokens = vllm_config.scheduler_config.max_num_batched_tokens

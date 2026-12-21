@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+from contextlib import nullcontext
 from typing import Any
 
 import torch
@@ -317,16 +318,26 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
                 hidden_states=self.hidden_states[:num_tokens],
                 inputs_embeds=inputs_embeds,
             )
-            if cudagraph_runtime_mode == CUDAGraphMode.PIECEWISE:
-                # Draft prefill with PIECEWISE cudagraph (compiled PW or breakable),
-                # chosen inside run_pw_graph.
-                assert self.prefill_cudagraph_manager is not None
-                ret_hidden_states = self.prefill_cudagraph_manager.run_pw_graph(
-                    self.model, model_inputs
-                )
-            else:
-                # Eager (NONE): call the raw model directly.
-                ret_hidden_states = self.model(**model_inputs)
+            l2_arena = (
+                getattr(self, "_l2_persist_arena", None)
+                if cudagraph_runtime_mode != CUDAGraphMode.FULL
+                and not torch.cuda.is_current_stream_capturing()
+                else None
+            )
+            l2_ctx = (
+                l2_arena.active_on_streams() if l2_arena is not None else nullcontext()
+            )
+            with l2_ctx:
+                if cudagraph_runtime_mode == CUDAGraphMode.PIECEWISE:
+                    # Draft prefill with PIECEWISE cudagraph (compiled PW or breakable),
+                    # chosen inside run_pw_graph.
+                    assert self.prefill_cudagraph_manager is not None
+                    ret_hidden_states = self.prefill_cudagraph_manager.run_pw_graph(
+                        self.model, model_inputs
+                    )
+                else:
+                    # Eager (NONE): call the raw model directly.
+                    ret_hidden_states = self.model(**model_inputs)
         # Some MTP models declare a single-tensor contract but return
         # (logits_hidden, feedback_hidden) for final-norm correctness.
         if isinstance(ret_hidden_states, tuple):

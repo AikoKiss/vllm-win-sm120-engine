@@ -186,9 +186,9 @@ class SparseIndexerTopk(torch.nn.Module):
         elif self._backend == "persistent":
             if not self._is_cuda:
                 failures.append("requires a CUDA platform")
-            if topk_tokens not in (512, 1024, 2048):
+            if topk_tokens not in (512, 1024, 2048, 4096):
                 failures.append(
-                    f"topk_tokens must be in (512, 1024, 2048), got {topk_tokens}"
+                    f"topk_tokens must be in (512, 1024, 2048, 4096), got {topk_tokens}"
                 )
         elif self._backend == "deep_select":
             if not self._is_cuda:
@@ -257,7 +257,7 @@ class SparseIndexerTopk(torch.nn.Module):
             self._backend in ("auto", "persistent")
             and self._is_cuda
             and current_platform.is_device_capability_family(100)
-            and topk_tokens in (512, 1024, 2048)
+            and topk_tokens in (512, 1024, 2048, 4096)
             and self.resolve_backend(logits, topk_tokens, num_rows) == "persistent"
         )
 
@@ -276,7 +276,7 @@ class SparseIndexerTopk(torch.nn.Module):
         """
         if not self._cooperative_constraints(logits, topk_tokens, num_rows):
             return "cooperative"
-        if self._is_cuda and topk_tokens in (512, 1024, 2048):
+        if self._is_cuda and topk_tokens in (512, 1024, 2048, 4096):
             return "persistent"
         return "per_row"
 

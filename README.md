@@ -80,13 +80,18 @@ Custom Blackwell SM120 CUDA & PDL Triton kernels focused on low-batch decode lat
 Full SM120a optimization stack for GDP / MXFP4-MXFP8 MoE models (`NemoChonk-Nano-95B-A7B-Preview`, MTP `d=2`):
 
 - **Prefill Overhaul + CUTLASS MoE Pingpong Tuning:**
-  - Vectorized `mxfp8_quantize_swizzled_sm120` & `mxfp8_moe_quant_swizzled_sm120`, bit-exact fused `clamped_relu2_mxfp8_quantize_swizzled_sm120`, deterministic zero-atomic `moe_count_sort_meta_sm120`, race-free fused `gdp_conv1d_prep_prefill_sm120`, coalesced `SparseMQA` FP8 Triton prefill, and CUTLASS SM120a grouped MoE Pingpong schedule tuning.
-  - **Uncached 30K prefill TTFT:** `4.28 s` (`7,055 tok/s`) → **`2.43–2.45 s` (`12,241–12,323 tok/s`)**
-  - **Uncached 38.4K needle TTFT:** `7.62 s` (`5,087 tok/s`) → **`3.16 s` (`12,128 tok/s`)**
-- **Lossless Decode & Sparse Probabilistic MTP (`d=2`):**
-  - INT8-g32 Cauchy-Schwarz screened LM head with exact sparse `min_p` filtering & zero-sync GPU overflow fallback, single-pass MXFP4 / INT6 draft LM head, exact INT6-g64 greedy verification with native `grammar_bitmask`, Sun et al. Block Verification, MTP MoE side-stream overlap, Triton Tensor Core SparseMQA, GPU short-context early-exit in DSA indexer, fused `mxfp4_moe_f32_to_act` + RMSNorm, MXFP8 W8A16 dual-acc GEMV, and zero-copy GDP gate.
-  - **Greedy decode (RTX PRO 6000, MTP `d=2`):** `205.5` → **`267.9–272.9 tok/s`** (`9.76` → **`7.49 ms/step`**)
-  - **Default sampling (`T=1.0, top_p=1.0, min_p=0.005`):** `189.7` → **`260.6–267.4 tok/s`** (`9.80` → **`7.55 ms/step`**)
+  - Vectorized `mxfp8_quantize_swizzled_sm120` & `mxfp8_moe_quant_swizzled_sm120` (streaming `ld_global_cs_u4`, 4-lane parallel scale zero-padding, `grid.y <= 8192` — **`2,139 GB/s`** effective bandwidth), bit-exact fused `clamped_relu2_mxfp8_quantize_swizzled_sm120`, deterministic zero-atomic `moe_count_sort_meta_sm120`, race-free fused `gdp_conv1d_prep_prefill_sm120`, coalesced `SparseMQA` FP8 Triton prefill, dense causal BF16 SparseMQA prefill fast path, `index_topk=4096` tuning, and CUTLASS SM120a grouped MoE Pingpong schedule tuning.
+  - Lossless short-prompt TTFT bypasses: `VLLM_SM120_TRIVIAL_SHORT_INDEXER=1` bypasses DSA indexer gather/logits/top-k when `max_seqlen_k <= topk_tokens`, and `sparse_mqa.py` skips unused index conversion on dense-causal chunks.
+  - Windows MCDM serving tuning (`PYTORCH_CUDA_ALLOC_CONF="garbage_collection_threshold:0.96,max_split_size_mb:512"`, `VLLM_SPARSE_INDEXER_MAX_LOGITS_MB=64`, `--max-num-batched-tokens 8192`).
+  - **Uncached 24K–45K prefill:** **`22,600–23,781 tok/s`** (up from `13,560–14,941 tok/s`, **+59% to +74%**)
+  - **Warm 45K prefix TTFT:** `194.5 ms` → **`124.7 ms`** (**-36% TTFT**, `25.66 GiB` KV cache, `~5 GiB` free VRAM headroom)
+- **Lossless Decode, L2 Persistence, `bf16_c12` & Sparse Probabilistic MTP (`d=2`):**
+  - **SM120a L2 Cache Persistence (`l2_persist.py`):** Stream access-policy windows pinning hot MTP weights in Blackwell's 128 MiB L2 cache.
+  - **Lossless `bf16_c12_g256` Weight Compression (`bf16_c12.py`):** Bit-exact BF16 single/dual GEMVs with per-specialization **96 KiB dynamic SMEM opt-in** for MXFP8 (`dense_w2` `K=12288`, `M=3, 4`) & `bf16_c12` (`M=12, 16`).
+  - **MoE Kernel Rewrite:** 8-row/CTA grouped MXFP4 MoE W2 (16 KiB SMEM `inter`, 100% thread utilization, software-pipelined `c==1`), software-pipelined W1 `c==1`, 4-row/CTA `M=1` W2 reduce (zero `__syncthreads()`), single-warp register bitonic sort (`M <= 64, S <= 1024`), and fused MoE weighted gather + RMSNorm.
+  - **LM Head & Speculative Verification:** Hadamard 1-bit L2-cached sparse draft LM head (`VLLM_SM120_DRAFT_LM_HEAD=had1bit`), INT8-g32 Cauchy-Schwarz screened LM head with exact sparse `min_p` filtering & zero-sync GPU overflow fallback, single-pass MXFP4 / INT6 draft LM head, INT6 `min_p` verification op, exact INT6-g64 greedy verification with native `grammar_bitmask`, Sun et al. Block Verification, MTP MoE side-stream overlap, Triton Tensor Core SparseMQA, MXFP8 W8A16 dual-acc GEMV, and zero-copy GDP gate.
+  - **Default sampling (`T=1.0, top_p=1.0, min_p=0.005`, RTX PRO 6000, MTP `d=2`):** BS=1 **`340–361 tok/s`** (**`6.33–6.38 ms/step`**, up from `~301–310 tok/s` / `6.87–6.95 ms/step`), BS=4 **`542–565 agg tok/s`** (up from `~485–518 tok/s`).
+  - **Greedy decode (prior baseline, MTP `d=2`):** `205.5` → **`267.9–272.9 tok/s`** (`9.76` → **`7.49 ms/step`**)
 
 ### 4. In-Process Rust 2-Frame CUDA Graph Driver & Batched Transport
 - **`vllm-cuda-rt` (`transport.rs`):** Hyperflare-style `cuMemcpyBatchAsync_v2` (with Green-Context guard & fallback), direct `cuGraphLaunch` / `launch_graph_sequence`, `ParkMode::Spin` event waiter, `InputStagingRing`, and lock-free `ReadbackRing`.

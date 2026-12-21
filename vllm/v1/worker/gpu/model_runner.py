@@ -2386,7 +2386,13 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     os.getenv("VLLM_SM120_SPARSE_BLOCK_VERIFY", "1") != "0"
                 )
                 # Pre-allocate workspaces before capture.
-                screened._ensure_ws(T, need_lb=(mode == "minp_sparse"))
+                screened._ensure_ws(
+                    T,
+                    need_lb=(mode == "minp_sparse"),
+                    need_cand_logits=(
+                        mode == "minp_sparse" or bool(getattr(screened, "_use_g32", False))
+                    ),
+                )
                 if mode == "minp_sparse":
                     screened._ensure_q_dense(T)
 

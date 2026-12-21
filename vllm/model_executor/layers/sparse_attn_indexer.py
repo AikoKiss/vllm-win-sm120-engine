@@ -3,6 +3,7 @@
 """Custom Sparse Attention Indexer layers."""
 
 import math
+import os
 from typing import TYPE_CHECKING
 
 import torch
@@ -761,6 +762,39 @@ def sparse_attn_indexer(
     # fill.
     if not skip_topk_buffer_clear:
         topk_indices_buffer[: hidden_states.shape[0]] = -1
+    if has_prefill:
+        prefill_metadata = attn_metadata_narrowed.prefill
+        assert prefill_metadata is not None
+
+        _all_trivial_prefill = (
+            candidate_blocks is None
+            and dcp_world_size == 1
+            and not use_pcp
+            and prefill_metadata.shardq_gather_indices is None
+            and not torch.cuda.is_current_stream_capturing()
+            and os.getenv("VLLM_SM120_TRIVIAL_SHORT_INDEXER", "1") != "0"
+            and all(
+                c.pcp_deinterleave_idx is None
+                and 0 < c.max_seqlen_k <= topk_tokens
+                and c.local_total_seq_lens > 0
+                and c.token_end > c.token_start
+                for c in prefill_metadata.chunks
+            )
+        )
+        if _all_trivial_prefill:
+            for chunk in prefill_metadata.chunks:
+                topk_indices = topk_indices_buffer[
+                    chunk.token_start : chunk.token_end, :topk_tokens
+                ]
+                max_k = chunk.max_seqlen_k
+                row_ends = chunk.cu_seqlen_ke - chunk.cu_seqlen_ks
+                cols = torch.arange(
+                    max_k, device=topk_indices.device, dtype=torch.int32
+                ).unsqueeze(0)
+                topk_indices[:, :max_k] = torch.where(
+                    cols < row_ends.unsqueeze(1), cols, -1
+                )
+            has_prefill = False
     if has_prefill:
         prefill_metadata = attn_metadata_narrowed.prefill
         assert prefill_metadata is not None

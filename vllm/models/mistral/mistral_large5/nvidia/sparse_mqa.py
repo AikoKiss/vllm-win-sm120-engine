@@ -50,6 +50,7 @@ from vllm.models.mistral.mistral_large5.nvidia.sparse_mqa_fp8_cache import (
     write_fp8_rows,
 )
 from vllm.models.mistral.mistral_large5.nvidia.sparse_mqa_triton import (
+    triton_dense_causal_mqa_bf16_fwd,
     triton_sparse_mqa_fp8_fwd,
     triton_sparse_mqa_fp8_gather_bf16,
     triton_sparse_mqa_fwd,
@@ -608,6 +609,38 @@ class SparseMQAImpl(AttentionImpl[SparseMQAMetadata]):
             return output
         # Prefill tokens select rows of their chunk's workspace.
         prefill = attn_metadata.prefill
+        kv = rows.unsqueeze(1)
+        if (
+            prefill is not None
+            and attn_metadata.num_fp8_tokens == 0
+            and query.dtype == torch.bfloat16
+            and self.workspace_spec[1] == torch.bfloat16
+            and os.getenv("VLLM_SM120_DENSE_CAUSAL_SPARSE_MQA", "1") != "0"
+            and all(
+                c.seq_lens.numel() == 1
+                and query[c.tokens].shape[0] == c.num_rows
+                and 0 < c.num_rows <= topk_indices.shape[1]
+                for c in prefill.chunks
+            )
+        ):
+            # All chunks qualify for dense causal BF16 MQA; skip the unused
+            # top-k req->global index conversion kernel completely.
+            (workspace,) = current_workspace_manager().get_simultaneous(
+                self.workspace_spec
+            )
+            for chunk in prefill.chunks:
+                if chunk.rows is None:
+                    chunk.rows = _workspace_rows(chunk, page_size, block_stride_rows)
+                chunk_kv = self.dequantize_rows(
+                    kv, chunk.rows, workspace[: chunk.num_rows]
+                )
+                triton_dense_causal_mqa_bf16_fwd(
+                    query[chunk.tokens],
+                    chunk_kv,
+                    self.scale,
+                    output[chunk.tokens],
+                )
+            return output
         global_indices, valid_counts = triton_convert_req_index_to_global_index(
             attn_metadata.token_to_req[:num_tokens],
             attn_metadata.block_table,
@@ -624,7 +657,6 @@ class SparseMQAImpl(AttentionImpl[SparseMQAMetadata]):
             else prefill.workspace_starts,
             return_valid_counts=True,
         )
-        kv = rows.unsqueeze(1)
         indices = global_indices.unsqueeze(1)
         if prefill is None:
             # The kernel pads small head counts itself and splits the top-k of
@@ -647,8 +679,27 @@ class SparseMQAImpl(AttentionImpl[SparseMQAMetadata]):
             if chunk.rows is None:
                 chunk.rows = _workspace_rows(chunk, page_size, block_stride_rows)
             chunk_kv = self.dequantize_rows(kv, chunk.rows, workspace[: chunk.num_rows])
+            q_chunk = query[chunk.tokens]
+            if (
+                chunk.seq_lens.numel() == 1
+                and q_chunk.shape[0] == chunk.num_rows
+                and 0 < chunk.num_rows <= topk_indices.shape[1]
+                and q_chunk.dtype == torch.bfloat16
+                and chunk_kv.dtype == torch.bfloat16
+                and os.getenv("VLLM_SM120_DENSE_CAUSAL_SPARSE_MQA", "1") != "0"
+            ):
+                # Query-tiled dense causal BF16 MQA fast path (1.91x faster
+                # than Triton sparse at S=4096, covers entire first 4K chunk
+                # at index_topk=4096 and 2K prompt at index_topk=2048).
+                triton_dense_causal_mqa_bf16_fwd(
+                    q_chunk,
+                    chunk_kv,
+                    self.scale,
+                    output[chunk.tokens],
+                )
+                continue
             self.prefill_kernel(
-                query[chunk.tokens],
+                q_chunk,
                 chunk_kv,
                 indices[chunk.tokens],
                 self.scale,

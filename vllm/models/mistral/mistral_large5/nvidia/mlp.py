@@ -128,7 +128,8 @@ class ClampedReLU2FeedForward(nn.Module):
             k_dim = self.w1.weight.shape[1]
             x_2d = hidden_states.reshape(-1, k_dim)
             m = x_2d.shape[0]
-            if 1 <= m <= 8 and k_dim % 32 == 0:
+            w8a16_max_m = int(os.getenv("VLLM_SM120_W8A16_MAX_M", "4"))
+            if 1 <= m <= w8a16_max_m and k_dim % 32 == 0:
                 n_dim = self.w1.weight.shape[0]
                 out = torch.empty(
                     (m, n_dim), dtype=x_2d.dtype, device=x_2d.device
@@ -140,6 +141,7 @@ class ClampedReLU2FeedForward(nn.Module):
                     self.w1.weight_scale.view(torch.uint8),
                     self.w1.bias,
                     float(self.clamp_scale),
+                    bool(getattr(self.w1, "_sm120_l2_persist", False)),
                 )
                 x = out.reshape(*hidden_states.shape[:-1], n_dim)
                 x, _ = call_row_parallel(self.w2, x)
@@ -157,8 +159,8 @@ class ClampedReLU2FeedForward(nn.Module):
         ):
             x_2d = x.reshape(-1, x.shape[-1])
             m, k = x_2d.shape
-            # Keep m <= 8 unquantized so pytorch.py takes mxfp8_w8a16_gemv_sm120.
-            if m > 8:
+            # Keep m <= w8a16_max_m unquantized so pytorch.py takes mxfp8_w8a16_gemv_sm120.
+            if m > int(os.getenv("VLLM_SM120_W8A16_MAX_M", "4")):
                 m_pad = ((m + 127) // 128) * 128
                 k_pad = ((k // MXFP8_BLOCK_SIZE + 3) // 4) * 4
                 x_q = torch.empty((m, k), dtype=MXFP8_VALUE_DTYPE, device=x.device)

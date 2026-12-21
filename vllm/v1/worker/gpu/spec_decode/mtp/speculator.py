@@ -4,6 +4,10 @@
 import torch.nn as nn
 
 from vllm.v1.worker.gpu.spec_decode.eagle.utils import load_eagle_model
+from vllm.v1.worker.gpu.spec_decode.l2_persist import (
+    MTPL2PersistArena,
+    maybe_create_mtp_l2_arena,
+)
 from vllm.v1.worker.gpu.spec_decode.target_dependent_ar.speculator import (
     TargetDependentARSpeculator,
 )
@@ -11,6 +15,7 @@ from vllm.v1.worker.gpu.spec_decode.target_dependent_ar.speculator import (
 
 class MTPSpeculator(TargetDependentARSpeculator):
     share_mtp_topk_indices: bool = False
+    _l2_persist_arena: MTPL2PersistArena | None = None
 
     def load_draft_model(
         self,
@@ -18,6 +23,7 @@ class MTPSpeculator(TargetDependentARSpeculator):
         target_attn_layer_names: set[str],
     ) -> nn.Module:
         draft_model = load_eagle_model(target_model, self.vllm_config)
+        self._l2_persist_arena = maybe_create_mtp_l2_arena(draft_model, self.device)
         spec_config = self.vllm_config.speculative_config
         draft_hf_config = (
             spec_config.draft_model_config.hf_config
