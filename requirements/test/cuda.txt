@@ -531,9 +531,9 @@ buildkite-test-collector==0.1.9 \
     --hash=sha256:541d3dcbe8f6c69121ce2a12d61fbae0ae38243b666b380c8d48670a194e1ec5 \
     --hash=sha256:d6437cfff5f9208b9786fbe0f67103dce11b3e6482769dc5e9deac8f050d2488
     # via -r requirements/test/cuda.in
-cachetools==5.5.2 \
-    --hash=sha256:1a661caa9175d26759571b2e19580f9d6393969e5dfca11fdb1f947a23e640d4 \
-    --hash=sha256:d26a22bcc62eb95c3beabd9f1ee5e820d3d2704fe2967cbe350e20c8ffcd3f0a
+cachetools==8.0.5 \
+    --hash=sha256:bfde872a3964b249d4d8ff61a426010e44b2fa95c1984685831f84ceb678dca6 \
+    --hash=sha256:cc2dbc2ee6c37e275b479eb2d3600582ac084a2018c19d2365be32f039264300
     # via
     #   -r requirements/test/../common.txt
     #   google-auth
