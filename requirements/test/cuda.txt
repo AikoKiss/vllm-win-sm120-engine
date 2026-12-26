@@ -1276,9 +1276,9 @@ dataproperty==1.0.1 \
     # via
     #   pytablewriter
     #   tabledata
-datasets==3.3.0 \
-    --hash=sha256:22312d09626f8fc3aa0a237b0c164997f5903bddd4c4c9e27dbaf563754c681b \
-    --hash=sha256:54c607b06f6eaa1572e21e200d2870d89d50e3bcc622dc2021a53a6ce4f684c2
+datasets==5.2.0 \
+    --hash=sha256:4be9e2882caaf5db13eadc39e93f3da2a995187b99acebac1595bf6c58dfa927 \
+    --hash=sha256:f4290d4704dfbc99631a578b56912d66b22def53d3f61d246f6ccc129675490e
     # via
     #   -r requirements/test/cuda.in
     #   evaluate
